@@ -60,6 +60,8 @@ Run the script from that directory with the official signed CLI.
 If the CLI refuses the folder because it isn't linked, choose **Link Folder** in **Connect CLI**, or run `lpm env link` in the folder.
 Use the [env guide](https://cli.lpm.dev/docs/dev/env) to select the intended environment.
 
+If `lpm run` gets a different value than LPM Vault shows, the key may have a personal override on this Mac. Run `lpm env override list` in the folder to see them.
+
 If the CLI asks for authentication, inspect the project's **CLI approval** setting.
 A project created in LPM Vault asks for approval by default. In SSH or launchd sessions, turn off its **CLI approval**.
 If you cancel authentication, the CLI stops before it runs the script.

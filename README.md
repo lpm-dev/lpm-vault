@@ -273,6 +273,15 @@ Copy and export wait for a refresh in progress, so they use the new values.
 If a refresh fails, copy, reveal, and export stop until **Retry** succeeds.
 An automatic refresh does not reset the idle lock timer. While LPM Vault is locked, it does not read secret values.
 
+## Personal overrides
+
+LPM CLI 0.90.0 and later can give a key its own value on this Mac with `lpm env override set`. `lpm run` then uses that value instead of the team value. A personal override never syncs, and pushes, backups and publishing leave it out.
+
+LPM Vault opens a project that has personal overrides and shows and edits its team values. It doesn't show the overrides yet. To see or change them, run `lpm env override list`, `lpm env override remove` or `lpm env override clear` in the project's folder.
+Renaming or deleting an environment in LPM Vault leaves its overrides under the old name. To remove them, run `lpm env override clear --env <name>`.
+
+LPM Vault 1.1.0 to 1.3.0 and LPM CLI 0.82.0 to 0.89.0 can't use a project that has personal overrides until you update them: LPM Vault with **Check for Updates…**, and the LPM CLI with `lpm self-update`.
+
 ## Security and privacy
 
 LPM Vault keeps local secrets in the Data Protection Keychain on this Mac. They do not sync through iCloud Keychain.
