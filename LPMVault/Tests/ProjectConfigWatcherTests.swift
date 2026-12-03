@@ -343,7 +343,7 @@ struct ProjectConfigEditorTests {
 		#expect(ProjectConfigOpener.preferredEditor(capable: capable, systemDefault: nil, chosen: nil) == nil)
 	}
 
-	@Test("choosing an app opens lpm.json in it and keeps it, through the preferences, for the next open; a link is only shown")
+	@Test("choosing an app opens lpm.json in it and keeps it, through the preferences, for the next open; a link is shown in Finder instead")
 	@MainActor
 	func choosingKeepsTheApp() throws {
 		let domain = "json-editor-\(UUID().uuidString)"
@@ -355,16 +355,20 @@ struct ProjectConfigEditorTests {
 		let file = folder.appending(path: "lpm.json")
 		try Data("{}".utf8).write(to: file)
 		var launched: [(file: URL, app: URL)] = []
-		ProjectConfigOpener.open(file, choosing: Self.app("Cursor"), defaults: defaults) { launched.append(($0, $1)) }
+		var revealed: [URL] = []
+		ProjectConfigOpener.open(file, choosing: Self.app("Cursor"), defaults: defaults) { launched.append(($0, $1)) } reveal: { revealed.append($0) }
 		#expect(launched.map(\.app) == [Self.app("Cursor")] && launched.map(\.file) == [file])
+		#expect(revealed.isEmpty)
 		let saved = defaults.string(forKey: ProjectConfigOpener.editorDefaultsKey)
 		#expect(saved == "/Applications/Cursor.app")
 		#expect(ProjectConfigOpener.preferredEditor(capable: [Self.app("TextEdit"), Self.app("Cursor")], systemDefault: Self.app("TextEdit"), chosen: saved)
 			== Self.app("Cursor"), "Read back, it's the app that opens lpm.json")
 
-		try FileManager.default.createSymbolicLink(at: folder.appending(path: "linked.json"), withDestinationURL: file)
-		ProjectConfigOpener.open(folder.appending(path: "linked.json"), in: Self.app("Cursor")) { launched.append(($0, $1)) }
+		let link = folder.appending(path: "linked.json")
+		try FileManager.default.createSymbolicLink(at: link, withDestinationURL: file)
+		ProjectConfigOpener.open(link, in: Self.app("Cursor")) { launched.append(($0, $1)) } reveal: { revealed.append($0) }
 		#expect(launched.count == 1, "A link isn't opened in an app")
+		#expect(revealed == [link])
 	}
 
 	@Test("the menu opens lpm.json in the first app listed, lists the others under Open With, then Finder and the path")
