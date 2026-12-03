@@ -35,6 +35,9 @@ enum ProjectConfigOpener {
 	/// Opens `file` in an app, as NSWorkspace does; tests watch it instead.
 	typealias Launch = @MainActor (_ file: URL, _ app: URL) -> Void
 
+	/// Shows `file` in Finder, as NSWorkspace does; tests watch it instead.
+	typealias Reveal = @MainActor (_ file: URL) -> Void
+
 	@MainActor
 	static func launch(_ file: URL, in app: URL) {
 		NSWorkspace.shared.open([file], withApplicationAt: app, configuration: NSWorkspace.OpenConfiguration())
@@ -51,7 +54,7 @@ enum ProjectConfigOpener {
 
 	/// Opens `file` in `editor`, or shows it in Finder when it isn't a JSON file to open.
 	@MainActor
-	static func open(_ file: URL, within folder: URL? = nil, in editor: URL?, launch: Launch = launch(_:in:)) {
+	static func open(_ file: URL, within folder: URL? = nil, in editor: URL?, launch: Launch = launch(_:in:), reveal: Reveal = reveal(_:)) {
 		if opensInEditor(file, within: folder), let editor {
 			launch(file, editor)
 		} else {
@@ -61,9 +64,11 @@ enum ProjectConfigOpener {
 
 	/// Opens `file` in `editor` and keeps `editor` as the app that opens JSON from now on.
 	@MainActor
-	static func open(_ file: URL, within folder: URL? = nil, choosing editor: URL, defaults: UserDefaults = .standard, launch: Launch = launch(_:in:)) {
+	static func open(_ file: URL, within folder: URL? = nil, choosing editor: URL, defaults: UserDefaults = .standard, launch: Launch = launch(_:in:),
+		reveal: Reveal = reveal(_:))
+	{
 		defaults.set(path(of: editor), forKey: editorDefaultsKey)
-		open(file, within: folder, in: editor, launch: launch)
+		open(file, within: folder, in: editor, launch: launch, reveal: reveal)
 	}
 
 	@MainActor
