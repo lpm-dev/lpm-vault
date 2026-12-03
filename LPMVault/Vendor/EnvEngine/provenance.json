@@ -5,7 +5,7 @@
     "LPMEnv.xcframework/macos-arm64_x86_64/Headers/WORDLIST_NOTICE.md": "99286986f3affcfc5dc0b06d7b4265657d54fb2d7df8500f9caace4ce36bad44",
     "LPMEnv.xcframework/macos-arm64_x86_64/Headers/lpm_env.h": "7bf463f0ec75a9a2de4c03a9fa810f032191aaac6b167dd47ac50d56de7af74b",
     "LPMEnv.xcframework/macos-arm64_x86_64/Headers/module.modulemap": "17af0dabb7c84e8389670547eb7e75e8de0025d0995933f66eaaa7f7b060ec21",
-    "LPMEnv.xcframework/macos-arm64_x86_64/libLPMEnv.a": "e5c0a53dbda9fc0badd02a5d7642257c5feab7b7c1f97bcb03d2ec33028957d3"
+    "LPMEnv.xcframework/macos-arm64_x86_64/libLPMEnv.a": "c92b33fef4794979af20c906efb418c5416f26a1e36b750137b7b22ef8f5b077"
   },
   "fixtures": {
     "fixtures/companion/access-claims.json": "cd22d7e614782f4440238e00095fa9ed230ddb021e9bd626a88a939cc9e82540",
