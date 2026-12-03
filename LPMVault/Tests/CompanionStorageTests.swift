@@ -236,8 +236,11 @@ private func marker(_ features: String, state: String = "active", restore: Strin
 
 private let overridesV1 = #""overrides":{"version":1,"ifUnsupported":"refuse","kinds":["overrides"],"state":"active"}"#
 private let overridesV2 = #""overrides":{"version":2,"ifUnsupported":"refuse","kinds":["overrides"],"state":"active"}"#
+/// A version newer than any this engine supports.
+private let newerOverrides = #""overrides":{"version":3,"ifUnsupported":"refuse","kinds":["overrides"],"state":"active"}"#
 private let futureReadOnly = #""future":{"version":1,"ifUnsupported":"readOnly","kinds":["future-log"],"state":"active"}"#
 private let overridesRecord = Data(#"{"schemaVersion":1,"vaultId":"proj","environments":{"default":{"set":{"TOKEN":"mine"},"unset":[]}}}"#.utf8)
+private let overridesV2Record = Data(#"{"schemaVersion":2,"vaultId":"proj","environments":{"default":{"set":{"TOKEN":"mine"},"unset":[]}}}"#.utf8)
 
 private func markerName(_ vaultId: String = vault) throws -> String {
 	try CompanionEngine.markerAccount(vaultId: vaultId)
@@ -350,10 +353,10 @@ struct CompanionStorageTests {
 	@Test("a newer overrides version refuses reads and writes, and the project can still be deleted")
 	func unsupportedOverridesRefuse() throws {
 		let (service, backend, _) = try makeService()
-		backend.store(try markerName(), marker(overridesV2))
-		backend.store(try recordName("overrides"), Data("v2".utf8))
+		backend.store(try markerName(), marker(newerOverrides))
+		backend.store(try recordName("overrides"), Data("v3".utf8))
 
-		#expect(refusal(service.getProjectResult(vaultId: vault)) == .unsupported(feature: "overrides", version: 2, level: .refuse))
+		#expect(refusal(service.getProjectResult(vaultId: vault)) == .unsupported(feature: "overrides", version: 3, level: .refuse))
 		#expect(refusal(service.applyVaultTransaction(project: .update(vaultId: vault, environments: ["default": ["TOKEN": "new"]], source: VaultHistorySource(.set)), data: [])) != nil)
 		#expect(backend.data(vault) == values)
 		#expect(refusal(service.getProjectResult(vaultId: vault))?.message.contains("doesn’t support") == true)
@@ -361,6 +364,26 @@ struct CompanionStorageTests {
 		guard case .success = service.applyVaultTransaction(project: .delete(vaultId: vault, deletePayload: true), data: [])
 		else { Issue.record("deletion is allowed in every state"); return }
 		#expect(backend.names.allSatisfy { !$0.hasPrefix("__vault_companion") && !$0.hasPrefix("__vault_features") && $0 != vault })
+	}
+
+	@Test("overrides v2, which the LPM CLI writes, leave the team values readable and writable, and the overrides untouched")
+	func overridesV2AreSupported() throws {
+		let (service, backend, _) = try makeService()
+		backend.store(try markerName(), marker(overridesV2))
+		let record = try recordName("overrides")
+		backend.store(record, overridesV2Record)
+
+		#expect(try service.getProjectResult(vaultId: vault).get()?.secrets(for: "default") == ["TOKEN": "team"])
+		let state = try #require(try service.projectStatesResult(vaultIds: [vault]).get().companion[vault])
+		#expect(state.unsupported == nil)
+		#expect(state.damage.isEmpty)
+		#expect(state.allows == .init(readExcludingOverrides: true, readApplyingOverrides: true, write: true))
+
+		guard case .success = service.applyVaultTransaction(project: .update(vaultId: vault, environments: ["default": ["TOKEN": "new"]], source: VaultHistorySource(.set)), data: [])
+		else { Issue.record("a project with overrides v2 takes changes"); return }
+		#expect(try service.getProjectResult(vaultId: vault).get()?.secrets(for: "default") == ["TOKEN": "new"])
+		#expect(backend.data(record) == overridesV2Record, "overrides are this Mac's own, never changed by a values write")
+		#expect(backend.data(try markerName()) == marker(overridesV2))
 	}
 
 	@Test("a feature this version can only read lets values load and refuses changes")
@@ -863,7 +886,7 @@ struct CompanionStorageTests {
 		backend.store(try recordName("future-kind"), Data("x".utf8))
 		guard case .success = service.createEnvironments(vaultId: "other", projectName: "Other", projectPath: "", environments: ["default": [:]], source: VaultHistorySource(.set))
 		else { Issue.record("couldn't create the second project"); return }
-		backend.store(try markerName("other"), marker(overridesV2).replacing(Data("proj".utf8), with: Data("other".utf8)))
+		backend.store(try markerName("other"), marker(newerOverrides).replacing(Data("proj".utf8), with: Data("other".utf8)))
 		backend.failWrites(to: ["__vault_transaction_v3__"])
 
 		let states = try service.projectStatesResult(vaultIds: [vault, "other"]).get()
@@ -887,7 +910,7 @@ struct CompanionStorageTests {
 		let keychain = MockKeychainService()
 		keychain.storage[vault] = ("Project", "", ["TOKEN": "team"])
 		keychain.storage["plain"] = ("Plain", "", [:])
-		let newer = try CompanionEngine.assess(vaultId: vault, .init(marker: marker(overridesV2)))
+		let newer = try CompanionEngine.assess(vaultId: vault, .init(marker: marker(newerOverrides)))
 		keychain.companionStates[vault] = newer
 		keychain.companionRefusals[vault] = CompanionRefusal(newer)
 		let persistence = VaultPersistenceCoordinator(service: keychain)
@@ -928,7 +951,7 @@ struct CompanionStorageTests {
 		backend.store(try recordName("overrides"), overridesRecord)
 		guard case .success = service.createEnvironments(vaultId: "newer", projectName: "Newer", projectPath: "", environments: ["default": [:]], source: VaultHistorySource(.set))
 		else { Issue.record("couldn't create the second project"); return }
-		backend.store(try markerName("newer"), marker(overridesV2).replacing(Data("proj".utf8), with: Data("newer".utf8)))
+		backend.store(try markerName("newer"), marker(newerOverrides).replacing(Data("proj".utf8), with: Data("newer".utf8)))
 
 		let inventory = try service.backupInventoryResult().get()
 
@@ -936,7 +959,7 @@ struct CompanionStorageTests {
 		#expect(inventory.companion.withNewerData == [vault])
 		#expect(inventory.companion.excluded.map(\.vaultId) == ["newer"])
 		#expect(inventory.companion.excluded.first?.listing?.name == "Newer")
-		#expect(inventory.companion.excluded.first?.reason.contains("personal overrides v2") == true)
+		#expect(inventory.companion.excluded.first?.reason.contains("personal overrides v3") == true)
 		#expect(try service.backupCompanionNotesResult().get() == inventory.companion, "the export sheet's note before export says the same")
 	}
 
@@ -952,11 +975,11 @@ struct CompanionStorageTests {
 		#expect(confirmation.title == "Repair this project’s newer data?")
 		#expect(confirmation.message.contains("Its values stay as they are."))
 
-		let newer = try CompanionEngine.assess(vaultId: vault, .init(marker: marker(overridesV2)))
+		let newer = try CompanionEngine.assess(vaultId: vault, .init(marker: marker(newerOverrides)))
 		let update = try #require(CompanionStatePresentation(newer))
 		#expect(update.tone == .update)
 		#expect(update.repairs.isEmpty)
-		#expect(update.detail.contains("personal overrides v2, which this version of LPM Vault doesn’t support"))
+		#expect(update.detail.contains("personal overrides v3, which this version of LPM Vault doesn’t support"))
 
 		let missing = try CompanionEngine.assess(vaultId: vault, .init(marker: marker(overridesV1), inventory: []))
 		#expect(CompanionStatePresentation(missing)?.repairs == [.init(action: .removeFeature, feature: "overrides")])
@@ -984,7 +1007,7 @@ struct CompanionStorageTests {
 	func refusedProjectIsDeletable() async {
 		let keychain = MockKeychainService()
 		keychain.storage[vault] = ("Project", "", [:])
-		keychain.companionRefusals[vault] = .unsupported(feature: "overrides", version: 2, level: .refuse)
+		keychain.companionRefusals[vault] = .unsupported(feature: "overrides", version: 3, level: .refuse)
 		let persistence = VaultPersistenceCoordinator(service: keychain)
 
 		guard case .success = await persistence.deleteProjectAndMetadata(vaultId: vault) else {
@@ -1207,8 +1230,8 @@ struct CompanionStorageReviewTests {
 		backend.store(vault, values)
 		try VaultKeychainTransactionLock.withLock {
 			try store.authorizeCompanion(vaultId: vault, .write)
-			try store.applyVaultTransaction([.write(account: try markerName(), data: marker(overridesV2))], history: nil)
-			#expect(throws: KeychainStoreError.companion(.unsupported(feature: "overrides", version: 2, level: .refuse))) {
+			try store.applyVaultTransaction([.write(account: try markerName(), data: marker(newerOverrides))], history: nil)
+			#expect(throws: KeychainStoreError.companion(.unsupported(feature: "overrides", version: 3, level: .refuse))) {
 				try store.authorizeCompanion(vaultId: vault, .readExcludingOverrides)
 			}
 		}
@@ -1220,7 +1243,7 @@ struct CompanionStorageReviewTests {
 		let (service, backend, _) = try makeService()
 		guard case .success = service.createEnvironments(vaultId: "other", projectName: "Other", projectPath: "", environments: ["default": ["A": "1"]], source: VaultHistorySource(.set))
 		else { Issue.record("couldn't create the second project"); return }
-		backend.store(try markerName("other"), marker(overridesV2).replacing(Data("proj".utf8), with: Data("other".utf8)))
+		backend.store(try markerName("other"), marker(newerOverrides).replacing(Data("proj".utf8), with: Data("other".utf8)))
 		let otherValues = backend.data("other")
 
 		let result = service.applyVaultTransaction(
@@ -1297,7 +1320,7 @@ struct CompanionStorageReviewTests {
 	@Test("a project whose newer data refuses changes can still be renamed, without reading its values")
 	func refusedProjectRenames() async throws {
 		let (service, backend, _) = try makeService()
-		backend.store(try markerName(), marker(overridesV2))
+		backend.store(try markerName(), marker(newerOverrides))
 		backend.resetCounts()
 		let persistence = VaultPersistenceCoordinator(service: service)
 
@@ -1319,7 +1342,7 @@ struct CompanionStorageReviewTests {
 	func refreshKeepsRefusal() async throws {
 		let keychain = MockKeychainService()
 		keychain.storage[vault] = ("Project", "", ["TOKEN": "team"])
-		let refused = CompanionRefusal.unsupported(feature: "overrides", version: 2, level: .refuse)
+		let refused = CompanionRefusal.unsupported(feature: "overrides", version: 3, level: .refuse)
 		keychain.companionRefusals[vault] = refused
 		let store = try makeReviewStore(keychain)
 		await store.unlock()
@@ -1406,9 +1429,9 @@ struct CompanionStorageReviewTests {
 		await store.unlock()
 		store.openProject(id: vault)
 		#expect(try await waitUntil { store.selectedProject?.hasLoadedEnvironments == true })
-		keychain.companionRefusals[vault] = .unsupported(feature: "overrides", version: 2, level: .refuse)
+		keychain.companionRefusals[vault] = .unsupported(feature: "overrides", version: 3, level: .refuse)
 
-		await #expect(throws: KeychainError.companion(.unsupported(feature: "overrides", version: 2, level: .refuse))) {
+		await #expect(throws: KeychainError.companion(.unsupported(feature: "overrides", version: 3, level: .refuse))) {
 			try await store.exportEnvironment(projectId: vault, environment: "default", to: URL(fileURLWithPath: "/tmp/.env"))
 		}
 		#expect(exports.count == 0)
@@ -1674,7 +1697,7 @@ struct CompanionStorageReviewTests {
 	@Test("a project whose newer data refuses changes can still be hidden from the sidebar")
 	func refusedProjectHides() throws {
 		let (service, backend, _) = try makeService()
-		backend.store(try markerName(), marker(overridesV2))
+		backend.store(try markerName(), marker(newerOverrides))
 
 		#expect(service.removeFromSidebar(vaultId: vault))
 
@@ -1708,7 +1731,7 @@ struct CompanionStorageReviewTests {
 		let dependencies = store.publishDependencies(for: vault)
 		#expect(await dependencies.snapshot("default", .unchecked)?.values == ["TOKEN": "team"])
 
-		keychain.companionRefusals[vault] = .unsupported(feature: "overrides", version: 2, level: .refuse)
+		keychain.companionRefusals[vault] = .unsupported(feature: "overrides", version: 3, level: .refuse)
 
 		#expect(await dependencies.snapshot("default", .unchecked) == nil)
 		#expect(keychain.valuesLeavingChecks == [vault, vault])
