@@ -161,13 +161,13 @@ extension SheetInteractionTests {
 
 		@Test("a project using a newer feature's data asks to update, with nothing to repair")
 		func newerFeatureBanner() async throws {
-			let marker = #"{"schemaVersion":1,"vaultId":"project","state":"active","features":{"overrides":{"version":2,"ifUnsupported":"refuse","kinds":["overrides"],"state":"active"}}}"#
+			let marker = #"{"schemaVersion":1,"vaultId":"project","state":"active","features":{"overrides":{"version":3,"ifUnsupported":"refuse","kinds":["overrides"],"state":"active"}}}"#
 			let fixture = try await fixture(marker: marker)
 			defer { fixture.tearDown() }
 			let host = workspace(fixture)
 			defer { host.window.close() }
 			try await host.settle()
-			for text in ["This project uses data from a newer LPM", "personal overrides v2, which this version of LPM Vault doesn’t support"] {
+			for text in ["This project uses data from a newer LPM", "personal overrides v3, which this version of LPM Vault doesn’t support"] {
 				#expect(try await host.waitForText(text), "The banner says \(text)")
 			}
 			#expect(try await host.waitForText("Check for Updates…"))
@@ -242,8 +242,8 @@ extension SheetInteractionTests {
 
 		@Test("a project whose newer data hides its values offers no Retry that can't help")
 		func refusedProjectOffersNoRetry() async throws {
-			let newer = #"{"schemaVersion":1,"vaultId":"VAULT","state":"active","features":{"overrides":{"version":2,"ifUnsupported":"refuse","kinds":["overrides"],"state":"active"}}}"#
-			let fixture = try await twoProjects(["project": newer], refusals: ["project": .unsupported(feature: "overrides", version: 2, level: .refuse)])
+			let newer = #"{"schemaVersion":1,"vaultId":"VAULT","state":"active","features":{"overrides":{"version":3,"ifUnsupported":"refuse","kinds":["overrides"],"state":"active"}}}"#
+			let fixture = try await twoProjects(["project": newer], refusals: ["project": .unsupported(feature: "overrides", version: 3, level: .refuse)])
 			defer { fixture.tearDown() }
 			let host = workspace(fixture)
 			defer { host.window.close() }
