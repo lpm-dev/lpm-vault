@@ -1,6 +1,15 @@
 <?xml version="1.0" encoding="utf-8" standalone="yes"?><!-- sparkle-sign-warning:
 IMPORTANT: This file was signed by Sparkle. Any modifications to this file requires re-signing this file with generate_appcast or sign_update! The signed signature will be embedded at the end of this file.
 --><rss xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle" version="2.0"><channel><title>LPM Vault updates</title><link>https://vault.lpm.dev/</link><item>
+            <title>1.4.0</title>
+            <pubDate>Sat, 05 Dec 2026 13:17:48 +0000</pubDate>
+            <link>https://vault.lpm.dev/</link>
+            <sparkle:version>11.0.1</sparkle:version>
+            <sparkle:shortVersionString>1.4.0 Nightly · 2026-12-05 · 1cb8d8c</sparkle:shortVersionString>
+            <sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>
+            <enclosure url="https://vault.lpm.dev/releases/v1.4.0-nightly.20261205.68.1cb8d8c/LPM-Vault-1.4.0-nightly.20261205.68.1cb8d8c.dmg" length="35037629" type="application/octet-stream" sparkle:edSignature="zgJhdMctVOsOjKH1X3CO+vpwIuFDasGn9lT4JuxkfkcpoNOmJUVDmT6qv4X5u7dOf+RHlYVHnFpKNtCNzxLJDQ=="></enclosure>
+        <sparkle:channel>nightly</sparkle:channel></item>
+    <item>
             <title>1.3.1</title>
             <pubDate>Thu, 03 Dec 2026 18:09:08 +0000</pubDate>
             <link>https://vault.lpm.dev/</link>
@@ -9,16 +18,7 @@ IMPORTANT: This file was signed by Sparkle. Any modifications to this file requi
             <sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>
             <enclosure url="https://vault.lpm.dev/releases/v1.3.1/LPM-Vault-1.3.1.dmg" length="35037539" type="application/octet-stream" sparkle:edSignature="GIlrPu/GPs350EEDO1A5ltaaV/8sDHx3KYLZGIetUXRp4pyBuguYgu8OdiRNTTGzoVCSQ8lt1A8y+EH1rRX3Dw=="></enclosure>
         </item>
-    <item>
-            <title>1.4.0</title>
-            <pubDate>Fri, 27 Nov 2026 13:38:22 +0000</pubDate>
-            <link>https://vault.lpm.dev/</link>
-            <sparkle:version>10.0.2</sparkle:version>
-            <sparkle:shortVersionString>1.4.0 Nightly · 2026-11-27 · c56fed5</sparkle:shortVersionString>
-            <sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>
-            <enclosure url="https://vault.lpm.dev/releases/v1.4.0-nightly.20261127.60.c56fed5/LPM-Vault-1.4.0-nightly.20261127.60.c56fed5.dmg" length="35290620" type="application/octet-stream" sparkle:edSignature="uUtJWgnkOtvcL4aKfWmAcmV0vSkcNWQfMfguyWcDN2Q31iZtmkdrRHuaRgCCw01vKQ647zVNx9lc73/GbBopCg=="></enclosure>
-        <sparkle:channel>nightly</sparkle:channel></item>
     </channel></rss><!-- sparkle-signatures:
-edSignature: pGQ+1vKhvK+VEPF2yDDUFl7YhRpoRvtLyMxompdiL971IJgWIKnaQnTSNW3lN84cRq7mBvImFLlIHQJsFbvDDA==
+edSignature: l5v1/hL77ALbD0PMK9Rc6D+Q5rv2vWRg7c38m6JQT01fbvYjBuxudU9ANf8KTBJMh162JzPuq5J3lt3yjBKnCQ==
 length: 1875
 -->
