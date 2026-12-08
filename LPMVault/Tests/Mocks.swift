@@ -1,10 +1,14 @@
 import Foundation
+import LocalAuthentication
 
 @testable import LPMVault
 
 // MARK: - Mock Keychain Service
 
 final class MockKeychainService: KeychainServiceProtocol, @unchecked Sendable {
+	/// How many times the store installed an authentication context.
+	private(set) var authenticationContextInstalls = 0
+	func setAuthenticationContext(_ context: LAContext?) { authenticationContextInstalls += 1 }
 	var cliAccessPolicies: [String: VaultCliAccess] = [:]
 	var cliAccessChangeCount = 0
 	var failCliAccess = false

@@ -290,7 +290,7 @@ struct VaultProjectSettingsView: View {
 			if access == nil {
 				Text("The CLI approval policy can’t be read.").foregroundStyle(VaultPalette.orangeTintText)
 			} else {
-				Text("When on, the LPM CLI asks for Touch ID or your Mac password before it reads this project’s values. Turning it off asks for Touch ID.")
+				Text("When on, the LPM CLI asks for Touch ID or your Mac password before it reads this project’s values. Turning it off asks for Touch ID or your Mac password.")
 			}
 		} controls: {
 			Toggle("CLI approval", isOn: Binding(
@@ -299,7 +299,7 @@ struct VaultProjectSettingsView: View {
 			))
 			.toggleStyle(VaultSwitchStyle())
 			.controlSize(.small)
-			.disabled(access == nil || store.isChangingCliAccess || !store.canUseLocalSecrets)
+			.disabled(access == nil || store.isChangingCliAccess || store.isConfirmingCliAccessChange || !store.canUseLocalSecrets)
 			.help(VaultCliAccessPresentation(access: access).help)
 			.accessibilityValue(VaultCliAccessPresentation(access: access).accessibilityValue)
 		}

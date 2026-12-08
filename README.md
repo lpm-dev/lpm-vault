@@ -250,7 +250,7 @@ When CLI approval is on, macOS asks for Touch ID or your Mac login password befo
 If the authentication fails or you cancel it, the LPM CLI stops before it runs lifecycle hooks or the main script.
 
 In the sidebar, a lock marks a project that requires CLI approval.
-You can change the setting while LPM Vault is unlocked, with no other authentication prompt.
+You can turn it on while LPM Vault is unlocked, with no other prompt. Turning it off asks for Touch ID or your Mac password every time, however recently you unlocked LPM Vault, because it lets anything that runs the LPM CLI read the project's values without asking.
 The setting applies to every environment of the project on this Mac.
 
 The **Lock** button hides secrets and clears the authentication of LPM Vault. It does not change CLI approval.

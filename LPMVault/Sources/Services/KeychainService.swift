@@ -1090,14 +1090,14 @@ struct SecurityKeychainStoreBackend: KeychainStoreBackend, LPMHomeKeychain {
 	func setCliAccess(service: String, account: String, access: VaultCliAccess) throws -> VaultCliAccess {
 		var query = Self.identityQuery(service: service, account: account)
 		let attributes = try Self.approvalAttributes(access)
-		let status = authentication.withoutPrompts {
+		let saved = try authentication.withoutPrompts {
 			query[kSecUseAuthenticationContext as String] = authentication.current()
-			return SecItemUpdate(query as CFDictionary, attributes as CFDictionary)
+			let status = SecItemUpdate(query as CFDictionary, attributes as CFDictionary)
+			guard status == errSecSuccess else {
+				throw KeychainStoreError.status(operation: "change CLI approval", code: status)
+			}
+			return try cliAccess(service: service, account: account)
 		}
-		guard status == errSecSuccess else {
-			throw KeychainStoreError.status(operation: "change CLI approval", code: status)
-		}
-		let saved = try cliAccess(service: service, account: account)
 		guard saved == access else {
 			throw KeychainStoreError.integrityValidationFailed
 		}

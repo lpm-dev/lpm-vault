@@ -414,6 +414,80 @@ struct VaultStoreTests {
 		#expect(biometric.confirmationReasons.count == 2)
 	}
 
+	@Test("selecting another project takes down a pending prompt to turn CLI approval off")
+	func selectingAnotherProjectTakesDownPendingApprovalOffPrompt() async throws {
+		let (store, keychain, biometric, _) = makeStore(projects: [
+			(id: "first", name: "First", path: "", secrets: [:]),
+			(id: "second", name: "Second", path: "", secrets: [:]),
+		])
+		await store.unlock()
+		store.selectedProjectId = "first"
+		await store.refreshCliAccess()
+		try await waitForCliApprovalLoad(store)
+		await store.changeCliAccess(to: .requireApproval)
+		let installs = keychain.authenticationContextInstalls
+		let changes = keychain.cliAccessChangeCount
+		let prompt = PendingPrompt()
+		biometric.authenticateHandlers = [{ await prompt.answerWhenReleased() }]
+
+		let change = Task { await store.changeCliAccess(to: .automatic) }
+		#expect(try await waitUntil { biometric.confirmationReasons.count == 1 })
+		store.selectedProjectId = "second"
+		await prompt.release(approving: true)
+		await change.value
+
+		#expect(await prompt.sawCancellation, "The prompt's task wasn't cancelled, so its prompt would stay up")
+		#expect(keychain.authenticationContextInstalls == installs, "A superseded prompt installed its context")
+		#expect(keychain.cliAccessChangeCount == changes)
+		#expect(keychain.cliAccessPolicies["first"] == .requireApproval)
+		#expect(!store.isChangingCliAccess)
+	}
+
+	@Test("locking while the prompt to turn CLI approval off shows leaves approval on")
+	func lockingWhileApprovalOffPromptShowsLeavesApprovalOn() async throws {
+		let (store, keychain, biometric, _) = makeStore(projects: [(id: "first", name: "First", path: "", secrets: [:])])
+		await store.unlock()
+		store.selectedProjectId = "first"
+		await store.refreshCliAccess()
+		try await waitForCliApprovalLoad(store)
+		await store.changeCliAccess(to: .requireApproval)
+		let changes = keychain.cliAccessChangeCount
+		let prompt = PendingPrompt()
+		biometric.authenticateHandlers = [{ await prompt.answerWhenReleased() }]
+
+		let change = Task { await store.changeCliAccess(to: .automatic) }
+		#expect(try await waitUntil { biometric.confirmationReasons.count == 1 })
+		#expect(store.isConfirmingCliAccessChange)
+		#expect(!store.isWriting, "A prompt nobody answered yet holds up a write, and with it quitting")
+		#expect(!store.isChangingCliAccess)
+		store.lock()
+		// Locking clears the context itself; the prompt mustn't install one after.
+		let installs = keychain.authenticationContextInstalls
+		await prompt.release(approving: true)
+		await change.value
+
+		#expect(await prompt.sawCancellation)
+		#expect(keychain.authenticationContextInstalls == installs)
+		#expect(keychain.cliAccessChangeCount == changes)
+		#expect(keychain.cliAccessPolicies["first"] == .requireApproval)
+		#expect(!store.isConfirmingCliAccessChange)
+	}
+
+	@Test("turning CLI approval off from a contradictory policy asks for Touch ID")
+	func turningCliApprovalOffFromContradictoryPolicyAsks() async throws {
+		let (store, keychain, biometric, _) = makeStore(projects: [(id: "first", name: "First", path: "", secrets: [:])])
+		keychain.failureError = .contradictoryApproval
+		keychain.unreadableCliAccess = ["first"]
+		await store.unlock()
+		store.selectedProjectId = "first"
+		await store.refreshCliAccess()
+		#expect(try await waitUntil { store.selectedProjectCliAccessContradicts })
+		keychain.unreadableCliAccess = []
+		await store.changeCliAccess(to: .automatic)
+		#expect(biometric.confirmationReasons == ["let the LPM CLI read First without asking"])
+		#expect(keychain.cliAccessPolicies["first"] == .automatic)
+	}
+
 	@Test("a declined Touch ID keeps CLI approval on")
 	func declinedTouchIDKeepsCliApprovalOn() async throws {
 		let (store, keychain, biometric, _) = makeStore(projects: [(id: "first", name: "First", path: "", secrets: [:])])
@@ -7142,4 +7216,31 @@ extension SheetInteractionTests {
 			#expect(text.contains("Lock LPM Vault, auto-lock in \(seconds) \(seconds == 1 ? "second" : "seconds")"), "The title bar's controls say: \(text)")
 		}
 	}
+}
+
+/// A Touch ID prompt that stays up until the test answers it, and records
+/// whether the task that asked was cancelled meanwhile.
+private actor PendingPrompt {
+	private var answer: Bool?
+	private var waiting: [CheckedContinuation<Bool, Never>] = []
+	private(set) var sawCancellation = false
+
+	nonisolated func answerWhenReleased() async -> Bool {
+		let approved = await released()
+		if Task.isCancelled { await noteCancellation() }
+		return approved
+	}
+
+	func release(approving approved: Bool) {
+		answer = approved
+		for continuation in waiting { continuation.resume(returning: approved) }
+		waiting.removeAll()
+	}
+
+	private func released() async -> Bool {
+		if let answer { return answer }
+		return await withCheckedContinuation { waiting.append($0) }
+	}
+
+	private func noteCancellation() { sawCancellation = true }
 }
