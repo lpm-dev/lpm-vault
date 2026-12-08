@@ -371,8 +371,8 @@ struct VaultStoreTests {
 		#expect(!store.isRefreshingLocalState)
 	}
 
-	@Test("CLI approval changes reuse the unlocked session and do not affect another project")
-	func cliApprovalChangesReuseUnlockedSession() async throws {
+	@Test("turning CLI approval on reuses the unlocked session and does not affect another project")
+	func turningCliApprovalOnReusesUnlockedSession() async throws {
 		let (store, keychain, biometric, _) = makeStore(projects: [
 			(id: "first", name: "First", path: "", secrets: [:]),
 			(id: "second", name: "Second", path: "", secrets: [:]),
@@ -389,10 +389,48 @@ struct VaultStoreTests {
 		#expect(store.projectCliAccess["first"] == .requireApproval)
 		#expect(store.projectCliAccess["second"] == .automatic)
 		#expect(biometric.authenticateCallCount == count)
+		#expect(biometric.confirmationReasons.isEmpty)
+	}
+
+	@Test("turning CLI approval off asks for Touch ID every time")
+	func turningCliApprovalOffAsksForTouchIDEveryTime() async throws {
+		let (store, keychain, biometric, _) = makeStore(projects: [
+			(id: "first", name: "First", path: "", secrets: [:]),
+			(id: "second", name: "Second", path: "", secrets: [:]),
+		])
+		await store.unlock()
+		store.selectedProjectId = "first"
+		await store.refreshCliAccess()
+		try await waitForCliApprovalLoad(store)
+		await store.changeCliAccess(to: .requireApproval)
 		await store.changeCliAccess(to: .automatic)
 		#expect(store.selectedProjectCliAccess == .automatic)
-		#expect(store.projectCliAccess["first"] == .automatic)
-		#expect(biometric.authenticateCallCount == count)
+		#expect(keychain.cliAccessPolicies["first"] == .automatic)
+		#expect(store.projectCliAccess["second"] == .automatic)
+		#expect(biometric.confirmationReasons == ["let the LPM CLI read First without asking"])
+
+		await store.changeCliAccess(to: .requireApproval)
+		await store.changeCliAccess(to: .automatic)
+		#expect(biometric.confirmationReasons.count == 2)
+	}
+
+	@Test("a declined Touch ID keeps CLI approval on")
+	func declinedTouchIDKeepsCliApprovalOn() async throws {
+		let (store, keychain, biometric, _) = makeStore(projects: [(id: "first", name: "First", path: "", secrets: [:])])
+		await store.unlock()
+		store.selectedProjectId = "first"
+		await store.refreshCliAccess()
+		try await waitForCliApprovalLoad(store)
+		await store.changeCliAccess(to: .requireApproval)
+		let changes = keychain.cliAccessChangeCount
+		biometric.shouldSucceed = false
+		await store.changeCliAccess(to: .automatic)
+		#expect(biometric.confirmationReasons.count == 1)
+		#expect(store.selectedProjectCliAccess == .requireApproval)
+		#expect(keychain.cliAccessPolicies["first"] == .requireApproval)
+		#expect(keychain.cliAccessChangeCount == changes)
+		#expect(!store.isChangingCliAccess)
+		#expect(store.error == nil)
 	}
 
 	@Test("a locked app cannot change CLI approval")

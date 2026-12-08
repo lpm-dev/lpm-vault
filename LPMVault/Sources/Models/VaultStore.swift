@@ -2685,6 +2685,16 @@ final class VaultStore {
     guard !Task.isCancelled, session == vaultSessionGeneration, isUnlocked,
       selectedProjectId == projectID, cliAccessChangeID == requestID
     else { return }
+    // Turning approval off lets anything that runs the CLI read the project
+    // without asking, so it takes a fresh approval however recently Vault was
+    // unlocked. Turning it on only tightens access and needs none.
+    if access == .automatic {
+      let name = projects.first(where: { $0.id == projectID })?.name.escapingDirectionControls ?? "this env project"
+      guard await confirmSensitiveAction(reason: "let the LPM CLI read \(name) without asking"),
+        !Task.isCancelled, session == vaultSessionGeneration, isUnlocked,
+        selectedProjectId == projectID, cliAccessChangeID == requestID
+      else { return }
+    }
     let result = await persistence.setCliAccess(vaultId: projectID, access: access, authorization: authorization)
     guard session == vaultSessionGeneration, isUnlocked,
       cliAccessProjectRevisions[projectID] == requestID,
