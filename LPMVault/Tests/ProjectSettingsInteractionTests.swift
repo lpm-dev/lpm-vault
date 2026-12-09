@@ -80,6 +80,10 @@ extension SheetInteractionTests {
 			#expect(try await host.waitForText("Project Settings"))
 			#expect(try await host.waitForText("public/favicon.png"))
 			#expect(try await host.waitForText("CLI approval"))
+			#expect(try await host.waitForText("When on, the LPM CLI asks for Touch ID or your Mac password before it reads this project’s values."))
+			for claim in ["Changing it asks", "Turning it off asks", "Turning it on asks"] {
+				#expect(try await !host.text().contains(claim), "Changing CLI approval asks for nothing more: Vault is already unlocked")
+			}
 			try await host.scrollToEnd(ofScrollViewShowing: "CLI approval")
 			#expect(try await host.waitForText("HISTORY", exactly: true))
 			#expect(try await host.waitForText("Delete Locally"))

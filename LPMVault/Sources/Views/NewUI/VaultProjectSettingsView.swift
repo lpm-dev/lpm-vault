@@ -2,8 +2,8 @@ import AppKit
 import SwiftUI
 
 /// A project's settings: its name and icon, which save together, its folder,
-/// its CLI approval, which changes as soon as Touch ID allows it, and
-/// deleting it from this Mac.
+/// its CLI approval, which changes at once with no other prompt, since Vault
+/// is already unlocked, and deleting it from this Mac.
 struct VaultProjectSettingsView: View {
 	@Bindable var store: VaultStore
 	let project: VaultProject
@@ -290,7 +290,7 @@ struct VaultProjectSettingsView: View {
 			if access == nil {
 				Text("The CLI approval policy can’t be read.").foregroundStyle(VaultPalette.orangeTintText)
 			} else {
-				Text("When on, the LPM CLI asks for Touch ID or your Mac password before it reads this project’s values. Turning it off asks for Touch ID or your Mac password.")
+				Text("When on, the LPM CLI asks for Touch ID or your Mac password before it reads this project’s values.")
 			}
 		} controls: {
 			Toggle("CLI approval", isOn: Binding(
@@ -299,7 +299,7 @@ struct VaultProjectSettingsView: View {
 			))
 			.toggleStyle(VaultSwitchStyle())
 			.controlSize(.small)
-			.disabled(access == nil || store.isChangingCliAccess || store.isConfirmingCliAccessChange || !store.canUseLocalSecrets)
+			.disabled(access == nil || store.isChangingCliAccess || !store.canUseLocalSecrets)
 			.help(VaultCliAccessPresentation(access: access).help)
 			.accessibilityValue(VaultCliAccessPresentation(access: access).accessibilityValue)
 		}

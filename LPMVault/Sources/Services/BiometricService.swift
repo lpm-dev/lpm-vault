@@ -95,19 +95,10 @@ final class BiometricService: BiometricServiceProtocol, @unchecked Sendable {
 				evaluatingContexts[identifier] = nativeContext
 				return true
 			}
-			guard isCurrent, !Task.isCancelled else {
-				lock.withLock { _ = evaluatingContexts.removeValue(forKey: identifier) }
-				return .cancelled
-			}
-			// Cancelling the asking task takes its prompt down, as a lock does.
-			let prompt = PromptContext(nativeContext)
+			guard isCurrent else { return .cancelled }
 			do {
-				outcome = try await withTaskCancellationHandler {
-					try await nativeContext.evaluatePolicy(.deviceOwnerAuthentication, localizedReason: reason)
-						? .authenticated : .failed
-				} onCancel: {
-					prompt.context.invalidate()
-				}
+				outcome = try await nativeContext.evaluatePolicy(.deviceOwnerAuthentication, localizedReason: reason)
+					? .authenticated : .failed
 			} catch {
 				outcome = Self.outcome(for: error)
 			}
@@ -160,13 +151,6 @@ final class BiometricService: BiometricServiceProtocol, @unchecked Sendable {
 
 	/// Forgets the last approval and takes down any prompt still showing,
 	/// which then reads as cancelled, as when the vault locks.
-	/// A prompt's context for its cancellation handler. `invalidate()` may be
-	/// called from any thread, as `resetCache()` already does.
-	private final class PromptContext: @unchecked Sendable {
-		let context: LAContext
-		init(_ context: LAContext) { self.context = context }
-	}
-
 	func resetCache() {
 		let contexts = lock.withLock {
 			cacheEpoch &+= 1

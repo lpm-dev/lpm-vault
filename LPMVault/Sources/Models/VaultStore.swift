@@ -1401,12 +1401,7 @@ final class VaultStore {
   private var cliAccessProjectRevisions: [String: UUID] = [:]
   private var cliAccessChangeID: UUID?
   private var cliAccessChangeAuthorization: CommitAuthorization?
-  /// The Touch ID prompt turning approval off waits on, which cancelling the
-  /// change takes down.
-  private var cliAccessConfirmation: Task<Bool, Never>?
   var isChangingCliAccess: Bool { cliAccessChangeID != nil }
-  /// Whether a prompt to turn CLI approval off is showing.
-  var isConfirmingCliAccessChange: Bool { cliAccessConfirmation != nil }
 
   // Auth state
   var currentUser: LPMUser? {
@@ -2663,27 +2658,13 @@ final class VaultStore {
   }
 
   func changeCliAccess(to access: VaultCliAccess) async {
-    guard canChangeCliAccess(to: access), let projectID = selectedProjectId else { return }
-    // Turning approval off lets anything that runs the CLI read the project
-    // without asking, so it takes a fresh approval however recently Vault was
-    // unlocked. Turning it on only tightens access and needs none. The prompt
-    // comes before the change starts, so a pending prompt holds up no write,
-    // no quit and no refresh.
-    if access == .automatic {
-      let session = vaultSessionGeneration
-      let name = projects.first(where: { $0.id == projectID })?.name.escapingDirectionControls ?? "this env project"
-      let confirmation = Task { [weak self] in
-        await self?.confirmSensitiveAction(reason: "let the LPM CLI read \(name) without asking") ?? false
-      }
-      cliAccessConfirmation = confirmation
-      let approved = await confirmation.value
-      if cliAccessConfirmation == confirmation { cliAccessConfirmation = nil }
-      guard approved, !Task.isCancelled, session == vaultSessionGeneration,
-        selectedProjectId == projectID, canChangeCliAccess(to: access)
-      else { return }
-    }
     let write = writes.begin()
     defer { writes.end(write) }
+    guard isUnlocked, let projectID = selectedProjectId,
+      projectBelongsToSelectedAccount(projectID),
+      selectedProjectCliAccess.map({ $0 != access }) ?? selectedProjectCliAccessContradicts,
+      !isChangingCliAccess
+    else { return }
     invalidateProjectLoad()
     let requestID = UUID()
     let authorization = CommitAuthorization()
@@ -2813,20 +2794,7 @@ final class VaultStore {
     projectCliAccess = merged
   }
 
-  /// Whether the selected project's CLI approval can change to `access` now:
-  /// Vault is unlocked, the policy differs or contradicts itself, and no
-  /// change or prompt for one is under way.
-  private func canChangeCliAccess(to access: VaultCliAccess) -> Bool {
-    guard isUnlocked, let projectID = selectedProjectId,
-      projectBelongsToSelectedAccount(projectID),
-      selectedProjectCliAccess.map({ $0 != access }) ?? selectedProjectCliAccessContradicts
-    else { return false }
-    return !isChangingCliAccess && !isConfirmingCliAccessChange
-  }
-
   private func cancelCliAccessChange() {
-    cliAccessConfirmation?.cancel()
-    cliAccessConfirmation = nil
     cliAccessChangeAuthorization?.invalidate()
     cliAccessChangeAuthorization = nil
     cliAccessChangeID = nil
@@ -6104,10 +6072,9 @@ final class VaultStore {
     }
   }
 
-  /// Asks the person to authenticate, every time, however recently they
-  /// unlocked, for an action that sends values off the Mac or that lets other
-  /// programs read them without asking, such as turning CLI approval off.
-  /// Reading and copying values on the Mac asks nothing more than unlocking did.
+  /// Asks the person to authenticate for an action that sends values off the
+  /// Mac, every time, however recently they unlocked. Reading and copying
+  /// values on the Mac asks nothing more than unlocking did.
   func confirmSensitiveAction(reason: String) async -> Bool {
     guard isUnlocked else { return false }
     let sessionGeneration = vaultSessionGeneration
