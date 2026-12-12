@@ -826,6 +826,22 @@ struct KeychainAuthenticationContextTests {
 			#expect(authentication.current().interactionNotAllowed, "After locking, a read that can't ask fails instead")
 		}
 	}
+
+	@Test("changing CLI approval leaves the unlock's context able to ask afterwards")
+	func changingCliApprovalLeavesUnlockContextAbleToAsk() {
+		let authentication = KeychainAuthenticationContext()
+		let unlock = LAContext()
+		authentication.replace(with: unlock)
+		let backend = SecurityKeychainStoreBackend(authentication: authentication)
+		// The fixture service holds no item, so the change fails; the context
+		// must still be restored whether it succeeds or not.
+		let service = "dev.lpm.vault.approval-context-fixture.\(UUID().uuidString)"
+		#expect(throws: (any Error).self) {
+			try backend.setCliAccess(service: service, account: "values", access: .automatic)
+		}
+		#expect(authentication.current() === unlock)
+		#expect(!unlock.interactionNotAllowed, "Reads after the change can ask again")
+	}
 }
 
 @Suite("Shared Keychain migration")
