@@ -2731,6 +2731,7 @@ final class VaultStore {
     switch result {
     case .success(let saved):
       projectCliAccess[projectID] = saved
+      notifyAgentVaultInvalidated(vaultId: projectID, generation: effectiveVaultGeneration(for: projectID) ^ 1)
       guard !Task.isCancelled, selectedProjectId == projectID,
         cliAccessChangeID == requestID
       else { return }
@@ -6623,6 +6624,7 @@ final class VaultStore {
       selectedEnvironment == environment,
       let initialProject = selectedProject
     else { throw CancellationError() }
+    let session = vaultSessionGeneration
 
     let authoritativeProtection: ProtectionRecord?
     switch await persistence.protectionRecord(vaultId: projectId) {
@@ -6635,37 +6637,45 @@ final class VaultStore {
     if isProtected && includeHiddenValues {
       let approved = await confirmSensitiveAction(reason: "export hidden secrets from \(initialProject.name) to a .env file")
       guard approved else { throw CancellationError() }
-      guard canUseLocalSecrets,
-        selectedProjectId == projectId,
-        selectedEnvironment == environment,
-        selectedProject != nil
-      else { throw CancellationError() }
     }
+    guard canUseLocalSecrets,
+      session == vaultSessionGeneration,
+      selectedProjectId == projectId,
+      selectedEnvironment == environment,
+      let project = selectedProject
+    else { throw CancellationError() }
 
-    guard let project = selectedProject else { throw CancellationError() }
     let requestId = UUID()
     let authorization = EnvFileExportAuthorization()
     let rawSecrets = project.secrets(for: environment)
     let secrets: [String: String]
     var omittedHiddenCount = 0
+    var omittedTaintedPublicCount = 0
     if let protectionRecord = authoritativeProtection, !includeHiddenValues {
       let allowedPublic = Set(protectionRecord.`public`[environment] ?? [])
-      let hiddenValues = rawSecrets.compactMap { key, value -> String? in
-        guard !VaultSecretClassifier.hasPublicPrefix(key) && !allowedPublic.contains(key),
-          value.utf8.count >= 6
-        else { return nil }
-        return value
+      let schemaSecrets = schemaSecretKeys(in: projectId)
+      var hiddenValuesAcrossProject: [String] = []
+      for (envName, envMap) in project.environments {
+        let envPublic = Set(protectionRecord.`public`[envName] ?? [])
+        for (key, value) in envMap where !value.isEmpty {
+          let isEnvPublic = !schemaSecrets.contains(key)
+            && (VaultSecretClassifier.hasPublicPrefix(key) || envPublic.contains(key))
+          if !isEnvPublic {
+            hiddenValuesAcrossProject.append(value)
+          }
+        }
       }
       var filtered: [String: String] = [:]
       filtered.reserveCapacity(rawSecrets.count)
       for (key, value) in rawSecrets {
-        let isPublic = VaultSecretClassifier.hasPublicPrefix(key) || allowedPublic.contains(key)
+        let isPublic = !schemaSecrets.contains(key)
+          && (VaultSecretClassifier.hasPublicPrefix(key) || allowedPublic.contains(key))
         guard isPublic else {
           omittedHiddenCount += 1
           continue
         }
-        if hiddenValues.contains(where: { value.contains($0) }) {
-          omittedHiddenCount += 1
+        if Self.publicValueContainsHiddenSecret(value, hiddenValues: hiddenValuesAcrossProject) {
+          omittedTaintedPublicCount += 1
           continue
         }
         filtered[key] = value
@@ -6700,7 +6710,37 @@ final class VaultStore {
       let noun = omittedHiddenCount == 1 ? "hidden secret was" : "hidden secrets were"
       warnings.append("\(omittedHiddenCount) \(noun) omitted because secret hiding is enabled.")
     }
+    if omittedTaintedPublicCount > 0 {
+      let detail = omittedTaintedPublicCount == 1
+        ? "public key was omitted because its value matched a hidden secret."
+        : "public keys were omitted because their values matched a hidden secret."
+      warnings.append("\(omittedTaintedPublicCount) \(detail)")
+    }
     return warnings
+  }
+
+  private static func publicValueContainsHiddenSecret(_ value: String, hiddenValues: [String]) -> Bool {
+    guard !value.isEmpty, !hiddenValues.isEmpty else { return false }
+    let decodedValue = value.removingPercentEncoding
+    for secret in hiddenValues where !secret.isEmpty {
+      if value == secret || decodedValue == secret {
+        return true
+      }
+      guard secret.utf8.count >= 6 else { continue }
+      if value.contains(secret) {
+        return true
+      }
+      if let decodedValue, decodedValue.contains(secret) {
+        return true
+      }
+      if let encodedSecret = secret.addingPercentEncoding(withAllowedCharacters: .alphanumerics),
+        encodedSecret != secret,
+        value.contains(encodedSecret)
+      {
+        return true
+      }
+    }
+    return false
   }
 
   /// What `home` holds that moving it would take; nil when it can't be read.

@@ -1749,6 +1749,7 @@ struct VaultWorkspaceView: View {
 			onProjectSettings: { openProjectSettings(project, focusingName: false) },
 			editedKeys: store.keyDrafts.editedKeys(in: project.id),
 			publicKeys: {
+				guard store.hasLoadedProtectionState(for: project.id) else { return [] }
 				if let record = store.protectionRecords[project.id] {
 					if case .environment(let env) = mode {
 						var keys = Set(record.`public`[env] ?? [])
@@ -1778,7 +1779,6 @@ struct VaultWorkspaceView: View {
 						return keys
 					}
 				}
-				guard store.hasLoadedProtectionState(for: project.id) else { return [] }
 				return store.publicKeys(in: project.id)
 			}(),
 			valueChecks: VaultValueCheckPresentation(

@@ -1333,7 +1333,7 @@ private struct VaultMatrixRow: View {
 					Spacer(minLength: 0)
 					VaultKeyStatusMarks(
 						invalid: checks.invalidKeys.contains(key),
-						missing: snapshot.isMissingSomewhere(key),
+						missing: totalConfiguredEnvironments < environments.count,
 						drifts: snapshot.hasDrift(for: key),
 						slotted: true,
 						emphasized: hovering || isSelected

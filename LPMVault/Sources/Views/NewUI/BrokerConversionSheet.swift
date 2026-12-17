@@ -42,7 +42,6 @@ struct BrokerConversionSheet: View {
 	@State private var confirmedHost: String = ""
 	@State private var trustPreset: String = "system"
 	@State private var customCaPem: String = ""
-	@State private var trustEdited = false
 	@State private var aliasMatches: [PostgresCredentialAliasMatch] = []
 	// API key state
 	@State private var selectedPresetId: String = "custom"
@@ -51,12 +50,21 @@ struct BrokerConversionSheet: View {
 	@State private var stickyAdminClass = false
 	@State private var hostsText: String = ""
 	@State private var placementChoice: PlacementChoice = .bearer
-	@State private var placementEdited = false
 	@State private var headerName: String = "x-api-key"
 	@State private var basicUsername: String = ""
 	@State private var queryParam: String = "apikey"
+	struct FormBaseline: Equatable {
+		var trustPreset: String = "system"
+		var customCaPem: String = ""
+		var placementChoice: PlacementChoice = .bearer
+		var headerName: String = "x-api-key"
+		var basicUsername: String = ""
+		var queryParam: String = "apikey"
+		var pathPrefix: String = ""
+	}
+
 	@State private var pathPrefix: String = ""
-	@State private var pathPolicyEdited = false
+	@State private var formBaseline = FormBaseline()
 	@State private var customPlaceholderPrefix: String = "lpm_"
 	// Disk cleanup preview
 	@State private var diskMatches: [EnvFileCleanupMatch] = []
@@ -108,8 +116,30 @@ struct BrokerConversionSheet: View {
 	}
 
 	private var isUnsupportedInBroker: Bool {
-		let candidate = activePreset ?? detectedPreset
-		return candidate?.rustPresetId == "prisma-accelerate"
+		Self.isUnsupportedPreset(activePreset: activePreset, detectedPreset: detectedPreset)
+	}
+
+	private var trustEdited: Bool {
+		trustPreset != formBaseline.trustPreset || customCaPem != formBaseline.customCaPem
+	}
+
+	private var placementEdited: Bool {
+		placementChoice != formBaseline.placementChoice
+			|| headerName != formBaseline.headerName
+			|| basicUsername != formBaseline.basicUsername
+			|| queryParam != formBaseline.queryParam
+	}
+
+	private var pathPolicyEdited: Bool {
+		pathPrefix != formBaseline.pathPrefix
+	}
+
+	static func isUnsupportedPreset(
+		activePreset: ApiKeyProviderPreset?,
+		detectedPreset: ApiKeyProviderPreset?
+	) -> Bool {
+		detectedPreset?.rustPresetId == "prisma-accelerate"
+			|| activePreset?.rustPresetId == "prisma-accelerate"
 	}
 
 	private var scanTriggerId: String {
@@ -188,8 +218,12 @@ struct BrokerConversionSheet: View {
 		.background(VaultPalette.content)
 		.task(id: scanTriggerId) {
 			if initializedTargetId != target.id {
+				let previousTrigger = scanTriggerId
 				initializeState()
 				initializedTargetId = target.id
+				if scanTriggerId != previousTrigger {
+					return
+				}
 			}
 			await scanDiskMatches()
 		}
@@ -326,7 +360,6 @@ struct BrokerConversionSheet: View {
 					}
 					.pickerStyle(.segmented)
 					.labelsHidden()
-					.onChange(of: trustPreset) { _, _ in trustEdited = true }
 
 					if trustPreset == "custom-ca" {
 						TextEditor(text: $customCaPem)
@@ -335,7 +368,6 @@ struct BrokerConversionSheet: View {
 							.padding(6)
 							.background(RoundedRectangle(cornerRadius: 7).fill(VaultPalette.control))
 							.overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(VaultPalette.inputBorder, lineWidth: 1))
-							.onChange(of: customCaPem) { _, _ in trustEdited = true }
 					}
 				}
 			} else if let existing = existingBinding, case .postgresql(let pgSpec) = existing.spec {
@@ -365,7 +397,6 @@ struct BrokerConversionSheet: View {
 					}
 					.pickerStyle(.segmented)
 					.labelsHidden()
-					.onChange(of: trustPreset) { _, _ in trustEdited = true }
 
 					if trustPreset == "custom-ca" {
 						TextEditor(text: $customCaPem)
@@ -374,7 +405,6 @@ struct BrokerConversionSheet: View {
 							.padding(6)
 							.background(RoundedRectangle(cornerRadius: 7).fill(VaultPalette.control))
 							.overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(VaultPalette.inputBorder, lineWidth: 1))
-							.onChange(of: customCaPem) { _, _ in trustEdited = true }
 					}
 				}
 			} else {
@@ -473,7 +503,6 @@ struct BrokerConversionSheet: View {
 				}
 				.pickerStyle(.segmented)
 				.labelsHidden()
-				.onChange(of: placementChoice) { _, _ in placementEdited = true }
 
 				if placementChoice == .header {
 					TextField(vaultPrompt: "Header name (e.g. x-api-key)", text: $headerName)
@@ -482,7 +511,6 @@ struct BrokerConversionSheet: View {
 						.padding(.horizontal, 10)
 						.frame(height: 30)
 						.vaultInputBox()
-						.onChange(of: headerName) { _, _ in placementEdited = true }
 				} else if placementChoice == .basicPassword {
 					TextField(vaultPrompt: "Optional Basic auth username (e.g. api)", text: $basicUsername)
 						.textFieldStyle(.plain)
@@ -490,7 +518,6 @@ struct BrokerConversionSheet: View {
 						.padding(.horizontal, 10)
 						.frame(height: 30)
 						.vaultInputBox()
-						.onChange(of: basicUsername) { _, _ in placementEdited = true }
 				} else if placementChoice == .query {
 					TextField(vaultPrompt: "Query parameter name", text: $queryParam)
 						.textFieldStyle(.plain)
@@ -498,7 +525,6 @@ struct BrokerConversionSheet: View {
 						.padding(.horizontal, 10)
 						.frame(height: 30)
 						.vaultInputBox()
-						.onChange(of: queryParam) { _, _ in placementEdited = true }
 					VaultInlineWarning(text: "Query-parameter credentials can appear in upstream proxy logs. Restrict the path prefix whenever possible.")
 				}
 
@@ -511,7 +537,6 @@ struct BrokerConversionSheet: View {
 				.padding(.horizontal, 10)
 				.frame(height: 30)
 				.vaultInputBox()
-				.onChange(of: pathPrefix) { _, _ in pathPolicyEdited = true }
 			}
 		}
 	}
@@ -649,10 +674,20 @@ struct BrokerConversionSheet: View {
 		}
 	}
 
+	private func snapshotFormBaseline() {
+		formBaseline = FormBaseline(
+			trustPreset: trustPreset,
+			customCaPem: customCaPem,
+			placementChoice: placementChoice,
+			headerName: headerName,
+			basicUsername: basicUsername,
+			queryParam: queryParam,
+			pathPrefix: pathPrefix
+		)
+	}
+
 	private func initializeState() {
-		trustEdited = false
-		placementEdited = false
-		pathPolicyEdited = false
+		defer { snapshotFormBaseline() }
 		customCaPem = ""
 
 		if let existing = existingBinding {
@@ -774,11 +809,13 @@ struct BrokerConversionSheet: View {
 		let folderURL = URL(fileURLWithPath: folder)
 		let formsSnapshot = forms
 		let secretsSnapshot = secretValues
+		let pgGroupKey = kind == .database ? parsedPG?.credentialGroupKey : nil
 		let matches = await BlockingWork.run {
 			EnvFileCommentCleaner.scan(
 				projectFolder: folderURL,
 				keysAndHiddenForms: formsSnapshot,
-				secretValues: secretsSnapshot
+				secretValues: secretsSnapshot,
+				pgCredentialGroupKey: pgGroupKey
 			)
 		}
 		guard !Task.isCancelled else { return }
@@ -788,6 +825,7 @@ struct BrokerConversionSheet: View {
 
 	private func applyPreset(id: String) {
 		guard let preset = ApiKeyProviderCatalog.presets.first(where: { $0.id == id }) else { return }
+		defer { snapshotFormBaseline() }
 		if preset.requiresTenantHost {
 			let envValues = project.environments[target.environment] ?? [:]
 			if let inferred = ApiKeyProviderCatalog.inferTenantHost(presetId: preset.id, environmentValues: envValues) {
@@ -827,8 +865,6 @@ struct BrokerConversionSheet: View {
 		} else {
 			pathPrefix = ""
 		}
-		placementEdited = false
-		pathPolicyEdited = false
 	}
 
 	private func appendHost(_ host: String) {
@@ -866,22 +902,10 @@ struct BrokerConversionSheet: View {
 	}
 
 	static func makeHttpHiddenForm(prefix: String, hosts: [String]) -> String {
-		let sanitizedPrefix = String(prefix.unicodeScalars.filter { $0.value >= 0x20 && $0.value != 0x7F })
-		let sanitizedHosts = hosts.map { host in
-			String(host.unicodeScalars.filter { $0.value >= 0x20 && $0.value != 0x7F })
-		}
+		let sanitizedPrefix = BrokerDisplaySanitizer.sanitize(prefix)
+		let sanitizedHosts = hosts.map { BrokerDisplaySanitizer.sanitize($0) }
 		let raw = "\(sanitizedPrefix)*** → \(sanitizedHosts.joined(separator: ", "))"
-		if raw.utf8.count <= 256 { return raw }
-		var result = ""
-		var usedBytes = 0
-		let ellipsisBytes = "…".utf8.count
-		for scalar in raw.unicodeScalars {
-			let bytes = scalar.utf8.count
-			if usedBytes + bytes + ellipsisBytes > 256 { break }
-			result.unicodeScalars.append(scalar)
-			usedBytes += bytes
-		}
-		return result + "…"
+		return BrokerDisplaySanitizer.truncateUTF8(raw, maxBytes: 256)
 	}
 
 	private func resolvePgTrust(existing: ProjectBindingsRecord.PgUpstreamTrust? = nil) -> ProjectBindingsRecord.PgUpstreamTrust {
@@ -982,6 +1006,9 @@ struct BrokerConversionSheet: View {
 					? [PostgresCredentialAliasMatch(environment: target.environment, key: target.key, parsed: pg, createsBinding: true)]
 					: aliasMatches
 
+				let resolvedPrimaryTrust = resolvePgTrust()
+				let propagatePrimaryTrust = trustEdited || trustPreset == "custom-ca"
+
 				for match in allMatches {
 					if let rawVal = project.value(for: match.key, in: match.environment), !rawVal.isEmpty {
 						purgeValues.append(Self.secretBytes(from: rawVal))
@@ -1013,7 +1040,7 @@ struct BrokerConversionSheet: View {
 							requireChannelBinding: matchPg.requireChannelBinding,
 							requireAuth: matchPg.requireAuth,
 							plaintextLoopback: matchPg.plaintextLoopback,
-							trust: isPrimary ? resolvePgTrust() : matchPg.trustPreset,
+							trust: (isPrimary || propagatePrimaryTrust) ? resolvedPrimaryTrust : matchPg.trustPreset,
 							routingOptions: matchPg.routingOptions,
 							discreteKeys: match.discreteKeys
 						)

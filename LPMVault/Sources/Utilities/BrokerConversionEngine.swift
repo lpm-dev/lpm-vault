@@ -140,6 +140,65 @@ enum VaultSecretClassifier {
 	}
 }
 
+// MARK: - Metadata Display Sanitizer
+
+enum BrokerDisplaySanitizer {
+	/// Exact parity with Rust `is_disallowed_metadata_char` (`stored_env.rs`).
+	static func isDisallowedMetadataScalar(_ scalar: Unicode.Scalar) -> Bool {
+		let v = scalar.value
+		return v <= 0x1F
+			|| (v >= 0x7F && v <= 0x9F)
+			|| v == 0x00AD
+			|| (v >= 0x200B && v <= 0x200F)
+			|| (v >= 0x2028 && v <= 0x202E)
+			|| (v >= 0x2060 && v <= 0x206F)
+			|| v == 0x2800
+			|| v == 0x3164
+			|| v == 0xFEFF
+			|| v == 0xFFA0
+			|| (v >= 0xFFF0 && v <= 0xFFFB)
+			|| v == 0x110BD
+			|| v == 0x110CD
+			|| (v >= 0x13430 && v <= 0x1343F)
+			|| (v >= 0x1BCA0 && v <= 0x1BCA3)
+			|| (v >= 0x1D173 && v <= 0x1D17A)
+			|| (v >= 0xE0000 && v <= 0xE0FFF)
+	}
+
+	static func sanitize(_ raw: String, replaceWith: Character? = nil) -> String {
+		var out = ""
+		out.reserveCapacity(raw.count)
+		for scalar in raw.unicodeScalars {
+			if isDisallowedMetadataScalar(scalar) {
+				if let replacement = replaceWith {
+					out.append(replacement)
+				}
+			} else {
+				out.unicodeScalars.append(scalar)
+			}
+		}
+		return out
+	}
+
+	static func truncateUTF8(_ raw: String, maxBytes: Int) -> String {
+		guard raw.utf8.count > maxBytes else { return raw }
+		let ellipsis = "…"
+		let ellipsisBytes = ellipsis.utf8.count
+		guard maxBytes > ellipsisBytes else {
+			return String(raw.prefix(max(0, maxBytes)))
+		}
+		var out = ""
+		var usedBytes = 0
+		for scalar in raw.unicodeScalars {
+			let bytes = scalar.utf8.count
+			if usedBytes + bytes + ellipsisBytes > maxBytes { break }
+			out.unicodeScalars.append(scalar)
+			usedBytes += bytes
+		}
+		return out + ellipsis
+	}
+}
+
 // MARK: - Database URL & Credential Group Parser
 
 struct ParsedPostgresCredential: Equatable, Sendable {
@@ -171,10 +230,7 @@ struct ParsedPostgresCredential: Equatable, Sendable {
 	}
 
 	private static func sanitizeDisplayComponent(_ raw: String) -> String {
-		String(raw.unicodeScalars.map { scalar -> Character in
-			let v = scalar.value
-			return (v < 0x20 || v == 0x7F || (v >= 0x80 && v <= 0x9F)) ? "_" : Character(scalar)
-		})
+		BrokerDisplaySanitizer.sanitize(raw, replaceWith: "_")
 	}
 
 	var hiddenDisplayForm: String {
@@ -201,10 +257,7 @@ struct ParsedPostgresCredential: Equatable, Sendable {
 		if !parts.isEmpty {
 			base += "?" + parts.joined(separator: "&")
 		}
-		if base.utf8.count > 252 {
-			return String(base.prefix(250)) + "…"
-		}
-		return base
+		return BrokerDisplaySanitizer.truncateUTF8(base, maxBytes: 256)
 	}
 
 	var targetLabel: String {
@@ -396,25 +449,41 @@ enum PostgresCredentialParser {
 				{
 					seen.insert(id)
 					matches.append(.init(environment: envName, key: key, parsed: other, createsBinding: true))
-				} else if value == primary.password,
-					let (discreteParsed, discrete) = detectDiscretePostgresGroup(
+				} else if value == primary.password {
+					if let (discreteParsed, discrete) = detectDiscretePostgresGroup(
 						passwordKey: key,
 						primary: primary,
 						environmentValues: envValues
-					)
-				{
-					seen.insert(id)
-					matches.append(.init(
-						environment: envName,
-						key: key,
-						parsed: discreteParsed,
-						createsBinding: true,
-						discreteKeys: discrete
-					))
+					) {
+						seen.insert(id)
+						matches.append(.init(
+							environment: envName,
+							key: key,
+							parsed: discreteParsed,
+							createsBinding: true,
+							discreteKeys: discrete
+						))
+					} else if isBarePostgresPasswordKey(key) {
+						seen.insert(id)
+						matches.append(.init(
+							environment: envName,
+							key: key,
+							parsed: nil,
+							createsBinding: false
+						))
+					}
 				}
 			}
 		}
 		return matches
+	}
+
+	private static let barePostgresPasswordKeys: Set<String> = [
+		"PGPASSWORD", "POSTGRES_PASSWORD", "POSTGRESQL_PASSWORD", "DB_PASSWORD", "DATABASE_PASSWORD",
+	]
+
+	private static func isBarePostgresPasswordKey(_ key: String) -> Bool {
+		barePostgresPasswordKeys.contains(key.uppercased())
 	}
 
 	/// Matches genuine discrete PostgreSQL credential variable groups in `environmentValues`
@@ -440,9 +509,13 @@ enum PostgresCredentialParser {
 			return nil
 		}
 
-		let lookup = Dictionary(uniqueKeysWithValues: environmentValues.keys.map { ($0.uppercased(), $0) })
+		let lookup = Dictionary(
+			environmentValues.keys.map { ($0.uppercased(), $0) },
+			uniquingKeysWith: { min($0, $1) }
+		)
 		let hostKey = lookup["\(prefix)HOST"]
-		let portKey = lookup["\(prefix)PORT"]
+		let existingPortKey = lookup["\(prefix)PORT"]
+		let effectivePortKey = existingPortKey ?? "\(prefix)PORT"
 		let userKey = lookup["\(prefix)USER"] ?? lookup["\(prefix)USERNAME"]
 		let dbKey = lookup["\(prefix)DATABASE"] ?? lookup["\(prefix)DB"] ?? lookup["\(prefix)NAME"]
 
@@ -453,8 +526,8 @@ enum PostgresCredentialParser {
 			return nil
 		}
 		let companionPort: UInt16 = {
-			guard let portKey,
-				let raw = environmentValues[portKey]?.trimmingCharacters(in: .whitespacesAndNewlines),
+			guard let existingPortKey,
+				let raw = environmentValues[existingPortKey]?.trimmingCharacters(in: .whitespacesAndNewlines),
 				let parsed = UInt16(raw), parsed > 0
 			else { return primary.port }
 			return parsed
@@ -487,7 +560,7 @@ enum PostgresCredentialParser {
 		}
 		let keys = ProjectBindingsRecord.PgDiscreteKeys(
 			hostKey: hostKey,
-			portKey: portKey,
+			portKey: effectivePortKey,
 			userKey: userKey,
 			databaseKey: dbKey
 		)
@@ -1475,8 +1548,14 @@ enum ApiKeyProviderCatalog {
 			return presets.first { $0.id == "prisma-accelerate" }
 		}
 
-		// Name-assisted detection requires a secret-shaped value (never URLs, IDs, or short words).
-		guard !looksLikeNonSecretValue(trimmed, upperKey: upperKey), trimmed.utf8.count >= 16 else {
+		// Name-assisted detection requires a secret-shaped value (never URLs, IDs, publishable keys, or short words).
+		guard !looksLikeNonSecretValue(trimmed, upperKey: upperKey),
+			!upperKey.contains("PUBLISHABLE"),
+			!upperKey.contains("PUBLIC"),
+			!trimmed.hasPrefix("pk_live_"),
+			!trimmed.hasPrefix("pk_test_"),
+			trimmed.utf8.count >= 16
+		else {
 			return nil
 		}
 		let hasSecretKeyHint = upperKey.contains("KEY") || upperKey.contains("TOKEN") || upperKey.contains("SECRET")
@@ -1543,7 +1622,8 @@ enum EnvFileCommentCleaner {
 	static func scan(
 		projectFolder: URL,
 		keysAndHiddenForms: [String: String],
-		secretValues: Set<String> = []
+		secretValues: Set<String> = [],
+		pgCredentialGroupKey: String? = nil
 	) -> [EnvFileCleanupMatch] {
 		guard !keysAndHiddenForms.isEmpty || !secretValues.isEmpty,
 			let entries = try? FileManager.default.contentsOfDirectory(
@@ -1608,7 +1688,8 @@ enum EnvFileCommentCleaner {
 						key: key,
 						decodedValue: decodedValue,
 						keysAndHiddenForms: keysAndHiddenForms,
-						secretValues: secretValues
+						secretValues: secretValues,
+						pgCredentialGroupKey: pgCredentialGroupKey
 					)
 				}
 				if valueMatched {
@@ -1634,7 +1715,8 @@ enum EnvFileCommentCleaner {
 		key: String,
 		decodedValue: String,
 		keysAndHiddenForms: [String: String],
-		secretValues: Set<String>
+		secretValues: Set<String>,
+		pgCredentialGroupKey: String?
 	) -> Bool {
 		guard !decodedValue.isEmpty else { return false }
 		// 1. Exact whole-value match for a converted key or long secret (>= 12 bytes)
@@ -1644,12 +1726,18 @@ enum EnvFileCommentCleaner {
 				return true
 			}
 		}
-		// 2. Parsed PostgreSQL URL password component match (handles short passwords safely).
+		// 2. Parsed PostgreSQL URL password component match (scoped to the converted
+		//    credential group when known so unrelated databases sharing a dev password stay untouched).
 		if let parsedPG = PostgresCredentialParser.parse(decodedValue),
 			!parsedPG.password.isEmpty,
 			secretValues.contains(parsedPG.password)
 		{
-			return true
+			if pgCredentialGroupKey == nil
+				|| parsedPG.credentialGroupKey == pgCredentialGroupKey
+				|| keysAndHiddenForms[key] != nil
+			{
+				return true
+			}
 		}
 		// 3. Substring match ONLY for long high-entropy secrets (>= 16 bytes).
 		return secretValues.contains(where: { $0.utf8.count >= 16 && decodedValue.contains($0) })
@@ -1702,7 +1790,7 @@ enum EnvFileCommentCleaner {
 				}
 				collected.append(ch)
 			}
-			if lineIdx + 1 >= lines.count || isLikelyEnvAssignmentLine(lines[lineIdx + 1]) {
+			if lineIdx + 1 >= lines.count || isSelfContainedQuotedEnvAssignmentLine(lines[lineIdx + 1], quote: quote) {
 				return (String(trimmedStart.dropFirst()).trimmingCharacters(in: .whitespaces), startLineIndex)
 			}
 			collected.append("\n")
@@ -1711,7 +1799,7 @@ enum EnvFileCommentCleaner {
 		}
 	}
 
-	private static func isLikelyEnvAssignmentLine(_ line: String) -> Bool {
+	private static func isSelfContainedQuotedEnvAssignmentLine(_ line: String, quote: Character) -> Bool {
 		let trimmed = line.trimmingCharacters(in: .whitespaces)
 		guard !trimmed.isEmpty, !trimmed.hasPrefix("#") else { return false }
 		let body = trimmed.hasPrefix("export ")
@@ -1719,20 +1807,34 @@ enum EnvFileCommentCleaner {
 			: trimmed
 		guard let eq = body.firstIndex(of: "=") else { return false }
 		let key = body[..<eq]
-		let afterEq = body[body.index(after: eq)...]
-		// Distinguish KEY=value from base64 padding (`...=` or `...==`).
-		guard !key.isEmpty, !afterEq.isEmpty, afterEq != "=" else { return false }
+		let afterEq = body[body.index(after: eq)...].drop(while: { $0 == " " || $0 == "\t" })
+		guard !key.isEmpty, afterEq.first == quote else { return false }
 		guard let first = key.unicodeScalars.first,
 			(first.value >= 0x41 && first.value <= 0x5A)
 				|| (first.value >= 0x61 && first.value <= 0x7A)
 				|| first.value == 0x5F
 		else { return false }
-		return key.unicodeScalars.allSatisfy { s in
+		guard key.unicodeScalars.allSatisfy({ s in
 			(s.value >= 0x41 && s.value <= 0x5A)
 				|| (s.value >= 0x61 && s.value <= 0x7A)
 				|| (s.value >= 0x30 && s.value <= 0x39)
 				|| s.value == 0x5F
+		}) else { return false }
+		var escaped = false
+		for ch in afterEq.dropFirst() {
+			if escaped {
+				escaped = false
+				continue
+			}
+			if ch == "\\" && quote == "\"" {
+				escaped = true
+				continue
+			}
+			if ch == quote {
+				return true
+			}
 		}
+		return false
 	}
 
 	/// Applies the selected comment replacements atomically and returns a

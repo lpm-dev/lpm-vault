@@ -1,4 +1,5 @@
 import CryptoKit
+import Darwin
 import Foundation
 
 extension VaultStore {
@@ -26,7 +27,26 @@ extension VaultStore {
 	func effectiveVaultGeneration(for projectId: String) -> UInt64 {
 		let protGen = protectionRecords[projectId]?.generation ?? 0
 		let bindingsGen = brokerBindingsByProject[projectId]?.generation ?? 0
-		return ((protGen & 0xFFFF_FFFF) << 32) | (bindingsGen & 0xFFFF_FFFF)
+		return Self.combineGenerations(protection: protGen, bindings: bindingsGen)
+	}
+
+	/// Matches `AgentService.combineGenerations(protection:bindings:)` so
+	/// `invalidate_vault` and cached approval windows share one generation space.
+	static func combineGenerations(protection: UInt64, bindings: UInt64) -> UInt64 {
+		if protection == 0 && bindings == 0 {
+			return 0
+		}
+		var raw = Data(capacity: 16)
+		var p = protection.littleEndian
+		var b = bindings.littleEndian
+		withUnsafeBytes(of: &p) { raw.append(contentsOf: $0) }
+		withUnsafeBytes(of: &b) { raw.append(contentsOf: $0) }
+		let digest = SHA256.hash(data: raw)
+		var value: UInt64 = 0
+		for byte in digest.prefix(8) {
+			value = (value << 8) | UInt64(byte)
+		}
+		return max(1, value)
 	}
 
 	func brokerBindings(for projectId: String) -> [ProjectBindingsRecord.BindingRecord] {
@@ -131,6 +151,8 @@ extension VaultStore {
 			brokerBindingsByProject[projectId] = bindings
 			protectionLoadStates[projectId] = .loaded
 		default:
+			protectionRecords.removeValue(forKey: projectId)
+			brokerBindingsByProject.removeValue(forKey: projectId)
 			protectionLoadStates[projectId] = .failed
 		}
 	}
@@ -185,7 +207,7 @@ extension VaultStore {
 				protectionActionError = message
 				return .failure(VaultSyncError(message))
 			}
-			let nextGen = effectiveVaultGeneration(for: project.id) &+ 1
+			let previousGen = effectiveVaultGeneration(for: project.id)
 			let result = await persistence.disableProtection(vaultId: project.id)
 			guard isUnlocked, session == currentVaultSessionGeneration else {
 				return .failure(CancellationError())
@@ -195,7 +217,11 @@ extension VaultStore {
 				protectionLoadGenerations[project.id] = (protectionLoadGenerations[project.id] ?? 0) &+ 1
 				protectionRecords.removeValue(forKey: project.id)
 				protectionLoadStates[project.id] = .loaded
-				notifyAgentVaultInvalidated(vaultId: project.id, generation: nextGen)
+				let updatedGen = effectiveVaultGeneration(for: project.id)
+				notifyAgentVaultInvalidated(
+					vaultId: project.id,
+					generation: updatedGen == previousGen ? (previousGen ^ 1) : updatedGen
+				)
 				return .success(())
 			case .failure(let err):
 				protectionActionError = err.localizedDescription
@@ -453,7 +479,8 @@ extension VaultStore {
 		switch result {
 		case .success:
 			await loadProtectionAndBrokerState(for: vaultId)
-			let nextGen = max(previousGen &+ 1, effectiveVaultGeneration(for: vaultId))
+			let updatedGen = effectiveVaultGeneration(for: vaultId)
+			let nextGen = updatedGen == previousGen ? (previousGen ^ 1) : updatedGen
 			notifyAgentVaultInvalidated(vaultId: vaultId, generation: nextGen)
 			return .success(())
 		case .failure(let err):
@@ -641,7 +668,7 @@ extension VaultStore {
 		}
 	}
 
-	private func notifyAgentVaultInvalidated(vaultId: String, generation: UInt64) {
+	func notifyAgentVaultInvalidated(vaultId: String, generation: UInt64) {
 		let session = currentVaultSessionGeneration
 		let nextSeq = (agentVaultInvalidationGenerations[vaultId] ?? 0) &+ 1
 		agentVaultInvalidationGenerations[vaultId] = nextSeq
@@ -671,10 +698,38 @@ extension VaultStore {
 	}
 
 	/// Full 64-character lowercase SHA-256 hex digest matching Rust `HomeScope.home_digest`.
+	/// Resolves `/tmp`, `/var`, and `/etc` symlinks via `realpath(3)` (matching Rust
+	/// `std::fs::canonicalize`) even when the leaf directory has not yet been created.
 	static func lpmHomeDigest(_ home: LPMHome) -> String {
-		let canonicalPath = home.url.resolvingSymlinksInPath().path
+		let canonicalPath = canonicalizePath(home.url.path)
 		let digest = SHA256.hash(data: Data(canonicalPath.utf8))
 		return digest.map { String(format: "%02x", $0) }.joined()
+	}
+
+	private static func canonicalizePath(_ rawPath: String) -> String {
+		var current = URL(fileURLWithPath: rawPath).standardizedFileURL
+		var trailing: [String] = []
+		while true {
+			if let resolved = resolveRealpath(current.path) {
+				var url = URL(fileURLWithPath: resolved)
+				for component in trailing.reversed() {
+					url.appendPathComponent(component)
+				}
+				return url.path
+			}
+			let parent = current.deletingLastPathComponent()
+			if parent.path == current.path {
+				return URL(fileURLWithPath: rawPath).resolvingSymlinksInPath().path
+			}
+			trailing.append(current.lastPathComponent)
+			current = parent
+		}
+	}
+
+	private static func resolveRealpath(_ path: String) -> String? {
+		guard let cResolved = Darwin.realpath(path, nil) else { return nil }
+		defer { Darwin.free(cResolved) }
+		return String(cString: cResolved)
 	}
 
 	static func describeAgentManageError(_ error: AgentManageError) -> String {

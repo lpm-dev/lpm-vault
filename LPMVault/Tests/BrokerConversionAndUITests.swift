@@ -740,10 +740,13 @@ struct BrokerConversionAndUITests {
 		}
 		#expect(store.protectionBadge(for: "STRIPE_SECRET_KEY", in: "default", projectId: project.id) == .throughLPM)
 
-		// Collision-free effectiveVaultGeneration packs protection generation in high 32 bits and bindings generation in low 32 bits.
+		// Collision-free effectiveVaultGeneration matches 64-bit SHA-256 hash over (protection, bindings).
 		let protGen = try #require(store.protectionRecords[project.id]?.generation)
 		let bindingsGen = try #require(store.brokerBindingsByProject[project.id]?.generation)
-		#expect(store.effectiveVaultGeneration(for: project.id) == ((protGen & 0xFFFF_FFFF) << 32) | (bindingsGen & 0xFFFF_FFFF))
+		#expect(store.effectiveVaultGeneration(for: project.id) == VaultStore.combineGenerations(protection: protGen, bindings: bindingsGen))
+		#expect(VaultStore.combineGenerations(protection: 0, bindings: 0) == 0)
+		#expect(VaultStore.combineGenerations(protection: 1, bindings: 0) != VaultStore.combineGenerations(protection: 4_294_967_297, bindings: 0))
+		#expect(spyAgent.invalidatedVaults.contains { $0.vaultId == project.id })
 
 		// Turning hiding off refuses while Level-3 bindings exist.
 		let disableWhileBound = await store.setProjectHidingEnabled(false, for: project)
@@ -875,6 +878,378 @@ struct BrokerConversionAndUITests {
 		}
 		#expect(!FileManager.default.fileExists(atPath: exportURL.path))
 	}
+
+	@Test("PostgreSQL parser handles case-colliding env keys, defaults missing discrete port, purges bare DB passwords, and enforces UTF-8 metadata cap")
+	func postgresParserHandlesCaseCollisionsHostOnlyDiscretePortBarePasswordAndMultibyteMetadata() throws {
+		let primary = try #require(PostgresCredentialParser.parse(
+			"postgresql://app:secretpw@db.example.com:5432/app"
+		))
+		let aliases = PostgresCredentialParser.findCredentialGroupAliasesAcrossEnvironments(
+			primaryEnvironment: "default",
+			primaryKey: "DATABASE_URL",
+			primary: primary,
+			environments: [
+				"default": [
+					"DATABASE_URL": "postgresql://app:secretpw@db.example.com:5432/app",
+					"FOO": "1",
+					"foo": "2",
+					"http_proxy": "http://127.0.0.1:8080",
+					"HTTP_PROXY": "http://127.0.0.1:8080",
+					"PGHOST": "db.example.com",
+					"PGUSER": "app",
+					"PGDATABASE": "app",
+					"PGPASSWORD": "secretpw",
+					"SMTP_PASSWORD": "secretpw",
+				],
+				"docker": [
+					"POSTGRES_PASSWORD": "secretpw",
+					"MAIL_PASSWORD": "secretpw",
+				],
+			]
+		)
+
+		let discreteMatch = try #require(aliases.first { $0.environment == "default" && $0.key == "PGPASSWORD" })
+		#expect(discreteMatch.createsBinding == true)
+		#expect(discreteMatch.discreteKeys?.hostKey == "PGHOST")
+		#expect(discreteMatch.discreteKeys?.portKey == "PGPORT")
+		#expect(discreteMatch.discreteKeys?.userKey == "PGUSER")
+		#expect(discreteMatch.discreteKeys?.databaseKey == "PGDATABASE")
+
+		// Validate the host-only discrete binding through the vendored Rust engine.
+		let discreteParsed = try #require(discreteMatch.parsed)
+		let vaultId = "0123456789abcdef0123456789abcdef"
+		let discreteRecord = ProjectBindingsRecord(
+			vaultId: vaultId,
+			generation: 1,
+			projectLabel: "Discrete PG",
+			bindings: [
+				ProjectBindingsRecord.BindingRecord(
+					id: "pg-discrete",
+					generation: 1,
+					environment: "default",
+					key: "PGPASSWORD",
+					label: discreteParsed.targetLabel,
+					hiddenForm: discreteParsed.hiddenDisplayForm,
+					placeholderShape: "postgresql-stand-in",
+					credentialGroup: discreteParsed.credentialGroupKey,
+					state: .active,
+					policy: .init(),
+					spec: .postgresql(.init(
+						host: discreteParsed.host,
+						port: discreteParsed.port,
+						database: discreteParsed.database,
+						user: discreteParsed.username,
+						provider: discreteParsed.provider,
+						mode: discreteParsed.connectionMode,
+						urlSyntax: .discreteVars,
+						keptParams: discreteParsed.keptParameters,
+						upstreamAuth: discreteParsed.upstreamAuth,
+						requireChannelBinding: discreteParsed.requireChannelBinding,
+						requireAuth: discreteParsed.requireAuth,
+						plaintextLoopback: discreteParsed.plaintextLoopback,
+						trust: discreteParsed.trustPreset,
+						routingOptions: discreteParsed.routingOptions,
+						discreteKeys: discreteMatch.discreteKeys
+					))
+				)
+			]
+		)
+		let validatedDiscrete = try BrokeredEngine.validateBindings(vaultId: vaultId, bindings: try discreteRecord.encoded())
+		#expect(!validatedDiscrete.mirrorBytes.isEmpty)
+
+		// Standalone POSTGRES_PASSWORD without POSTGRES_HOST is marked for purge without creating a broken binding.
+		let bareMatch = try #require(aliases.first { $0.environment == "docker" && $0.key == "POSTGRES_PASSWORD" })
+		#expect(bareMatch.createsBinding == false)
+		#expect(!aliases.contains { $0.key == "SMTP_PASSWORD" })
+		#expect(!aliases.contains { $0.key == "MAIL_PASSWORD" })
+
+		// Multibyte UTF-8 database name + bidi/blank disallowed scalars stay <= 256 bytes and validate in Rust.
+		let longDb = String(repeating: "é", count: 160) + "\u{202E}\u{2800}db"
+		let multibytePg = try #require(PostgresCredentialParser.parse(
+			"postgresql://app:pw@db.example.com:5432/\(longDb)"
+		))
+		let hidden = multibytePg.hiddenDisplayForm
+		#expect(hidden.utf8.count <= 256)
+		#expect(!hidden.contains("\u{202E}"))
+		#expect(!hidden.contains("\u{2800}"))
+	}
+
+	@Test("API key catalog ignores publishable keys and conversion sheet blocks detected Prisma URLs even after picker change")
+	@MainActor
+	func apiKeyCatalogIgnoresPublishableKeysAndBlocksDetectedPrisma() throws {
+		#expect(ApiKeyProviderCatalog.detect(keyName: "CLERK_PUBLISHABLE_KEY", value: "pk_test_12345678901234567890") == nil)
+		#expect(ApiKeyProviderCatalog.detect(keyName: "NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY", value: "pk_live_12345678901234567890") == nil)
+
+		let prisma = try #require(ApiKeyProviderCatalog.presets.first { $0.id == "prisma-accelerate" })
+		let stripe = try #require(ApiKeyProviderCatalog.presets.first { $0.id == "stripe" })
+		#expect(BrokerConversionSheet.isUnsupportedPreset(activePreset: stripe, detectedPreset: prisma))
+		#expect(BrokerConversionSheet.isUnsupportedPreset(activePreset: nil, detectedPreset: prisma))
+		#expect(!BrokerConversionSheet.isUnsupportedPreset(activePreset: stripe, detectedPreset: stripe))
+
+		let sanitizedHttp = BrokerConversionSheet.makeHttpHiddenForm(
+			prefix: "sk_\u{202E}\u{2800}",
+			hosts: ["api.\u{200B}stripe.com"]
+		)
+		#expect(!sanitizedHttp.contains("\u{202E}"))
+		#expect(!sanitizedHttp.contains("\u{2800}"))
+		#expect(!sanitizedHttp.contains("\u{200B}"))
+	}
+
+	@Test("env file comment cleaner cleans closed multi-line values containing equals and scopes PG URLs to the credential group")
+	func envFileCommentCleanerHandlesClosedMultilineEqualsAndCredentialGroupScope() throws {
+		let dir = FileManager.default.temporaryDirectory.appendingPathComponent("lpm-env-cleaner-group-\(UUID().uuidString)")
+		try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+		defer { try? FileManager.default.removeItem(at: dir) }
+
+		let envFile = dir.appendingPathComponent(".env")
+		let secretToken = "very-long-multiline-secret-token-1234567890"
+		let original = """
+		MULTILINE_KEY="header
+		INNER_KV=value
+		\(secretToken)"
+		PRIMARY_DB=postgresql://app:devpw@primary.example.com:5432/app
+		OTHER_HOST_DB=postgresql://other:devpw@unrelated.example.com:5432/other
+		"""
+		try original.write(to: envFile, atomically: true, encoding: .utf8)
+
+		let primaryPg = try #require(PostgresCredentialParser.parse("postgresql://app:devpw@primary.example.com:5432/app"))
+		let matches = EnvFileCommentCleaner.scan(
+			projectFolder: dir,
+			keysAndHiddenForms: [
+				"MULTILINE_KEY": "[hidden]",
+				"PRIMARY_DB": primaryPg.hiddenDisplayForm,
+			],
+			secretValues: [secretToken, "devpw"],
+			pgCredentialGroupKey: primaryPg.credentialGroupKey
+		)
+		#expect(matches.map(\.key) == ["MULTILINE_KEY", "PRIMARY_DB"])
+		#expect(matches.first?.lineNumber == 1)
+		#expect(matches.first?.endLineNumber == 3)
+	}
+
+	@Test("lpmHomeDigest resolves /tmp symlinks consistently with realpath even for non-existent leaves")
+	@MainActor
+	func lpmHomeDigestResolvesTmpSymlinkLikeRealpath() {
+		let leaf = "lpm-digest-test-\(UUID().uuidString)"
+		let tmpHome = LPMHome(defaultIn: URL(fileURLWithPath: "/tmp/\(leaf)"))
+		let privateTmpHome = LPMHome(defaultIn: URL(fileURLWithPath: "/private/tmp/\(leaf)"))
+		#expect(VaultStore.lpmHomeDigest(tmpHome) == VaultStore.lpmHomeDigest(privateTmpHome))
+	}
+
+	@Test("failed protection refresh clears stale disclosure permissions and export filters cross-environment and short secrets")
+	@MainActor
+	func failedProtectionRefreshClearsStaleStateAndExportFiltersCrossEnvAndShortSecrets() async throws {
+		final class ToggleFailBrokerBackend: BrokerKeychainItemBackend, @unchecked Sendable {
+			private let inner = TestBrokerKeychainBackend()
+			private let lock = NSLock()
+			var shouldFailReads = false
+
+			func read(account: String) throws -> Data? {
+				if lock.withLock({ shouldFailReads }) {
+					throw KeychainStoreError.status(operation: "read", code: errSecAuthFailed)
+				}
+				return try inner.read(account: account)
+			}
+			func write(account: String, data: Data, access: VaultCliAccess) throws {
+				try inner.write(account: account, data: data, access: access)
+			}
+			@discardableResult
+			func delete(account: String) throws -> Bool {
+				try inner.delete(account: account)
+			}
+			func listing() throws -> [String: Result<VaultCliAccess, KeychainStoreError>] {
+				try inner.listing()
+			}
+			func cliAccess(account: String) throws -> VaultCliAccess {
+				try inner.cliAccess(account: account)
+			}
+			func setCliAccess(account: String, access: VaultCliAccess) throws -> VaultCliAccess {
+				try inner.setCliAccess(account: account, access: access)
+			}
+		}
+
+		let defaults = try isolatedDefaults()
+		let brokerBackend = ToggleFailBrokerBackend()
+		let service = KeychainService(
+			testingService: "dev.lpm.vault.stale-refresh.\(UUID().uuidString)",
+			backend: InMemoryKeychainBackend(),
+			brokerBackend: brokerBackend
+		)
+		let project = VaultProject(
+			id: "proj-stale-refresh",
+			name: "Stale Refresh App",
+			path: "",
+			environments: [
+				"default": [
+					"SHORT_SECRET": "pw12",
+					"NEXT_PUBLIC_SHORT_LEAK": "pw12",
+					"NEXT_PUBLIC_CROSS_ENV_LEAK": "https://user:prod%2Fsecret%2B99@example.com",
+					"NEXT_PUBLIC_CLEAN": "https://safe.example.com",
+				],
+				"production": [
+					"PROD_SECRET": "prod/secret+99",
+				],
+			]
+		)
+		_ = service.applyVaultTransaction(
+			project: .create(project, source: VaultHistorySource(.createEnvironment)),
+			data: []
+		)
+
+		let store = VaultStore(
+			keychainService: service,
+			biometricService: MockBiometricService(),
+			apiService: MockAPIService(),
+			preferences: defaults,
+			settings: VaultSettings(defaults: defaults)
+		)
+		store.isUnlocked = true
+		store.projects = [project]
+		store.selectedProjectId = project.id
+		store.selectedEnvironment = "default"
+
+		_ = await store.setProjectHidingEnabled(true, for: project)
+		_ = await store.setKeysPublic(["SHORT_SECRET"], in: "default", for: project)
+		#expect(store.hasLoadedProtectionState(for: project.id))
+		#expect(store.protectionRecords[project.id] != nil)
+
+		// Now hide SHORT_SECRET again so export tests both short exact-match and cross-env percent-encoded taint.
+		_ = await store.setKeyHidden("SHORT_SECRET", in: "default", for: project)
+
+		let exportDir = FileManager.default.temporaryDirectory.appendingPathComponent("lpm-export-taint-\(UUID().uuidString)")
+		try FileManager.default.createDirectory(at: exportDir, withIntermediateDirectories: true)
+		defer { try? FileManager.default.removeItem(at: exportDir) }
+		let exportFile = exportDir.appendingPathComponent(".env")
+
+		let warnings = try await store.exportEnvironment(
+			projectId: project.id,
+			environment: "default",
+			to: exportFile,
+			includeHiddenValues: false
+		)
+		let exported = try String(contentsOf: exportFile, encoding: .utf8)
+		#expect(exported.contains("NEXT_PUBLIC_CLEAN=") && exported.contains("https://safe.example.com"))
+		#expect(!exported.contains("SHORT_SECRET"))
+		#expect(!exported.contains("NEXT_PUBLIC_SHORT_LEAK"))
+		#expect(!exported.contains("NEXT_PUBLIC_CROSS_ENV_LEAK"))
+		#expect(warnings.contains { $0.contains("hidden secret was omitted") })
+		#expect(warnings.contains { $0.contains("public keys were omitted because their values matched a hidden secret") })
+
+		// Subsequent failed protection refresh must clear stale records fail-closed.
+		brokerBackend.shouldFailReads = true
+		await store.loadProtectionAndBrokerState(for: project.id)
+		#expect(!store.hasLoadedProtectionState(for: project.id))
+		#expect(store.protectionRecords[project.id] == nil)
+		#expect(store.brokerBindingsByProject[project.id] == nil)
+	}
+
+	@Test("exportEnvironment aborts with CancellationError when selected project switches during protection lookup")
+	@MainActor
+	func exportEnvironmentAbortsWhenSelectionChangesDuringProtectionRead() async throws {
+		final class BlockingBrokerBackend: BrokerKeychainItemBackend, @unchecked Sendable {
+			private let inner = TestBrokerKeychainBackend()
+			let readEntered = DispatchSemaphore(value: 0)
+			let allowReadFinish = DispatchSemaphore(value: 0)
+			private let lock = NSLock()
+			var blockNextRead = false
+
+			func read(account: String) throws -> Data? {
+				let shouldBlock = lock.withLock { () -> Bool in
+					guard blockNextRead else { return false }
+					blockNextRead = false
+					return true
+				}
+				if shouldBlock {
+					readEntered.signal()
+					_ = allowReadFinish.wait(timeout: .now() + .seconds(5))
+				}
+				return try inner.read(account: account)
+			}
+			func write(account: String, data: Data, access: VaultCliAccess) throws {
+				try inner.write(account: account, data: data, access: access)
+			}
+			@discardableResult
+			func delete(account: String) throws -> Bool {
+				try inner.delete(account: account)
+			}
+			func listing() throws -> [String: Result<VaultCliAccess, KeychainStoreError>] {
+				try inner.listing()
+			}
+			func cliAccess(account: String) throws -> VaultCliAccess {
+				try inner.cliAccess(account: account)
+			}
+			func setCliAccess(account: String, access: VaultCliAccess) throws -> VaultCliAccess {
+				try inner.setCliAccess(account: account, access: access)
+			}
+		}
+
+		let defaults = try isolatedDefaults()
+		let brokerBackend = BlockingBrokerBackend()
+		let service = KeychainService(
+			testingService: "dev.lpm.vault.export-switch.\(UUID().uuidString)",
+			backend: InMemoryKeychainBackend(),
+			brokerBackend: brokerBackend
+		)
+		let projectA = VaultProject(
+			id: "proj-a",
+			name: "Project A",
+			path: "",
+			environments: ["default": ["PUBLIC_A": "1"]]
+		)
+		let projectB = VaultProject(
+			id: "proj-b",
+			name: "Project B",
+			path: "",
+			environments: ["default": ["SECRET_B": "top-secret-b"]]
+		)
+		_ = service.applyVaultTransaction(
+			project: .create(projectA, source: VaultHistorySource(.createEnvironment)),
+			data: []
+		)
+		_ = service.applyVaultTransaction(
+			project: .create(projectB, source: VaultHistorySource(.createEnvironment)),
+			data: []
+		)
+		let store = VaultStore(
+			keychainService: service,
+			biometricService: MockBiometricService(),
+			apiService: MockAPIService(),
+			preferences: defaults,
+			settings: VaultSettings(defaults: defaults)
+		)
+		store.isUnlocked = true
+		store.projects = [projectA, projectB]
+		store.selectedProjectId = projectA.id
+		store.selectedEnvironment = "default"
+
+		let exportDir = FileManager.default.temporaryDirectory.appendingPathComponent("lpm-export-switch-\(UUID().uuidString)")
+		try FileManager.default.createDirectory(at: exportDir, withIntermediateDirectories: true)
+		defer { try? FileManager.default.removeItem(at: exportDir) }
+		let exportFile = exportDir.appendingPathComponent(".env")
+
+		brokerBackend.blockNextRead = true
+		let exportTask = Task { @MainActor in
+			try await store.exportEnvironment(
+				projectId: projectA.id,
+				environment: "default",
+				to: exportFile,
+				includeHiddenValues: false
+			)
+		}
+
+		// Wait until exportEnvironment is inside persistence.protectionRecord, then switch selection to projectB.
+		let entered = await BlockingWork.run {
+			brokerBackend.readEntered.wait(timeout: .now() + .seconds(5)) == .success
+		}
+		#expect(entered)
+		store.selectedProjectId = projectB.id
+		brokerBackend.allowReadFinish.signal()
+
+		await #expect(throws: CancellationError.self) {
+			_ = try await exportTask.value
+		}
+		#expect(!FileManager.default.fileExists(atPath: exportFile.path))
+	}
 }
 
 extension SheetInteractionTests {
@@ -924,6 +1299,62 @@ extension SheetInteractionTests {
 			try await onboardingHost.settle()
 			#expect(try await onboardingHost.waitForText("Enable LPM Vault Agent"))
 			onboardingHost.window.close()
+		}
+
+		@Test("Anthropic conversion sheet preserves both x-api-key and Authorization Bearer placements on submit")
+		func anthropicConversionSheetPreservesDualDefaultPlacements() async throws {
+			let defaults = try isolatedDefaults()
+			let sharedBackend = InMemoryKeychainBackend()
+			let brokerBackend = TestBrokerKeychainBackend()
+			let service = KeychainService(
+				testingService: "dev.lpm.vault.anthropic-sheet.\(UUID().uuidString)",
+				backend: sharedBackend,
+				brokerBackend: brokerBackend
+			)
+			let project = VaultProject(
+				id: "proj-anthropic-ui",
+				name: "Anthropic App",
+				path: "",
+				environments: ["default": ["ANTHROPIC_API_KEY": "sk-ant-api03-" + "abcdefghijklmnop12345678"]]
+			)
+			_ = service.applyVaultTransaction(
+				project: .create(project, source: VaultHistorySource(.createEnvironment)),
+				data: []
+			)
+			let store = VaultStore(
+				keychainService: service,
+				biometricService: MockBiometricService(),
+				apiService: MockAPIService(),
+				preferences: defaults,
+				settings: VaultSettings(defaults: defaults)
+			)
+			store.isUnlocked = true
+			store.projects = [project]
+			store.selectedProjectId = project.id
+			store.selectedEnvironment = "default"
+			store.agentManageClient = SpyAgentManager(snapshot: BrokerConversionAndUITests.sampleSnapshot(vaultId: project.id))
+			_ = await store.setProjectHidingEnabled(true, for: project)
+
+			let host = SheetTestHost(
+				BrokerConversionSheet(
+					store: store,
+					project: project,
+					target: BrokerConversionTarget(projectId: project.id, environment: "default", key: "ANTHROPIC_API_KEY")
+				),
+				size: NSSize(width: 580, height: 610)
+			)
+			defer { host.window.close() }
+			try await host.settle()
+			#expect(try await host.waitForText("Send ANTHROPIC_API_KEY through LPM"))
+			try await host.click("Send Through LPM")
+			#expect(try await host.waitForText("Converted 1 key to Through LPM"))
+
+			let binding = try #require(store.binding(for: "ANTHROPIC_API_KEY", in: "default", projectId: project.id))
+			guard case .http(let http) = binding.spec else {
+				Issue.record("Expected HTTP binding for Anthropic key")
+				return
+			}
+			#expect(http.placements == [.header(name: "x-api-key"), .authorizationBearer])
 		}
 	}
 }
