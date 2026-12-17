@@ -3612,8 +3612,8 @@ struct ProtectionAndBrokeredTests {
 		}
 
 		// Part 3b: Failing ONLY the rollback committed-journal post-write verification read
-		// (while allowing recovery's read and blocking journal deletion) MUST still confirm the
-		// rollback commit so broker protection and staged items are removed.
+		// (while allowing recovery's read) MUST still confirm the rollback commit even when
+		// either journal deletion OR recovery's live feature-marker read fails.
 		do {
 			final class FailCommitVerifyReadOnceBackend: KeychainStoreBackend, @unchecked Sendable {
 				let inner = RecordingSharedBackend()
@@ -3621,14 +3621,23 @@ struct ProtectionAndBrokeredTests {
 				var armed = false
 				var failNextJournalRead = false
 				var blockJournalDelete = false
+				var failFeatureMarkerReadOnceAccount: String?
 				var commitVerifyReadFailed = false
+				var featureMarkerReadFailed = false
 
 				func read(service: String, account: String) throws -> Data? {
 					let shouldFail = lock.withLock { () -> Bool in
-						guard failNextJournalRead, account == "__vault_transaction_v3__" else { return false }
-						failNextJournalRead = false
-						commitVerifyReadFailed = true
-						return true
+						if failNextJournalRead, account == "__vault_transaction_v3__" {
+							failNextJournalRead = false
+							commitVerifyReadFailed = true
+							return true
+						}
+						if commitVerifyReadFailed, failFeatureMarkerReadOnceAccount == account {
+							failFeatureMarkerReadOnceAccount = nil
+							featureMarkerReadFailed = true
+							return true
+						}
+						return false
 					}
 					if shouldFail {
 						throw KeychainStoreError.status(operation: "read", code: errSecInteractionNotAllowed)
@@ -3665,58 +3674,69 @@ struct ProtectionAndBrokeredTests {
 				func probe(service: String, account: String, openAccounts: [String]) -> KeychainProbeOutcome { inner.probe(service: service, account: account, openAccounts: openAccounts) }
 			}
 
-			let svc = "dev.lpm.vault.merge-unprot-commit-verify-read-fail"
-			let shared = FailCommitVerifyReadOnceBackend()
-			let broker = FailActivationBrokerBackend()
-			let kc = KeychainService(testingService: svc, backend: shared, brokerBackend: broker)
-			let coord = VaultPersistenceCoordinator(service: kc)
-			let vaultId = "proj-unprot-commit-verify"
+			for subMode in ["block-journal-delete", "fail-feature-marker-read"] {
+				let svc = "dev.lpm.vault.merge-unprot-commit-verify-\(subMode)"
+				let shared = FailCommitVerifyReadOnceBackend()
+				let broker = FailActivationBrokerBackend()
+				let kc = KeychainService(testingService: svc, backend: shared, brokerBackend: broker)
+				let coord = VaultPersistenceCoordinator(service: kc)
+				let vaultId = "proj-unprot-commit-verify-\(subMode)"
+				let markerAcct = try CompanionEngine.markerAccount(vaultId: vaultId)
 
-			guard case .success = kc.createEnvironments(
-				vaultId: vaultId, projectName: "UnprotCommitVerify", projectPath: "",
-				environments: ["default": ["PLAIN_KEEP": "orig-val"]],
-				source: VaultHistorySource(.set)
-			) else { Issue.record("seed create failed"); return }
+				guard case .success = kc.createEnvironments(
+					vaultId: vaultId, projectName: "UnprotCommitVerify", projectPath: "",
+					environments: ["default": ["PLAIN_KEEP": "orig-val"]],
+					source: VaultHistorySource(.set)
+				) else { Issue.record("seed create failed"); return }
 
-			broker.armed = true
-			broker.onActivationFailure = {
-				shared.armed = true
-				shared.blockJournalDelete = true
-			}
-			let stagedCredB64 = Data(replacementSecretPlain.utf8).base64EncodedData().withUnsafeBytes { SecretBytes(copying: $0) }
-			let mergeRes = await coord.restoreProject(
-				.merge(
-					vaultId: vaultId,
-					expected: ["default": ["PLAIN_KEEP": "orig-val"]],
-					merged: ["default": ["PLAIN_KEEP": "merged-val", "NEW_KEY": "new-val"]]
-				),
-				protectedRestore: VaultProtectedRestorePayload(
-					protection: ProtectionRecord(vaultId: vaultId, generation: 1, public: [:], destinations: []),
-					brokerBindings: ProjectBindingsRecord(
+				broker.armed = true
+				broker.onActivationFailure = {
+					shared.armed = true
+					if subMode == "block-journal-delete" {
+						shared.blockJournalDelete = true
+					} else {
+						shared.failFeatureMarkerReadOnceAccount = markerAcct
+					}
+				}
+				let stagedCredB64 = Data(replacementSecretPlain.utf8).base64EncodedData().withUnsafeBytes { SecretBytes(copying: $0) }
+				let mergeRes = await coord.restoreProject(
+					.merge(
 						vaultId: vaultId,
-						generation: 1,
-						projectLabel: "UnprotCommitVerify",
-						bindings: [sampleHttpBinding(id: origBindingId, environment: "default", key: "API_KEY")]
+						expected: ["default": ["PLAIN_KEEP": "orig-val"]],
+						merged: ["default": ["PLAIN_KEEP": "merged-val", "NEW_KEY": "new-val"]]
 					),
-					brokerCredentials: [.init(vaultId: vaultId, bindingId: origBindingId, credential: stagedCredB64)],
-					backupRawEnvironments: ["default": ["NEW_KEY": "new-val"]]
+					protectedRestore: VaultProtectedRestorePayload(
+						protection: ProtectionRecord(vaultId: vaultId, generation: 1, public: [:], destinations: []),
+						brokerBindings: ProjectBindingsRecord(
+							vaultId: vaultId,
+							generation: 1,
+							projectLabel: "UnprotCommitVerify",
+							bindings: [sampleHttpBinding(id: origBindingId, environment: "default", key: "API_KEY")]
+						),
+						brokerCredentials: [.init(vaultId: vaultId, bindingId: origBindingId, credential: stagedCredB64)],
+						backupRawEnvironments: ["default": ["NEW_KEY": "new-val"]]
+					)
 				)
-			)
-			guard case .failure(.transactionOutcomeIndeterminate) = mergeRes else {
-				Issue.record("Expected transactionOutcomeIndeterminate on commit-verify read fault, got \(mergeRes)")
-				return
-			}
-			#expect(shared.commitVerifyReadFailed)
-			shared.blockJournalDelete = false
-			_ = try kc.maintainCompanionStorage().get()
+				guard case .failure(.transactionOutcomeIndeterminate) = mergeRes else {
+					Issue.record("Expected transactionOutcomeIndeterminate on \(subMode), got \(mergeRes)")
+					return
+				}
+				#expect(shared.commitVerifyReadFailed)
+				if subMode == "fail-feature-marker-read" {
+					#expect(shared.featureMarkerReadFailed)
+				}
+				shared.blockJournalDelete = false
+				shared.failFeatureMarkerReadOnceAccount = nil
+				_ = try kc.maintainCompanionStorage().get()
 
-			let restoredProject = try kc.getProjectResult(vaultId: vaultId).get()
-			#expect(restoredProject?.environments["default"] == ["PLAIN_KEEP": "orig-val"])
-			#expect(try kc.protectionRecordResult(vaultId: vaultId).get() == nil)
-			let brokerStore = BrokerKeychainStore(backend: broker.inner)
-			#expect(try brokerStore.readProtection(vaultId: vaultId) == nil)
-			#expect(try brokerStore.readBindings(vaultId: vaultId) == nil)
-			#expect(try brokerStore.readCredentials(vaultId: vaultId) == nil)
+				let restoredProject = try kc.getProjectResult(vaultId: vaultId).get()
+				#expect(restoredProject?.environments["default"] == ["PLAIN_KEEP": "orig-val"])
+				#expect(try kc.protectionRecordResult(vaultId: vaultId).get() == nil)
+				let brokerStore = BrokerKeychainStore(backend: broker.inner)
+				#expect(try brokerStore.readProtection(vaultId: vaultId) == nil)
+				#expect(try brokerStore.readBindings(vaultId: vaultId) == nil)
+				#expect(try brokerStore.readCredentials(vaultId: vaultId) == nil)
+			}
 		}
 
 		// Part 4: A committed Stage 4 forward journal that blocks rollback preparation MUST NOT be

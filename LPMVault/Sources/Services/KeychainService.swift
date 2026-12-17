@@ -1608,14 +1608,14 @@ private enum VaultTransactionRecovery {
 	case rolledForwardCommitted
 }
 
-private struct VaultTransactionJournal: Codable {
+private struct VaultTransactionJournal: Codable, Equatable {
 	let schemaVersion: Int
 	let transactionId: String
 	var state: VaultTransactionState
 	let operations: [VaultTransactionJournalOperation]
 }
 
-private struct VaultTransactionJournalOperation: Codable {
+private struct VaultTransactionJournalOperation: Codable, Equatable {
 	let action: String
 	let targetAccount: String
 	let stagedAccount: String?
@@ -2164,7 +2164,9 @@ final class SharedKeychainStore: @unchecked Sendable {
 				let operationError = error
 				scope.reset()
 				do {
-					let recovered = try recoverVaultTransactionUnlocked(expectedTransactionId: transactionId)
+					let recovered = try recoverVaultTransactionUnlocked(
+						expectedCommittedJournal: journal.state == .committed ? journal : nil
+					)
 					let recoveredOwnCommitted = recovered.recovery == .rolledForwardCommitted
 						&& recovered.transactionId == transactionId
 					let completedAfterMarkerRemoval: Bool
@@ -2199,7 +2201,7 @@ final class SharedKeychainStore: @unchecked Sendable {
 	}
 
 	private func recoverVaultTransactionUnlocked(
-		expectedTransactionId: String? = nil
+		expectedCommittedJournal: VaultTransactionJournal? = nil
 	) throws -> (recovery: VaultTransactionRecovery, transactionId: String?) {
 		guard let markerData = try backend.read(
 			service: service,
@@ -2219,10 +2221,10 @@ final class SharedKeychainStore: @unchecked Sendable {
 			try deleteVerifiedUnlocked(account: Self.transactionMarkerAccount)
 			return (.discardedPreparing, journal.transactionId)
 		case .committed:
-			try checkCommittedCompanionInvariantsUnlocked(journal)
-			if let expectedTransactionId, journal.transactionId == expectedTransactionId {
+			if let expectedCommittedJournal, journal == expectedCommittedJournal {
 				lastTransactionCommitWasVerified = true
 			}
+			try checkCommittedCompanionInvariantsUnlocked(journal)
 			try rollForwardVaultTransactionUnlocked(journal)
 			return (.rolledForwardCommitted, journal.transactionId)
 		}
