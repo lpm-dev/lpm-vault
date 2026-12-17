@@ -146,7 +146,7 @@ enum ProjectEnvSchemaFile {
 		try load(inFolder: folder, vaultID: vaultID).rules.get()
 	}
 
-	static func load(inFolder folder: String, vaultID: String) -> Loaded {
+	static func load(inFolder folder: String, vaultID: String, beforeResolve: (() -> Void)? = nil) -> Loaded {
 		let folderURL: URL
 		do { folderURL = try existingFolder(folder) } catch { return Loaded(rules: .failure(error), schema: .noFolder) }
 		let dirFD = folderURL.withUnsafeFileSystemRepresentation { path in
@@ -179,6 +179,7 @@ enum ProjectEnvSchemaFile {
 			let document = try parse(data)
 			try checkVault(of: document, is: vaultID)
 			schema = document["envSchema"]
+			beforeResolve?()
 			var pathBuffer = [CChar](repeating: 0, count: Int(MAXPATHLEN))
 			guard Darwin.fcntl(dirFD, F_GETPATH, &pathBuffer) == 0 else { throw .noFolder }
 			let pinnedFolderPath = String(

@@ -748,12 +748,12 @@ enum PostgresCredentialParser {
 		let password: String
 		if enforceBrokerPolicy {
 			if let authUser = authorityUser, let authPass = authorityPassword {
-				if let qu = queryUserParam, qu != authUser { return nil }
-				if let qp = queryPasswordParam, qp != authPass { return nil }
+				if let qu = queryUserParam, Array(qu.utf8) != Array(authUser.utf8) { return nil }
+				if let qp = queryPasswordParam, Array(qp.utf8) != Array(authPass.utf8) { return nil }
 				username = authUser
 				password = authPass
 			} else if form == .jdbc, let qu = queryUserParam, let qp = queryPasswordParam {
-				if let authUser = authorityUser, authUser != qu { return nil }
+				if let authUser = authorityUser, Array(authUser.utf8) != Array(qu.utf8) { return nil }
 				username = qu
 				password = qp
 			} else {
@@ -763,7 +763,6 @@ enum PostgresCredentialParser {
 		} else {
 			let effUser = queryUserParam ?? authorityUser ?? ""
 			let effPass = queryPasswordParam ?? authorityPassword ?? ""
-			guard !effPass.isEmpty else { return nil }
 			username = effUser.isEmpty ? "<default-user>" : effUser
 			password = effPass
 		}
@@ -788,7 +787,8 @@ enum PostgresCredentialParser {
 			return (nil, rawQPort)
 		}
 
-		if hostPort.isEmpty {
+		let decodedHostPort = percentDecode(hostPort)
+		if decodedHostPort.isEmpty {
 			guard !enforceBrokerPolicy else { return nil }
 			if let qHost = queryHostParam {
 				resolvedHost = qHost.isEmpty ? "<unix-socket>" : qHost
@@ -802,12 +802,12 @@ enum PostgresCredentialParser {
 				if let parsed { resolvedPort = parsed }
 				if let spec { recognitionPortSpec = spec }
 			}
-		} else if hostPort.contains(",") {
+		} else if decodedHostPort.contains(",") {
 			guard !enforceBrokerPolicy else { return nil }
 			if let qHost = queryHostParam {
 				resolvedHost = qHost.isEmpty ? "<unix-socket>" : qHost
 			} else {
-				resolvedHost = hostPort
+				resolvedHost = decodedHostPort
 			}
 			if let rawQPort = queryPortParam {
 				let (parsed, spec) = resolveQueryPort(rawQPort)
@@ -815,7 +815,7 @@ enum PostgresCredentialParser {
 				if let spec { recognitionPortSpec = spec }
 			}
 		} else {
-			guard let (parsedHost, explicitPort) = parseHostPort(hostPort) else { return nil }
+			guard let (parsedHost, explicitPort) = parseHostPort(decodedHostPort, allowEmptyPort: !enforceBrokerPolicy) else { return nil }
 			let effectiveHost: String
 			if let qHost = queryHostParam {
 				effectiveHost = qHost.isEmpty ? "<unix-socket>" : qHost
@@ -1159,7 +1159,7 @@ enum PostgresCredentialParser {
 		}
 	}
 
-	private static func parseHostPort(_ authority: String) -> (String, UInt16?)? {
+	private static func parseHostPort(_ authority: String, allowEmptyPort: Bool = false) -> (String, UInt16?)? {
 		if authority.hasPrefix("[") {
 			guard let close = authority.firstIndex(of: "]") else { return nil }
 			let host = String(authority[authority.index(after: authority.startIndex)..<close])
@@ -1167,7 +1167,12 @@ enum PostgresCredentialParser {
 			if rest.isEmpty {
 				return (host, nil)
 			}
-			guard rest.hasPrefix(":"), let port = UInt16(rest.dropFirst()), port > 0 else {
+			guard rest.hasPrefix(":") else { return nil }
+			let portPart = rest.dropFirst()
+			if portPart.isEmpty {
+				return allowEmptyPort ? (host, nil) : nil
+			}
+			guard let port = UInt16(portPart), port > 0 else {
 				return nil
 			}
 			return (host, port)
@@ -1175,8 +1180,11 @@ enum PostgresCredentialParser {
 		if let colon = authority.lastIndex(of: ":") {
 			let hostPart = String(authority[..<colon])
 			let portPart = String(authority[authority.index(after: colon)...])
-			// Reject unbracketed IPv6 or non-numeric / zero ports.
-			guard !hostPart.contains(":"), let port = UInt16(portPart), port > 0 else {
+			guard !hostPart.contains(":") else { return nil }
+			if portPart.isEmpty {
+				return allowEmptyPort ? (hostPart, nil) : nil
+			}
+			guard let port = UInt16(portPart), port > 0 else {
 				return nil
 			}
 			return (hostPart, port)

@@ -1574,13 +1574,35 @@ struct BrokerConversionAndUITests {
 			#expect(parsed.credentialGroupKey != primary.credentialGroupKey)
 		}
 
-		// Multi-host Neon URL MUST NOT collapse into single-host Neon provider grouping.
+		// Multi-host Neon URL (both literal and percent-encoded `%2C`) MUST NOT collapse into single-host Neon grouping.
 		let neonSingle = try #require(PostgresCredentialParser.parse("postgresql://app:sharedpw@ep-one.us-east-2.aws.neon.tech:5432/neondb"))
 		let neonMulti = try #require(PostgresCredentialParser.parse(
 			"postgresql://app:sharedpw@ep-one.us-east-2.aws.neon.tech,ep-two.us-east-2.aws.neon.tech:5432/neondb",
 			enforceBrokerPolicy: false
 		))
 		#expect(neonMulti.credentialGroupKey != neonSingle.credentialGroupKey)
+		#expect(PostgresCredentialParser.parse(
+			"postgresql://app:sharedpw@ep-one.us-east-2.aws.neon.tech%2Cep-two.us-east-2.aws.neon.tech:5432/neondb"
+		) == nil)
+		let neonEncodedMulti = try #require(PostgresCredentialParser.parse(
+			"postgresql://app:sharedpw@ep-one.us-east-2.aws.neon.tech%2Cep-two.us-east-2.aws.neon.tech:5432/neondb",
+			enforceBrokerPolicy: false
+		))
+		#expect(neonEncodedMulti.credentialGroupKey != neonSingle.credentialGroupKey)
+
+		// Empty authority ports (`other:/db`, `:/db`), empty query password (`?password=`), and byte-distinct UTF-8 usernames.
+		for emptyPortForm in ["postgresql://app:sharedpw@other.internal:/app", "postgresql://app:sharedpw@:/app"] {
+			let parsed = try #require(PostgresCredentialParser.parse(emptyPortForm, enforceBrokerPolicy: false))
+			#expect(parsed.port == 5432)
+			#expect(parsed.credentialGroupKey != primary.credentialGroupKey)
+		}
+		let clearedPw = try #require(PostgresCredentialParser.parse(
+			"postgresql://app:very-long-shared-password-1234567890@other.internal/app?password=",
+			enforceBrokerPolicy: false
+		))
+		#expect(clearedPw.password.isEmpty)
+		// Byte-distinct NFC (`%C3%A9`) vs NFD (`e%CC%81`) usernames MUST be rejected as conflicting in broker mode.
+		#expect(PostgresCredentialParser.parse("postgresql://%C3%A9:sharedpw@primary.example.com:5432/app?user=e%CC%81") == nil)
 
 		// Supabase direct (5432) and pooler (6543) STILL group together via provider-specific project ref.
 		let supaDirect = try #require(PostgresCredentialParser.parse("postgresql://postgres:sharedpw@db.abc123def.supabase.co:5432/postgres"))
@@ -1675,6 +1697,25 @@ struct BrokerConversionAndUITests {
 		#expect(!exported.contains("IMPORTED_SCHEMA_SECRET"))
 		#expect(!exported.contains("NEXT_PUBLIC_MIXED_LOWER"))
 		#expect(!exported.contains("NEXT_PUBLIC_STRAY_PCT"))
+
+		// Deterministic folder retarget during composed-schema resolution MUST fail closed instead of returning `.loaded`.
+		let swappedDir = FileManager.default.temporaryDirectory.appendingPathComponent("lpm-export-swap-\(UUID().uuidString)")
+		try FileManager.default.createDirectory(at: swappedDir, withIntermediateDirectories: true)
+		defer { try? FileManager.default.removeItem(at: swappedDir) }
+		try "{ \"vars\": {} }".write(to: swappedDir.appendingPathComponent("shared-schema.json"), atomically: true, encoding: .utf8)
+		try lpmJson.write(to: swappedDir.appendingPathComponent("lpm.json"), atomically: true, encoding: .utf8)
+		let parkedOrig = FileManager.default.temporaryDirectory.appendingPathComponent("lpm-export-parked-\(UUID().uuidString)")
+		defer { try? FileManager.default.removeItem(at: parkedOrig) }
+		let swappedLoaded = ProjectEnvSchemaFile.load(inFolder: dir.path, vaultID: vaultId) {
+			try? FileManager.default.moveItem(at: dir, to: parkedOrig)
+			try? FileManager.default.moveItem(at: swappedDir, to: dir)
+		}
+		if case .loaded = swappedLoaded.schema {
+			Issue.record("Expected deterministic folder retarget during composed-schema resolution to fail closed")
+		}
+		// Restore original folder before running the offline-folder export assertion.
+		try? FileManager.default.removeItem(at: dir)
+		try FileManager.default.moveItem(at: parkedOrig, to: dir)
 
 		// Moving the configured project folder offline (or swapping it mid-verification) MUST fail closed
 		// instead of exporting without verified schema rules.
