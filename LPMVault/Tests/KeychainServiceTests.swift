@@ -175,6 +175,18 @@ private final class KeychainServiceTestBackend: KeychainStoreBackend, @unchecked
 		}
 	}
 
+	func add(service: String, account: String, data: Data, access: VaultCliAccess) throws {
+		try lock.withLock {
+			let storageKey = key(service: service, account: account)
+			guard storage[storageKey] == nil else {
+				throw KeychainStoreError.status(operation: "add", code: errSecDuplicateItem)
+			}
+			storage[storageKey] = data
+			if access == .requireApproval { policies[storageKey] = access }
+			accessWrites.append((account, access))
+		}
+	}
+
 	func delete(service: String, account: String) throws -> Bool {
 		lock.withLock { storage.removeValue(forKey: key(service: service, account: account)) != nil }
 	}
