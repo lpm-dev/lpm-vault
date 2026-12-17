@@ -128,6 +128,7 @@ final class AgentService: @unchecked Sendable {
 		let global: UInt64
 		let vault: UInt64
 	}
+	private static let maxTrackedVaultEpochs = 512
 	private var globalCacheEpoch: UInt64 = 0
 	private var cacheEpochByVault: [String: UInt64] = [:]
 
@@ -1487,7 +1488,10 @@ final class AgentService: @unchecked Sendable {
 						overridesPresence = .absent
 					}
 				} catch {
-					if account == overridesAccount { overridesPresence = .unknown }
+					if account == overridesAccount {
+						overridesPresence = .unknown
+						markOverridesPresenceUnknown(key: cacheKey, vaultId: vaultId)
+					}
 				}
 			}
 			let credentialsAccount = AgentKeychainGroup.credentialsAccount(vaultId: vaultId)
@@ -2501,7 +2505,7 @@ final class AgentService: @unchecked Sendable {
 
 	private func markOverridesPresenceUnknown(key: String, vaultId: String) {
 		stateLock.withLock {
-			cacheEpochByVault[vaultId, default: 0] &+= 1
+			bumpVaultCacheEpochUnlocked(vaultId)
 			guard var existing = cachedProjects[key] else {
 				return
 			}
@@ -2515,6 +2519,13 @@ final class AgentService: @unchecked Sendable {
 		identity: AgentPeerIdentity
 	) -> [String: Any] {
 		handleKeychainBatch(root, state: PeerConnectionState(isManageChannel: false), identity: identity)
+	}
+
+	func processNoticeForTesting(
+		_ root: [String: Any],
+		identity: AgentPeerIdentity
+	) {
+		handleNotice(root, identity: identity)
 	}
 
 	func applyCompanionPresenceUpdate(
@@ -2555,10 +2566,19 @@ final class AgentService: @unchecked Sendable {
 		}
 	}
 
+	private func bumpVaultCacheEpochUnlocked(_ vaultId: String) {
+		if cacheEpochByVault[vaultId] == nil && cacheEpochByVault.count >= Self.maxTrackedVaultEpochs {
+			globalCacheEpoch &+= 1
+			cacheEpochByVault.removeAll(keepingCapacity: true)
+		} else {
+			cacheEpochByVault[vaultId, default: 0] &+= 1
+		}
+	}
+
 	private func invalidateCachedProject(vaultId: String) {
 		let suffix = "\0\(vaultId)"
 		stateLock.withLock {
-			cacheEpochByVault[vaultId, default: 0] &+= 1
+			bumpVaultCacheEpochUnlocked(vaultId)
 			cachedProjects = cachedProjects.filter { !$0.key.hasSuffix(suffix) }
 		}
 	}
@@ -2566,6 +2586,7 @@ final class AgentService: @unchecked Sendable {
 	private func invalidateAllCachedProjects() {
 		stateLock.withLock {
 			globalCacheEpoch &+= 1
+			cacheEpochByVault.removeAll(keepingCapacity: false)
 			cachedProjects.removeAll()
 		}
 	}

@@ -1178,11 +1178,20 @@ struct AgentCoreAndSecurityTests {
 		], identity: identity)
 		#expect(warmAResp["ok"] as? Bool == true)
 
+		final class LockedBox<T: Sendable>: @unchecked Sendable {
+			private let lock = NSLock()
+			private var value: T
+			init(_ value: T) { self.value = value }
+			func set(_ next: T) { lock.withLock { value = next } }
+			func get() -> T { lock.withLock { value } }
+		}
+
 		let valsB2 = try JSONSerialization.data(withJSONObject: ["environments": ["default": ["B_KEY": "2"]]])
+		let bUpdateOk = LockedBox<Bool>(false)
 		fakeKeychain.onWriteHook = { writtenAccount in
 			guard writtenAccount == overridesAccount else { return }
 			fakeKeychain.onWriteHook = nil
-			_ = service.processKeychainBatchForTesting([
+			let bResp = service.processKeychainBatchForTesting([
 				"type": "keychain_batch",
 				"home": ["homeDigest": homeDigest],
 				"vaultId": vaultB,
@@ -1198,6 +1207,7 @@ struct AgentCoreAndSecurityTests {
 					],
 				],
 			], identity: identity)
+			bUpdateOk.set(bResp["ok"] as? Bool == true)
 		}
 		fakeKeychain.failAccountReads = [vaultId]
 		let partialInterleavedResp = service.processKeychainBatchForTesting([
@@ -1218,8 +1228,77 @@ struct AgentCoreAndSecurityTests {
 			],
 		], identity: identity)
 		#expect(partialInterleavedResp["ok"] as? Bool == false)
+		#expect(bUpdateOk.get() == true)
 		fakeKeychain.failAccountReads = []
 		fakeKeychain.onWriteHook = nil
+
+		// 9b. Per-vault epoch independence: a successful in-flight read of vault A remains cacheable
+		//     even when unrelated vault B mutates mid-read.
+		_ = try fakeKeychain.deleteItem(group: AgentKeychainGroup.shared, service: sharedService, account: overridesAccount, authContext: nil)
+		let valsB3 = try JSONSerialization.data(withJSONObject: ["environments": ["default": ["B_KEY": "3"]]])
+		let bReadInterleaveOk = LockedBox<Bool>(false)
+		fakeKeychain.onReadHook = { readAccount in
+			guard readAccount == overridesAccount else { return }
+			fakeKeychain.onReadHook = nil
+			let bResp = service.processKeychainBatchForTesting([
+				"type": "keychain_batch",
+				"home": ["homeDigest": homeDigest],
+				"vaultId": vaultB,
+				"mode": "normal",
+				"operations": [
+					[
+						"op": "update",
+						"account": vaultB,
+						"operation_id": "op-upd-b-indep-2",
+						"data": valsB3.base64EncodedString(),
+						"access": "automatic",
+						"environments": ["kind": "all_project_environments"],
+					],
+				],
+			], identity: identity)
+			bReadInterleaveOk.set(bResp["ok"] as? Bool == true)
+		}
+		let aIndepReadResp = service.processKeychainBatchForTesting([
+			"type": "keychain_batch",
+			"home": ["homeDigest": homeDigest],
+			"vaultId": vaultId,
+			"mode": "normal",
+			"operations": [devReadOp],
+		], identity: identity)
+		#expect(aIndepReadResp["ok"] as? Bool == true)
+		#expect(bReadInterleaveOk.get() == true)
+		fakeKeychain.onReadHook = nil
+		_ = try service.core.handleSystemEvent(event: AgentSystemLifecycleEvent.screenLocked.rawValue, nowMs: nowMs + 680)
+		let lockedAAfterBReadInterleave = service.processKeychainBatchForTesting([
+			"type": "keychain_batch",
+			"home": ["homeDigest": homeDigest],
+			"vaultId": vaultId,
+			"mode": "locked_screen_cache_only",
+			"operations": [devReadOp],
+		], identity: identity)
+		#expect(lockedAAfterBReadInterleave["ok"] as? Bool == true)
+		_ = try service.core.handleSystemEvent(event: AgentSystemLifecycleEvent.screenUnlocked.rawValue, nowMs: nowMs + 690)
+
+		// Re-run partial fail assertion right before step 10 lock check by putting overrides back and failing.
+		fakeKeychain.failAccountReads = [vaultId]
+		_ = service.processKeychainBatchForTesting([
+			"type": "keychain_batch",
+			"home": ["homeDigest": homeDigest],
+			"vaultId": vaultId,
+			"mode": "normal",
+			"operations": [
+				[
+					"op": "add",
+					"account": overridesAccount,
+					"operation_id": "op-add-a-interleave-2",
+					"data": newOverridesJSON.base64EncodedString(),
+					"access": "automatic",
+					"environments": ["kind": "all_project_environments"],
+				],
+				devReadOp,
+			],
+		], identity: identity)
+		fakeKeychain.failAccountReads = []
 
 		_ = try service.core.handleSystemEvent(event: AgentSystemLifecycleEvent.screenLocked.rawValue, nowMs: nowMs + 700)
 		let lockedAAfterInterleave = service.processKeychainBatchForTesting([
@@ -1330,6 +1409,51 @@ struct AgentCoreAndSecurityTests {
 		#expect(lockedAfterOlderReadOvertookFailure["ok"] as? Bool == false)
 		#expect((lockedAfterOlderReadOvertookFailure["error"] as? [String: Any])?["code"] as? String == "mac_locked")
 		_ = try service.core.handleSystemEvent(event: AgentSystemLifecycleEvent.screenUnlocked.rawValue, nowMs: nowMs + 950)
+
+		// 12. Passive `project_in_use` notice failing overrides read MUST advance the vault epoch
+		//     so an older in-flight read finishing afterwards cannot overwrite `.unknown` back to `.absent`.
+		let warmPassiveResp = service.processKeychainBatchForTesting([
+			"type": "keychain_batch",
+			"home": ["homeDigest": homeDigest],
+			"vaultId": vaultId,
+			"mode": "normal",
+			"operations": [devReadOp],
+		], identity: identity)
+		#expect(warmPassiveResp["ok"] as? Bool == true)
+
+		fakeKeychain.onReadHook = { readAccount in
+			guard readAccount == overridesAccount else { return }
+			fakeKeychain.onReadHook = nil
+			fakeKeychain.failAccountReads = [overridesAccount]
+			service.processNoticeForTesting([
+				"type": "notice",
+				"notice": "project_in_use",
+				"home": ["homeDigest": homeDigest],
+				"vaultId": vaultId,
+			], identity: identity)
+			fakeKeychain.failAccountReads = []
+		}
+		let olderBatchOverPassiveFail = service.processKeychainBatchForTesting([
+			"type": "keychain_batch",
+			"home": ["homeDigest": homeDigest],
+			"vaultId": vaultId,
+			"mode": "normal",
+			"operations": [devReadOp],
+		], identity: identity)
+		#expect(olderBatchOverPassiveFail["ok"] as? Bool == true)
+		fakeKeychain.onReadHook = nil
+
+		_ = try service.core.handleSystemEvent(event: AgentSystemLifecycleEvent.screenLocked.rawValue, nowMs: nowMs + 1000)
+		let lockedAfterPassiveFailInterleave = service.processKeychainBatchForTesting([
+			"type": "keychain_batch",
+			"home": ["homeDigest": homeDigest],
+			"vaultId": vaultId,
+			"mode": "locked_screen_cache_only",
+			"operations": [devReadOp],
+		], identity: identity)
+		#expect(lockedAfterPassiveFailInterleave["ok"] as? Bool == false)
+		#expect((lockedAfterPassiveFailInterleave["error"] as? [String: Any])?["code"] as? String == "mac_locked")
+		_ = try service.core.handleSystemEvent(event: AgentSystemLifecycleEvent.screenUnlocked.rawValue, nowMs: nowMs + 1050)
 	}
 
 	@Test func failedCompanionRefreshOverwritesStaleOverridesPresenceWithUnknown() throws {
