@@ -1207,7 +1207,8 @@ struct AgentCoreAndSecurityTests {
 					],
 				],
 			], identity: identity)
-			bUpdateOk.set(bResp["ok"] as? Bool == true)
+			let applied = (bResp["results"] as? [[String: Any]])?.first?["applied"] as? Bool == true
+			bUpdateOk.set(bResp["ok"] as? Bool == true && applied)
 		}
 		fakeKeychain.failAccountReads = [vaultId]
 		let partialInterleavedResp = service.processKeychainBatchForTesting([
@@ -1231,6 +1232,19 @@ struct AgentCoreAndSecurityTests {
 		#expect(bUpdateOk.get() == true)
 		fakeKeychain.failAccountReads = []
 		fakeKeychain.onWriteHook = nil
+
+		// Immediately verify that vault A's locked cache was invalidated by the interleaved partial failure.
+		_ = try service.core.handleSystemEvent(event: AgentSystemLifecycleEvent.screenLocked.rawValue, nowMs: nowMs + 660)
+		let lockedAAfterInterleave = service.processKeychainBatchForTesting([
+			"type": "keychain_batch",
+			"home": ["homeDigest": homeDigest],
+			"vaultId": vaultId,
+			"mode": "locked_screen_cache_only",
+			"operations": [devReadOp],
+		], identity: identity)
+		#expect(lockedAAfterInterleave["ok"] as? Bool == false)
+		#expect((lockedAAfterInterleave["error"] as? [String: Any])?["code"] as? String == "mac_locked")
+		_ = try service.core.handleSystemEvent(event: AgentSystemLifecycleEvent.screenUnlocked.rawValue, nowMs: nowMs + 670)
 
 		// 9b. Per-vault epoch independence: a successful in-flight read of vault A remains cacheable
 		//     even when unrelated vault B mutates mid-read.
@@ -1256,7 +1270,8 @@ struct AgentCoreAndSecurityTests {
 					],
 				],
 			], identity: identity)
-			bReadInterleaveOk.set(bResp["ok"] as? Bool == true)
+			let applied = (bResp["results"] as? [[String: Any]])?.first?["applied"] as? Bool == true
+			bReadInterleaveOk.set(bResp["ok"] as? Bool == true && applied)
 		}
 		let aIndepReadResp = service.processKeychainBatchForTesting([
 			"type": "keychain_batch",
@@ -1268,7 +1283,7 @@ struct AgentCoreAndSecurityTests {
 		#expect(aIndepReadResp["ok"] as? Bool == true)
 		#expect(bReadInterleaveOk.get() == true)
 		fakeKeychain.onReadHook = nil
-		_ = try service.core.handleSystemEvent(event: AgentSystemLifecycleEvent.screenLocked.rawValue, nowMs: nowMs + 680)
+		_ = try service.core.handleSystemEvent(event: AgentSystemLifecycleEvent.screenLocked.rawValue, nowMs: nowMs + 700)
 		let lockedAAfterBReadInterleave = service.processKeychainBatchForTesting([
 			"type": "keychain_batch",
 			"home": ["homeDigest": homeDigest],
@@ -1277,39 +1292,6 @@ struct AgentCoreAndSecurityTests {
 			"operations": [devReadOp],
 		], identity: identity)
 		#expect(lockedAAfterBReadInterleave["ok"] as? Bool == true)
-		_ = try service.core.handleSystemEvent(event: AgentSystemLifecycleEvent.screenUnlocked.rawValue, nowMs: nowMs + 690)
-
-		// Re-run partial fail assertion right before step 10 lock check by putting overrides back and failing.
-		fakeKeychain.failAccountReads = [vaultId]
-		_ = service.processKeychainBatchForTesting([
-			"type": "keychain_batch",
-			"home": ["homeDigest": homeDigest],
-			"vaultId": vaultId,
-			"mode": "normal",
-			"operations": [
-				[
-					"op": "add",
-					"account": overridesAccount,
-					"operation_id": "op-add-a-interleave-2",
-					"data": newOverridesJSON.base64EncodedString(),
-					"access": "automatic",
-					"environments": ["kind": "all_project_environments"],
-				],
-				devReadOp,
-			],
-		], identity: identity)
-		fakeKeychain.failAccountReads = []
-
-		_ = try service.core.handleSystemEvent(event: AgentSystemLifecycleEvent.screenLocked.rawValue, nowMs: nowMs + 700)
-		let lockedAAfterInterleave = service.processKeychainBatchForTesting([
-			"type": "keychain_batch",
-			"home": ["homeDigest": homeDigest],
-			"vaultId": vaultId,
-			"mode": "locked_screen_cache_only",
-			"operations": [devReadOp],
-		], identity: identity)
-		#expect(lockedAAfterInterleave["ok"] as? Bool == false)
-		#expect((lockedAAfterInterleave["error"] as? [String: Any])?["code"] as? String == "mac_locked")
 		_ = try service.core.handleSystemEvent(event: AgentSystemLifecycleEvent.screenUnlocked.rawValue, nowMs: nowMs + 750)
 
 		// 10. Transient broker protection-read failure during a values update MUST still invalidate cached state.
