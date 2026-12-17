@@ -1931,6 +1931,7 @@ final class SharedKeychainStore: @unchecked Sendable {
 	private let historyOutcomes = HistoryOutcomes()
 	private let historySwitch = NSLock()
 	nonisolated(unsafe) private var historyEnabled = true
+	var accountsWrittenDuringAdd: Set<String> = []
 
 	/// Whether values writes are recorded in local history. Tests turn it off
 	/// to seed values as a client without history would.
@@ -2653,6 +2654,7 @@ final class SharedKeychainStore: @unchecked Sendable {
 				throw KeychainStoreError.status(operation: "add", code: errSecDuplicateItem)
 			}
 			forgetVersionUnlocked(account)
+			accountsWrittenDuringAdd.insert(account)
 			try backend.write(service: service, account: account, data: data, access: access)
 			guard try backend.read(service: service, account: account) == data,
 				try backend.cliAccess(service: service, account: account) == access

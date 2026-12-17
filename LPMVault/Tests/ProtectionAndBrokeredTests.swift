@@ -1653,9 +1653,114 @@ struct ProtectionAndBrokeredTests {
 			Issue.record("Expected duplicateItem failure, got \(res)")
 			return
 		}
-		// Pre-existing payload MUST survive untouched, while newly staged protection is rolled back.
+		// Pre-existing payload MUST survive untouched, while newly staged protection AND marker are rolled back cleanly.
 		#expect(shared.inner.data(vaultId) == existingData)
 		#expect(try keychain.protectionRecordResult(vaultId: vaultId).get() == nil)
+		let markerAccount = try CompanionEngine.markerAccount(vaultId: vaultId)
+		#expect(shared.inner.data(markerAccount) == nil)
+	}
+
+	@Test("create restore cleans up post-write orphan-metadata collision and preserves pre-existing payload on pre-write auth failure")
+	func createRestoreTracksActualPayloadCreationAcrossPostWriteDuplicateAndPreWriteAuthFailure() async throws {
+		// 1. Post-write duplicate: indexed project whose values item was removed externally;
+		//    restoring as a listed new project writes values, then hits orphan metadata errSecDuplicateItem.
+		//    Rollback MUST remove the newly written payload, protection, and marker.
+		let sharedOrphan = RecordingSharedBackend()
+		let brokerOrphan = TestBrokerKeychainBackend()
+		let keychainOrphan = KeychainService(testingService: "dev.lpm.vault.orphan-meta", backend: sharedOrphan, brokerBackend: brokerOrphan)
+		let coordinatorOrphan = VaultPersistenceCoordinator(service: keychainOrphan)
+		let orphanVault = "proj-orphan-meta"
+		guard case .success = keychainOrphan.createEnvironments(
+			vaultId: orphanVault, projectName: "OrphanMeta", projectPath: "",
+			environments: ["default": ["OLD": "1"]],
+			source: VaultHistorySource(.set)
+		) else { Issue.record("create failed"); return }
+		// Delete ONLY the values item so index metadata remains orphaned.
+		_ = try sharedOrphan.delete(service: "dev.lpm.vault.orphan-meta", account: orphanVault)
+		let orphanMarker = try CompanionEngine.markerAccount(vaultId: orphanVault)
+		let priorOrphanMarker = sharedOrphan.data(orphanMarker)
+
+		let resOrphan = await coordinatorOrphan.restoreProject(
+			.create(VaultProject(id: orphanVault, name: "OrphanMeta", path: "", environments: ["default": ["BACKUP_SECRET": "must-not-linger"]]), listed: true),
+			protectedRestore: VaultProtectedRestorePayload(
+				protection: ProtectionRecord(vaultId: orphanVault, generation: 1, public: [:], destinations: []),
+				brokerBindings: nil,
+				brokerCredentials: [],
+				backupRawEnvironments: ["default": ["BACKUP_SECRET": "must-not-linger"]]
+			)
+		)
+		guard case .failure(.duplicateItem) = resOrphan else {
+			Issue.record("Expected duplicateItem from orphan metadata, got \(resOrphan)")
+			return
+		}
+		#expect(sharedOrphan.data(orphanVault) == nil)
+		#expect(try keychainOrphan.protectionRecordResult(vaultId: orphanVault).get() == nil)
+		#expect(sharedOrphan.data(orphanMarker) == priorOrphanMarker)
+
+		// 2. Pre-write auth failure on hidden-listing existing item: rollback MUST NOT delete existing payload.
+		final class HiddenListingFailFirstReadBackend: KeychainStoreBackend, @unchecked Sendable {
+			let inner = RecordingSharedBackend()
+			let targetAccount: String
+			private let lock = NSLock()
+			var failNextRead = false
+
+			init(targetAccount: String) { self.targetAccount = targetAccount }
+
+			func read(service: String, account: String) throws -> Data? {
+				if account == targetAccount {
+					let shouldFail = lock.withLock { () -> Bool in
+						guard failNextRead else { return false }
+						failNextRead = false
+						return true
+					}
+					if shouldFail {
+						throw KeychainStoreError.status(operation: "read", code: errSecAuthFailed)
+					}
+				}
+				return try inner.read(service: service, account: account)
+			}
+			func write(service: String, account: String, data: Data) throws { try inner.write(service: service, account: account, data: data) }
+			func write(service: String, account: String, data: Data, access: VaultCliAccess) throws { try inner.write(service: service, account: account, data: data, access: access) }
+			func add(service: String, account: String, data: Data) throws { try inner.add(service: service, account: account, data: data) }
+			func add(service: String, account: String, data: Data, access: VaultCliAccess) throws { try inner.add(service: service, account: account, data: data, access: access) }
+			@discardableResult
+			func delete(service: String, account: String) throws -> Bool { try inner.delete(service: service, account: account) }
+			func accounts(service: String) throws -> [String: VaultCliAccess] {
+				var all = try inner.accounts(service: service)
+				all.removeValue(forKey: targetAccount)
+				return all
+			}
+			func cliAccess(service: String, account: String) throws -> VaultCliAccess { try inner.cliAccess(service: service, account: account) }
+			func setCliAccess(service: String, account: String, access: VaultCliAccess) throws -> VaultCliAccess { try inner.setCliAccess(service: service, account: account, access: access) }
+			func probe(service: String, account: String, openAccounts: [String]) -> KeychainProbeOutcome { inner.probe(service: service, account: account, openAccounts: openAccounts) }
+		}
+
+		let authVault = "proj-prewrite-auth"
+		let sharedAuth = HiddenListingFailFirstReadBackend(targetAccount: authVault)
+		let brokerAuth = TestBrokerKeychainBackend()
+		let keychainAuth = KeychainService(testingService: "dev.lpm.vault.prewrite-auth", backend: sharedAuth, brokerBackend: brokerAuth)
+		let coordinatorAuth = VaultPersistenceCoordinator(service: keychainAuth)
+		let existingAuthData = Data("{\"environments\":{\"default\":{\"KEEP\":\"precious-auth\"}}}".utf8)
+		try sharedAuth.inner.write(service: "dev.lpm.vault.prewrite-auth", account: authVault, data: existingAuthData)
+		sharedAuth.failNextRead = true
+
+		let resAuth = await coordinatorAuth.restoreProject(
+			.create(VaultProject(id: authVault, name: "AuthFail", path: "", environments: ["default": ["NEW": "v"]]), listed: true),
+			protectedRestore: VaultProtectedRestorePayload(
+				protection: ProtectionRecord(vaultId: authVault, generation: 1, public: [:], destinations: []),
+				brokerBindings: nil,
+				brokerCredentials: [],
+				backupRawEnvironments: ["default": ["NEW": "v"]]
+			)
+		)
+		guard case .failure(.accessDenied) = resAuth else {
+			Issue.record("Expected accessDenied from pre-write read failure, got \(resAuth)")
+			return
+		}
+		#expect(sharedAuth.inner.data(authVault) == existingAuthData)
+		#expect(try keychainAuth.protectionRecordResult(vaultId: authVault).get() == nil)
+		let authMarker = try CompanionEngine.markerAccount(vaultId: authVault)
+		#expect(sharedAuth.inner.data(authMarker) == nil)
 	}
 
 	@Test("all-disabled merge over active binding clears stale mirror so ordinary writes succeed")
@@ -1751,7 +1856,10 @@ struct ProtectionAndBrokeredTests {
 		""".utf8)
 		try broker.write(account: credsAccount, data: wrongVaultJSON, access: .requireApproval)
 
-		let res = await coordinator.restoreProject(
+		let incomingBinding = sampleHttpBinding(id: "http-2", environment: "default", key: "STRIPE_SECRET_KEY")
+		let incomingCred = Data(("sk_" + "test_incoming_1234567890").utf8).base64EncodedData().withUnsafeBytes { SecretBytes(copying: $0) }
+		// 1. Alias-detection path (non-empty raw + incoming broker item): fails closed on wrong-vault local creds.
+		let resWithRaw = await coordinator.restoreProject(
 			.merge(
 				vaultId: vaultId,
 				expected: ["default": ["PLAIN": "1"]],
@@ -1759,13 +1867,31 @@ struct ProtectionAndBrokeredTests {
 			),
 			protectedRestore: VaultProtectedRestorePayload(
 				protection: ProtectionRecord(vaultId: vaultId, generation: 2, public: [:], destinations: []),
-				brokerBindings: nil,
-				brokerCredentials: [],
+				brokerBindings: ProjectBindingsRecord(vaultId: vaultId, generation: 2, projectLabel: "BadCreds", bindings: [incomingBinding]),
+				brokerCredentials: [.init(vaultId: vaultId, bindingId: "http-2", credential: incomingCred)],
 				backupRawEnvironments: ["default": ["EXTRA": "safe"]]
 			)
 		)
-		guard case .failure = res else {
-			Issue.record("Expected restore with wrong-vault local credentials to fail closed, got \(res)")
+		guard case .failure = resWithRaw else {
+			Issue.record("Expected restore with wrong-vault local credentials (alias path) to fail closed, got \(resWithRaw)")
+			return
+		}
+		// 2. Preservation path (empty incoming raw + incoming broker item preserving local pg-1): also fails closed.
+		let resPreservationOnly = await coordinator.restoreProject(
+			.merge(
+				vaultId: vaultId,
+				expected: ["default": ["PLAIN": "1"]],
+				merged: ["default": ["PLAIN": "1"]]
+			),
+			protectedRestore: VaultProtectedRestorePayload(
+				protection: ProtectionRecord(vaultId: vaultId, generation: 2, public: [:], destinations: []),
+				brokerBindings: ProjectBindingsRecord(vaultId: vaultId, generation: 2, projectLabel: "BadCreds", bindings: [incomingBinding]),
+				brokerCredentials: [.init(vaultId: vaultId, bindingId: "http-2", credential: incomingCred)],
+				backupRawEnvironments: [:]
+			)
+		)
+		guard case .failure = resPreservationOnly else {
+			Issue.record("Expected restore with wrong-vault local credentials (preservation path) to fail closed, got \(resPreservationOnly)")
 			return
 		}
 	}
@@ -1865,12 +1991,12 @@ struct ProtectionAndBrokeredTests {
 		let vaultId = "proj-u0301"
 		guard case .success = keychain.createEnvironments(
 			vaultId: vaultId, projectName: "CombiningMark", projectPath: "",
-			environments: ["default": ["DATABASE_URL": "postgres://u:sec99@db.example.com/app", "NOTE": "sec99\u{0301}"]],
+			environments: ["default": ["DATABASE_URL": "postgres://u:sec99@db.example.com/app", "NOTE": "sec99\u{0301}", "PUA_NOTE": "sec99\u{F882}"]],
 			source: VaultHistorySource(.set)
 		) else { Issue.record("create failed"); return }
-		// Edit NOTE so "sec99\u{0301}" is recorded in history and cleared from active raw values.
+		// Edit NOTE and PUA_NOTE so both "sec99\u{0301}" and "sec99\u{F882}" are recorded in history and cleared from active raw values.
 		guard case .success = keychain.applyVaultTransaction(
-			project: .update(vaultId: vaultId, environments: ["default": ["DATABASE_URL": "postgres://u:sec99@db.example.com/app", "NOTE": "clean"]], source: VaultHistorySource(.editKey)),
+			project: .update(vaultId: vaultId, environments: ["default": ["DATABASE_URL": "postgres://u:sec99@db.example.com/app", "NOTE": "clean", "PUA_NOTE": "clean"]], source: VaultHistorySource(.editKey)),
 			data: []
 		) else { Issue.record("update failed"); return }
 		_ = try keychain.enableProtectionResult(vaultId: vaultId, record: .empty(vaultId: vaultId), home: home).get()
@@ -1884,7 +2010,7 @@ struct ProtectionAndBrokeredTests {
 			home: home
 		)).get()
 		#expect(result.bindings.bindings.first?.state == .active)
-		// History entry holding "sec99\u{0301}" must have been purged cleanly!
+		// History entries holding "sec99\u{0301}" and "sec99\u{F882}" must BOTH have been purged cleanly!
 		if let timeline = try keychain.historyTimelineResult(vaultId: vaultId, filter: nil).get() {
 			let ids: [String] = timeline.rows.compactMap { row in
 				if case .entry(let e) = row { return e.id }
@@ -1894,6 +2020,7 @@ struct ProtectionAndBrokeredTests {
 				let revealed = try keychain.historyRevealResult(vaultId: vaultId, ids: ids).get()
 				let strings = revealed.blobs.items.map { $0.withUnsafeBytes { String(decoding: $0, as: UTF8.self) } }
 				#expect(!strings.contains("sec99\u{0301}"))
+				#expect(!strings.contains("sec99\u{F882}"))
 			}
 		}
 	}

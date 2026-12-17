@@ -1266,12 +1266,15 @@ extension SharedKeychainStore {
 				if existsLocally {
 					try? applyVaultTransaction(sharedRestore, history: nil)
 				} else {
-					for mutation in sharedRestore {
+					let writes = sharedRestore.filter { $0.data != nil }
+					let deletes = sharedRestore.filter { $0.data == nil }
+					for mutation in writes {
 						if let data = mutation.data {
 							try? writeVerifiedUnlocked(account: mutation.account, data: data, access: .requireApproval)
-						} else {
-							try? applyVaultTransaction([.delete(account: mutation.account)], history: nil)
 						}
+					}
+					if !deletes.isEmpty {
+						try? applyVaultTransaction(deletes, history: nil)
 					}
 				}
 			}
@@ -1310,7 +1313,9 @@ extension SharedKeychainStore {
 						}
 
 					case .writeValues:
+						accountsWrittenDuringAdd.remove(vaultId)
 						valuesResult = try writeValues()
+						let payloadWrittenByAdd = accountsWrittenDuringAdd.remove(vaultId) != nil
 						switch valuesResult {
 						case .written:
 							valuesWriteAttempted = true
@@ -1319,13 +1324,12 @@ extension SharedKeychainStore {
 							// Keep protection, marker, and staged broker items intact when
 							// the values transaction outcome is indeterminate.
 							return valuesResult
-						case .failure(.duplicateItem), .changedSinceReview:
-							// Pre-write collision: this restore never created or overwrote
-							// the values item, so rollback must not delete an existing item.
+						case .changedSinceReview:
+							valuesWriteAttempted = payloadWrittenByAdd
 							rollbackRestoreStages()
 							return valuesResult
 						case .failure:
-							valuesWriteAttempted = true
+							valuesWriteAttempted = payloadWrittenByAdd
 							rollbackRestoreStages()
 							return valuesResult
 						}
@@ -2609,8 +2613,8 @@ extension SharedKeychainStore {
 	}
 
 	/// Matches Rust `char::is_alphanumeric() || ch == '_'`: Unicode `Alphabetic`
-	/// or `Numeric_Type != None` (excluding combining marks like U+0301 while
-	/// including `Other_Alphabetic` characters like Ⓐ).
+	/// or `Numeric_Type != None` (excluding combining marks like U+0301 and
+	/// Private Use Area code points while including `Other_Alphabetic` like Ⓐ).
 	private static func isWordScalar(_ scalar: UnicodeScalar) -> Bool {
 		let v = scalar.value
 		if v < 0x80 {
@@ -2618,6 +2622,9 @@ extension SharedKeychainStore {
 				|| (v >= 0x30 && v <= 0x39)
 				|| (v >= 0x41 && v <= 0x5A)
 				|| (v >= 0x61 && v <= 0x7A)
+		}
+		if (v >= 0xE000 && v <= 0xF8FF) || (v >= 0xF0000 && v <= 0x10FFFF) {
+			return false
 		}
 		return scalar.properties.isAlphabetic || scalar.properties.numericType != nil
 	}
