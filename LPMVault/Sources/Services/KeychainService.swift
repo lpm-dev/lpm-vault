@@ -174,6 +174,11 @@ enum VaultKeychainTransactionLock {
 		state.recoveredStores.insert(ObjectIdentifier(store))
 	}
 
+	static func clearRecovered(_ store: AnyObject) {
+		precondition(state.depth > 0)
+		state.recoveredStores.remove(ObjectIdentifier(store))
+	}
+
 	/// `store`'s history in the outermost lock scope this thread holds, made
 	/// with `flush`, which records it when the scope ends.
 	static func historyScope(_ store: AnyObject, flush: @escaping (HistoryScope) -> Void) -> HistoryScope {
@@ -2159,19 +2164,21 @@ final class SharedKeychainStore: @unchecked Sendable {
 				let operationError = error
 				scope.reset()
 				do {
-					let recovery = try recoverVaultTransactionUnlocked()
+					let recovered = try recoverVaultTransactionUnlocked(expectedTransactionId: transactionId)
+					let recoveredOwnCommitted = recovered.recovery == .rolledForwardCommitted
+						&& recovered.transactionId == transactionId
 					let completedAfterMarkerRemoval: Bool
-					if commitWasVerified, recovery == .none {
+					if (commitWasVerified || lastTransactionCommitWasVerified), recovered.recovery == .none {
 						completedAfterMarkerRemoval = try transactionIsFullyAppliedUnlocked(journal)
 					} else {
 						completedAfterMarkerRemoval = false
 					}
-					if recovery == .rolledForwardCommitted
-						|| completedAfterMarkerRemoval
-					{
+					if recoveredOwnCommitted || completedAfterMarkerRemoval {
+						lastTransactionCommitWasVerified = true
 						return
 					}
 				} catch {
+					VaultKeychainTransactionLock.clearRecovered(self)
 					throw KeychainStoreError.transactionOutcomeIndeterminate
 				}
 				throw operationError
@@ -2191,11 +2198,13 @@ final class SharedKeychainStore: @unchecked Sendable {
 		VaultKeychainTransactionLock.markRecovered(self)
 	}
 
-	private func recoverVaultTransactionUnlocked() throws -> VaultTransactionRecovery {
+	private func recoverVaultTransactionUnlocked(
+		expectedTransactionId: String? = nil
+	) throws -> (recovery: VaultTransactionRecovery, transactionId: String?) {
 		guard let markerData = try backend.read(
 			service: service,
 			account: Self.transactionMarkerAccount
-		) else { return .none }
+		) else { return (.none, nil) }
 		guard markerData.count <= Self.maximumTransactionMarkerBytes,
 			let journal = try? decodeTransactionJournal(markerData)
 		else { throw KeychainStoreError.integrityValidationFailed }
@@ -2208,11 +2217,14 @@ final class SharedKeychainStore: @unchecked Sendable {
 				}
 			}
 			try deleteVerifiedUnlocked(account: Self.transactionMarkerAccount)
-			return .discardedPreparing
+			return (.discardedPreparing, journal.transactionId)
 		case .committed:
 			try checkCommittedCompanionInvariantsUnlocked(journal)
+			if let expectedTransactionId, journal.transactionId == expectedTransactionId {
+				lastTransactionCommitWasVerified = true
+			}
 			try rollForwardVaultTransactionUnlocked(journal)
-			return .rolledForwardCommitted
+			return (.rolledForwardCommitted, journal.transactionId)
 		}
 	}
 
