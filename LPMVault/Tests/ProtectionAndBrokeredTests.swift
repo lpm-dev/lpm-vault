@@ -1808,18 +1808,16 @@ struct ProtectionAndBrokeredTests {
 			var contradictoryListingAccounts = Set<String>()
 
 			func read(service: String, account: String) throws -> Data? {
-				let (unreadable, corrupt) = lock.withLock { () -> (Bool, Bool) in
-					if unreadableAccounts.contains(account) { return (true, false) }
-					if corruptReadBackAccount == account {
-						corruptReadBackAccount = nil
-						return (false, true)
-					}
-					return (false, false)
-				}
+				let unreadable = lock.withLock { unreadableAccounts.contains(account) }
 				if unreadable { throw KeychainStoreError.status(operation: "read", code: errSecAuthFailed) }
 				let data = try inner.read(service: service, account: account)
-				if corrupt, let data { return data + Data([0x00]) }
-				return data
+				guard let data else { return nil }
+				let shouldCorrupt = lock.withLock { () -> Bool in
+					guard corruptReadBackAccount == account else { return false }
+					corruptReadBackAccount = nil
+					return true
+				}
+				return shouldCorrupt ? (data + Data([0x00])) : data
 			}
 			func write(service: String, account: String, data: Data) throws { try inner.write(service: service, account: account, data: data) }
 			func write(service: String, account: String, data: Data, access: VaultCliAccess) throws {
@@ -1908,6 +1906,93 @@ struct ProtectionAndBrokeredTests {
 		}
 		#expect(probeShared.inner.data(try CompanionEngine.markerAccount(vaultId: shardVault)) == nil)
 		#expect(probeShared.inner.data(try CompanionEngine.recordAccount(kind: "protection", vaultId: shardVault)) == nil)
+
+		// Concurrent discovery membership added to an existing writable shard during Stage 1 MUST survive
+		// Stage 1 verification failure AND Stage 4 failure, and a concurrently created shard MUST NOT be deleted.
+		let concSvc = "dev.lpm.vault.concurrent-shard"
+		final class ConcurrentShardProbeBackend: KeychainStoreBackend, @unchecked Sendable {
+			let inner = RecordingSharedBackend()
+			private let lock = NSLock()
+			var onWriteAccount: String?
+			var onWriteAction: (@Sendable () -> Void)?
+			var failNextDeleteAccount: String?
+
+			func read(service: String, account: String) throws -> Data? { try inner.read(service: service, account: account) }
+			func write(service: String, account: String, data: Data) throws { try inner.write(service: service, account: account, data: data) }
+			func write(service: String, account: String, data: Data, access: VaultCliAccess) throws {
+				let action = lock.withLock { () -> (@Sendable () -> Void)? in
+					guard onWriteAccount == account else { return nil }
+					onWriteAccount = nil
+					let a = onWriteAction
+					onWriteAction = nil
+					return a
+				}
+				action?()
+				try inner.write(service: service, account: account, data: data, access: access)
+			}
+			func add(service: String, account: String, data: Data) throws { try inner.add(service: service, account: account, data: data) }
+			func add(service: String, account: String, data: Data, access: VaultCliAccess) throws { try inner.add(service: service, account: account, data: data, access: access) }
+			@discardableResult
+			func delete(service: String, account: String) throws -> Bool {
+				let shouldFail = lock.withLock { () -> Bool in
+					guard failNextDeleteAccount == account else { return false }
+					failNextDeleteAccount = nil
+					return true
+				}
+				if shouldFail { throw KeychainStoreError.status(operation: "delete", code: errSecInteractionNotAllowed) }
+				return try inner.delete(service: service, account: account)
+			}
+			func accounts(service: String) throws -> [String: VaultCliAccess] { try inner.accounts(service: service) }
+			func cliAccess(service: String, account: String) throws -> VaultCliAccess { try inner.cliAccess(service: service, account: account) }
+			func setCliAccess(service: String, account: String, access: VaultCliAccess) throws -> VaultCliAccess { try inner.setCliAccess(service: service, account: account, access: access) }
+			func probe(service: String, account: String, openAccounts: [String]) -> KeychainProbeOutcome { inner.probe(service: service, account: account, openAccounts: openAccounts) }
+		}
+
+		let concShared = ConcurrentShardProbeBackend()
+		let concBroker = FailSecondBindingsWriteBrokerBackend()
+		let concKC = KeychainService(testingService: concSvc, backend: concShared, brokerBackend: concBroker)
+		let concCoord = VaultPersistenceCoordinator(service: concKC)
+		let concVault = "proj-conc-stage4"
+		let concProtAcct = try CompanionEngine.recordAccount(kind: "protection", vaultId: concVault)
+		// During Stage 1 write of protection, a competing writer creates a brand-new index + discovery shard for `second-project`.
+		concShared.onWriteAccount = concProtAcct
+		concShared.onWriteAction = {
+			let helperKC = KeychainService(testingService: concSvc, backend: concShared.inner, brokerBackend: TestBrokerKeychainBackend())
+			_ = helperKC.createEnvironments(
+				vaultId: "second-project", projectName: "Second", projectPath: "",
+				environments: ["default": ["S": "2"]], source: VaultHistorySource(.set)
+			)
+		}
+		let concBinding = sampleHttpBinding(id: "http-conc", environment: "default", key: "API_KEY")
+		let concCred = Data(("sk_" + "test_conc_shard_123456").utf8).base64EncodedData().withUnsafeBytes { SecretBytes(copying: $0) }
+		let resConc = await concCoord.restoreProject(
+			.create(VaultProject(id: concVault, name: "ConcStage4", path: "", environments: ["default": ["A": "1"]]), listed: true),
+			protectedRestore: VaultProtectedRestorePayload(
+				protection: ProtectionRecord(vaultId: concVault, generation: 1, public: [:], destinations: []),
+				brokerBindings: ProjectBindingsRecord(vaultId: concVault, generation: 1, projectLabel: "ConcStage4", bindings: [concBinding]),
+				brokerCredentials: [.init(vaultId: concVault, bindingId: "http-conc", credential: concCred)],
+				backupRawEnvironments: ["default": ["A": "1"]]
+			)
+		)
+		guard case .failure(.keychainLocked) = resConc else {
+			Issue.record("Expected Stage 4 failure on concurrent shard test, got \(resConc)")
+			return
+		}
+		// `second-project`'s discovery shard MUST survive with `second-project` intact and `concVault` removed.
+		let remainingShards = try concShared.inner.accounts(service: concSvc).keys.filter {
+			$0.hasPrefix(VaultKeychainRecordContract.projectDiscoveryPrefix)
+		}
+		#expect(!remainingShards.isEmpty)
+		for shardAcct in remainingShards {
+			let raw = try #require(concShared.inner.data(shardAcct))
+			let obj = try #require(try JSONSerialization.jsonObject(with: raw) as? [String: Any])
+			let ids = try #require(obj["ids"] as? [String])
+			#expect(ids.contains("second-project"))
+			#expect(!ids.contains(concVault))
+		}
+		#expect(concShared.inner.data(concVault) == nil)
+		#expect(concShared.inner.data(concProtAcct) == nil)
+		#expect(concShared.inner.data(try CompanionEngine.markerAccount(vaultId: concVault)) == nil)
 
 		// 1b. Competing insertion between pre-check read and atomic add: rollback MUST NOT delete the competing writer's payload.
 		final class CompetingWriterOnAddBackend: KeychainStoreBackend, @unchecked Sendable {

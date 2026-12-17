@@ -1207,9 +1207,11 @@ extension SharedKeychainStore {
 			}
 			activeRestorePreExistingAccounts = existsLocally ? nil : preExistingAccounts
 			accountsCreatedDuringRestore.removeAll()
+			accountsModifiedDuringRestore.removeAll()
 			defer {
 				activeRestorePreExistingAccounts = nil
 				accountsCreatedDuringRestore.removeAll()
+				accountsModifiedDuringRestore.removeAll()
 			}
 			var valuesCommitted = false
 			var valuesWriteAttempted = false
@@ -1296,10 +1298,47 @@ extension SharedKeychainStore {
 					}
 					try? applyVaultTransaction(sharedRestore, history: nil)
 				} else {
+					let createdSnapshot = accountsCreatedDuringRestore
+					let modifiedSnapshot = accountsModifiedDuringRestore
 					let currentListing = (try? listingUnlocked()) ?? [:]
-					// Restore pre-existing target records to their exact original bytes and access policies
-					// before deleting ONLY the accounts this restore itself created.
-					for snap in preExistingCreateSnapshots {
+
+					// Remove ONLY this vaultId from any discovery shard this restore modified (or created
+					// and later shared with a concurrent writer) so concurrent projects are never lost.
+					var shardsKeptWithOtherProjects = Set<String>()
+					let touchedShards = modifiedSnapshot.union(createdSnapshot).filter {
+						$0.hasPrefix(VaultKeychainRecordContract.projectDiscoveryPrefix)
+					}
+					for shardAccount in touchedShards.sorted() {
+						guard let rawShard = try? readUnlocked(account: shardAccount),
+							var obj = (try? JSONSerialization.jsonObject(with: rawShard)) as? [String: Any],
+							var ids = obj["ids"] as? [String]
+						else { continue }
+						let hadVault = ids.contains(vaultId)
+						ids.removeAll { $0 == vaultId }
+						if !ids.isEmpty || modifiedSnapshot.contains(shardAccount) {
+							shardsKeptWithOtherProjects.insert(shardAccount)
+							if hadVault {
+								let sortedIds = ids.sorted()
+								if let snap = preExistingCreateSnapshots.first(where: { $0.account == shardAccount }),
+									let snapObj = (try? JSONSerialization.jsonObject(with: snap.data)) as? [String: Any],
+									let snapIds = snapObj["ids"] as? [String],
+									snapIds.sorted() == sortedIds
+								{
+									try? writeVerifiedUnlocked(account: shardAccount, data: snap.data, access: snap.access)
+								} else {
+									obj["ids"] = sortedIds
+									if let updated = try? JSONSerialization.data(withJSONObject: obj, options: [.sortedKeys]) {
+										try? writeVerifiedUnlocked(account: shardAccount, data: updated, access: .automatic)
+									}
+								}
+							}
+						}
+					}
+
+					// Restore ONLY pre-existing non-shard records that THIS restore actually modified.
+					for snap in preExistingCreateSnapshots where modifiedSnapshot.contains(snap.account)
+						&& !snap.account.hasPrefix(VaultKeychainRecordContract.projectDiscoveryPrefix)
+					{
 						let currentData = try? readUnlocked(account: snap.account)
 						let currentAccess: VaultCliAccess? = {
 							if case .success(let acc) = currentListing[snap.account] { return acc }
@@ -1309,17 +1348,14 @@ extension SharedKeychainStore {
 							try? writeVerifiedUnlocked(account: snap.account, data: snap.data, access: snap.access)
 						}
 					}
-					var createdToDelete = accountsCreatedDuringRestore
+
+					var createdToDelete = createdSnapshot.subtracting(shardsKeptWithOtherProjects)
 					if !(valuesCommitted || valuesWriteAttempted) {
 						createdToDelete.remove(vaultId)
 					}
 					if !createdToDelete.isEmpty {
 						let deletes = createdToDelete.sorted().map { VaultKeychainMutation.delete(account: $0) }
-						if (try? applyVaultTransaction(deletes, history: nil, allowOmittedHistoryForBrokerPurge: true)) == nil {
-							for acct in createdToDelete.sorted() {
-								_ = try? delete(account: acct)
-							}
-						}
+						try? applyVaultTransaction(deletes, history: nil, allowOmittedHistoryForBrokerPurge: true)
 					}
 				}
 			}

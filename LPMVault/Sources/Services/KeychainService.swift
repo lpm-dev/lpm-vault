@@ -1958,11 +1958,25 @@ final class SharedKeychainStore: @unchecked Sendable {
 	var accountsWrittenDuringAdd: Set<String> = []
 	var activeRestorePreExistingAccounts: Set<String>?
 	var accountsCreatedDuringRestore: Set<String> = []
+	var accountsModifiedDuringRestore: Set<String> = []
 
-	func noteBackendCreatedUnlocked(_ account: String) {
-		if let preExisting = activeRestorePreExistingAccounts, !preExisting.contains(account) {
+	private static func isTransactionBookkeepingAccount(_ account: String) -> Bool {
+		account == transactionMarkerAccount || account.hasPrefix(transactionStagePrefix)
+	}
+
+	func recordRestoreBackendWriteUnlocked(account: String, existedBeforeWrite: Bool) {
+		guard activeRestorePreExistingAccounts != nil,
+			!Self.isTransactionBookkeepingAccount(account)
+		else { return }
+		if !existedBeforeWrite {
 			accountsCreatedDuringRestore.insert(account)
+		} else {
+			accountsModifiedDuringRestore.insert(account)
 		}
+	}
+
+	func recordRestoreBackendDeleteUnlocked(account: String) {
+		accountsCreatedDuringRestore.remove(account)
 	}
 
 	/// Whether values writes are recorded in local history. Tests turn it off
@@ -2383,18 +2397,20 @@ final class SharedKeychainStore: @unchecked Sendable {
 		access: VaultCliAccess? = nil
 	) throws {
 		forgetVersionUnlocked(account)
+		let trackRestoreWrite = activeRestorePreExistingAccounts != nil && !Self.isTransactionBookkeepingAccount(account)
+		let existedBeforeWrite = trackRestoreWrite ? ((try? backend.read(service: service, account: account)) != nil) : false
 		var written = access
 		if let access {
 			try backend.write(service: service, account: account, data: data, access: access)
-			noteBackendCreatedUnlocked(account)
+			recordRestoreBackendWriteUnlocked(account: account, existedBeforeWrite: existedBeforeWrite)
 		} else if let accessSource, EnvValidation.isSafeVaultId(account) || EnvValidation.isSafeVaultId(accessSource) {
 			let access = try backend.cliAccess(service: service, account: accessSource)
 			try backend.write(service: service, account: account, data: data, access: access)
-			noteBackendCreatedUnlocked(account)
+			recordRestoreBackendWriteUnlocked(account: account, existedBeforeWrite: existedBeforeWrite)
 			written = access
 		} else {
 			try backend.write(service: service, account: account, data: data)
-			noteBackendCreatedUnlocked(account)
+			recordRestoreBackendWriteUnlocked(account: account, existedBeforeWrite: existedBeforeWrite)
 		}
 		guard try backend.read(service: service, account: account) == data
 		else { throw KeychainStoreError.integrityValidationFailed }
@@ -2406,6 +2422,7 @@ final class SharedKeychainStore: @unchecked Sendable {
 		_ = try backend.delete(service: service, account: account)
 		guard try backend.read(service: service, account: account) == nil
 		else { throw KeychainStoreError.integrityValidationFailed }
+		recordRestoreBackendDeleteUnlocked(account: account)
 		noteUnlocked(account, .deleted)
 	}
 
@@ -2690,7 +2707,7 @@ final class SharedKeychainStore: @unchecked Sendable {
 			}
 			forgetVersionUnlocked(account)
 			try backend.add(service: service, account: account, data: data, access: access)
-			noteBackendCreatedUnlocked(account)
+			recordRestoreBackendWriteUnlocked(account: account, existedBeforeWrite: false)
 			accountsWrittenDuringAdd.insert(account)
 			guard try backend.read(service: service, account: account) == data,
 				try backend.cliAccess(service: service, account: account) == access
@@ -2791,30 +2808,32 @@ final class SharedKeychainStore: @unchecked Sendable {
 	}
 
 	private func writeWithRetry(account: String, data: Data) throws {
+		let trackRestoreWrite = activeRestorePreExistingAccounts != nil && !Self.isTransactionBookkeepingAccount(account)
+		let existedBeforeWrite = trackRestoreWrite ? ((try? backend.read(service: service, account: account)) != nil) : false
 		do {
 			try backend.write(service: service, account: account, data: data)
-			noteBackendCreatedUnlocked(account)
+			recordRestoreBackendWriteUnlocked(account: account, existedBeforeWrite: existedBeforeWrite)
 		} catch {
 			if try backend.read(service: service, account: account) == data {
-				noteBackendCreatedUnlocked(account)
+				recordRestoreBackendWriteUnlocked(account: account, existedBeforeWrite: existedBeforeWrite)
 				return
 			}
 			try backend.write(service: service, account: account, data: data)
-			noteBackendCreatedUnlocked(account)
+			recordRestoreBackendWriteUnlocked(account: account, existedBeforeWrite: existedBeforeWrite)
 		}
 	}
 
 	private func addWithRetry(account: String, data: Data) throws {
 		do {
 			try backend.add(service: service, account: account, data: data)
-			noteBackendCreatedUnlocked(account)
+			recordRestoreBackendWriteUnlocked(account: account, existedBeforeWrite: false)
 		} catch {
 			if try backend.read(service: service, account: account) == data {
-				noteBackendCreatedUnlocked(account)
+				recordRestoreBackendWriteUnlocked(account: account, existedBeforeWrite: false)
 				return
 			}
 			try backend.add(service: service, account: account, data: data)
-			noteBackendCreatedUnlocked(account)
+			recordRestoreBackendWriteUnlocked(account: account, existedBeforeWrite: false)
 		}
 	}
 
@@ -2824,6 +2843,7 @@ final class SharedKeychainStore: @unchecked Sendable {
 			try ensureRecoveredUnlocked()
 			forgetVersionUnlocked(account)
 			let deleted = try backend.delete(service: service, account: account)
+			recordRestoreBackendDeleteUnlocked(account: account)
 			noteUnlocked(account, .deleted)
 			return deleted
 		}
