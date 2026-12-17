@@ -1484,8 +1484,8 @@ final class VaultStore {
     let broker = BrokerGroupKeychain(authentication: auth)
     return LPMHomeMove(shared: shared, app: AppGroupKeychain(), broker: broker)
   }
-  @ObservationIgnored var revokeBrokerSessionsBeforeHomeMove: @Sendable () -> Void = {
-    AgentManageClient.shared.revokeAllWindowsAndSessionsBestEffort()
+  @ObservationIgnored var revokeBrokerSessionsBeforeHomeMove: @Sendable () throws -> Void = {
+    try AgentManageClient.shared.revokeAllWindowsAndSessionsForHomeMove()
   }
   /// Where an LPM home keeps its login credentials, including those an older
   /// LPM version kept in the login keychain, which a move upgrades first.
@@ -6671,7 +6671,7 @@ final class VaultStore {
               from: source,
               to: target,
               prepareSource: { try logins.upgradeLegacyCredentialsHoldingLocks() },
-              revokeActiveSessions: { revokeSessions() }
+              revokeActiveSessions: { try revokeSessions() }
             ) {
               LPMHome.choose(target, in: preferences.defaults)
               VaultKeychainTransactionLock.retire(source)

@@ -13,7 +13,9 @@ MINIMUM_SYSTEM_VERSION="14.0"
 DEFAULT_TEAM_ID="823S8YKMRW"
 DEFAULT_SIGNING_IDENTITY="Developer ID Application: Tolga Ergin (823S8YKMRW)"
 EXPECTED_ACCESS_GROUP="$DEFAULT_TEAM_ID.dev.lpm.vault.shared"
+EXPECTED_BROKER_ACCESS_GROUP="$DEFAULT_TEAM_ID.dev.lpm.vault.broker"
 EXPECTED_PROFILE_ACCESS_GROUP="$DEFAULT_TEAM_ID.*"
+AGENT_BUNDLE_ID="dev.lpm.vault.agent"
 
 VERSION=""
 RELEASE_CHANNEL="${LPM_VAULT_RELEASE_CHANNEL:-stable}"
@@ -64,7 +66,8 @@ Options:
 Environment equivalents:
   NOTARYTOOL_PROFILE
   APPLE_NOTARY_KEY_PATH, APPLE_NOTARY_KEY_ID, APPLE_NOTARY_ISSUER_ID
-  LPM_SIGNING_IDENTITY, LPM_TEAM_ID, LPM_VAULT_PROVISIONING_PROFILE
+  LPM_SIGNING_IDENTITY, LPM_TEAM_ID, LPM_VAULT_PROVISIONING_PROFILE,
+  LPM_VAULT_AGENT_PROVISIONING_PROFILE
 
 The default output directory is release/LPM-Vault-VERSION+BUILD. The target
 must not already exist. The script does not upload to release hosting or create
@@ -202,6 +205,7 @@ validate_arguments() {
 	[ "$TEAM_ID" = "$DEFAULT_TEAM_ID" ] || fail "the shared Keychain group requires Apple team $DEFAULT_TEAM_ID"
 	[ -n "$SIGNING_IDENTITY" ] || fail "the signing identity cannot be empty"
 	[ -f "$PROVISIONING_PROFILE" ] || fail "set LPM_VAULT_PROVISIONING_PROFILE to the Developer ID profile for $BUNDLE_ID"
+	[ -f "$AGENT_PROVISIONING_PROFILE" ] || fail "set LPM_VAULT_AGENT_PROVISIONING_PROFILE to the Developer ID profile for $AGENT_BUNDLE_ID"
 	validate_notary_configuration || fail "configure either a notarytool Keychain profile or all three API-key options"
 }
 
@@ -259,6 +263,7 @@ check_signing_identity() {
 
 check_provisioning_profile() {
 	local profile_plist="$LOG_DIR/provisioning-profile.plist"
+	local agent_profile_plist="$LOG_DIR/agent-provisioning-profile.plist"
 	local profile_team_id profile_application_id profile_access_groups
 	security cms -D -i "$PROVISIONING_PROFILE" >"$profile_plist"
 	profile_team_id="$(/usr/libexec/PlistBuddy -c 'Print :TeamIdentifier:0' "$profile_plist")"
@@ -269,11 +274,30 @@ check_provisioning_profile() {
 	profile_access_groups="$(/usr/libexec/PlistBuddy -c 'Print :Entitlements:keychain-access-groups' "$profile_plist")"
 	[ "$profile_team_id" = "$TEAM_ID" ] || fail "provisioning profile has the wrong team"
 	[ "$profile_application_id" = "$TEAM_ID.$BUNDLE_ID" ] || fail "provisioning profile has the wrong application identifier"
-	printf '%s\n' "$profile_access_groups" | awk \
-		-v exact="$EXPECTED_ACCESS_GROUP" \
-		-v wildcard="$EXPECTED_PROFILE_ACCESS_GROUP" \
-		'{ value = $0; gsub(/^[[:space:]]+|[[:space:]]+$/, "", value); if (value == exact || value == wildcard) found = 1 } END { exit(found ? 0 : 1) }' || \
-		fail "provisioning profile does not authorize the shared Keychain group"
+	for required_group in "$EXPECTED_ACCESS_GROUP" "$EXPECTED_BROKER_ACCESS_GROUP"; do
+		printf '%s\n' "$profile_access_groups" | awk \
+			-v exact="$required_group" \
+			-v wildcard="$EXPECTED_PROFILE_ACCESS_GROUP" \
+			'{ value = $0; gsub(/^[[:space:]]+|[[:space:]]+$/, "", value); if (value == exact || value == wildcard) found = 1 } END { exit(found ? 0 : 1) }' || \
+			fail "provisioning profile does not authorize Keychain group $required_group"
+	done
+
+	security cms -D -i "$AGENT_PROVISIONING_PROFILE" >"$agent_profile_plist"
+	profile_team_id="$(/usr/libexec/PlistBuddy -c 'Print :TeamIdentifier:0' "$agent_profile_plist")"
+	profile_application_id="$(
+		/usr/libexec/PlistBuddy -c 'Print :Entitlements:com.apple.application-identifier' "$agent_profile_plist" 2>/dev/null ||
+			/usr/libexec/PlistBuddy -c 'Print :Entitlements:application-identifier' "$agent_profile_plist"
+	)"
+	profile_access_groups="$(/usr/libexec/PlistBuddy -c 'Print :Entitlements:keychain-access-groups' "$agent_profile_plist")"
+	[ "$profile_team_id" = "$TEAM_ID" ] || fail "Agent provisioning profile has the wrong team"
+	[ "$profile_application_id" = "$TEAM_ID.$AGENT_BUNDLE_ID" ] || fail "Agent provisioning profile has the wrong application identifier"
+	for required_group in "$EXPECTED_BROKER_ACCESS_GROUP" "$EXPECTED_ACCESS_GROUP"; do
+		printf '%s\n' "$profile_access_groups" | awk \
+			-v exact="$required_group" \
+			-v wildcard="$EXPECTED_PROFILE_ACCESS_GROUP" \
+			'{ value = $0; gsub(/^[[:space:]]+|[[:space:]]+$/, "", value); if (value == exact || value == wildcard) found = 1 } END { exit(found ? 0 : 1) }' || \
+			fail "Agent provisioning profile does not authorize Keychain group $required_group"
+	done
 }
 
 # notarytool's errors don't separate a dropped connection from a rejected

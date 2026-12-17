@@ -120,7 +120,7 @@ final class RelayXPCService: @unchecked Sendable {
 		}
 		if shouldRevokeAll {
 			_ = try? engine.revokeAll()
-			updateTransactionAndTimers()
+			updateTransactionAndTimers(startDrainIfPending: true)
 		}
 	}
 
@@ -174,7 +174,7 @@ final class RelayXPCService: @unchecked Sendable {
 		} catch {
 			sendCoreErrorReply(to: event, on: connection, error: error)
 		}
-		updateTransactionAndTimers()
+		updateTransactionAndTimers(startDrainIfPending: true)
 	}
 
 	private func handleRevokeAll(_ event: xpc_object_t, on connection: xpc_connection_t) {
@@ -184,7 +184,7 @@ final class RelayXPCService: @unchecked Sendable {
 		} catch {
 			sendCoreErrorReply(to: event, on: connection, error: error)
 		}
-		updateTransactionAndTimers()
+		updateTransactionAndTimers(startDrainIfPending: true)
 	}
 
 	private func handleCancelQueries(_ event: xpc_object_t, on connection: xpc_connection_t) {
@@ -244,7 +244,6 @@ final class RelayXPCService: @unchecked Sendable {
 		stateLock.withLock {
 			pendingLeases.append(PendingLease(leaseId: leaseId, replyObject: reply, connection: connection))
 		}
-		startDrainPollingIfNeeded()
 	}
 
 	private func requestUnixDialFromAgent(sessionId: String, bindingId: String, socketPath: String) -> Int32 {
@@ -259,23 +258,42 @@ final class RelayXPCService: @unchecked Sendable {
 
 		let semaphore = DispatchSemaphore(value: 0)
 		final class FdBox: @unchecked Sendable {
+			let lock = NSLock()
 			var fd: Int32 = -1
+			var timedOut = false
 		}
 		let resultBox = FdBox()
 		xpc_connection_send_message_with_reply(connection, message, dialQueue) { reply in
+			var dupFd: Int32 = -1
 			if xpc_get_type(reply) == XPC_TYPE_DICTIONARY {
-				let dupFd = xpc_dictionary_dup_fd(reply, RelayXPCKeys.fd)
-				if dupFd >= 0 {
-					resultBox.fd = dupFd
+				dupFd = xpc_dictionary_dup_fd(reply, RelayXPCKeys.fd)
+			}
+			let shouldCloseLateFd: Bool = resultBox.lock.withLock {
+				if resultBox.timedOut {
+					return dupFd >= 0
 				}
+				resultBox.fd = dupFd
+				return false
+			}
+			if shouldCloseLateFd {
+				Darwin.close(dupFd)
 			}
 			semaphore.signal()
 		}
 		let waited = semaphore.wait(timeout: .now() + .seconds(5))
-		guard waited == .success else {
+		if waited != .success {
+			let lateFd: Int32 = resultBox.lock.withLock {
+				resultBox.timedOut = true
+				let existing = resultBox.fd
+				resultBox.fd = -1
+				return existing
+			}
+			if lateFd >= 0 {
+				Darwin.close(lateFd)
+			}
 			return -1
 		}
-		return resultBox.fd
+		return resultBox.lock.withLock { resultBox.fd }
 	}
 
 	private func startDrainPollingIfNeeded() {
@@ -315,7 +333,7 @@ final class RelayXPCService: @unchecked Sendable {
 		}
 	}
 
-	private func updateTransactionAndTimers() {
+	private func updateTransactionAndTimers(startDrainIfPending: Bool = false) {
 		let drained = (try? engine.checkDrained(leaseId: "check").drained) ?? true
 		if drained {
 			let leasesToComplete = stateLock.withLock { () -> [PendingLease] in
@@ -334,6 +352,9 @@ final class RelayXPCService: @unchecked Sendable {
 		} else {
 			beginTransactionIfNeeded()
 			cancelIdleTimer()
+			if startDrainIfPending, stateLock.withLock({ !pendingLeases.isEmpty }) {
+				startDrainPollingIfNeeded()
+			}
 		}
 	}
 

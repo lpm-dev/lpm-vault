@@ -19,6 +19,9 @@ enum AgentRelayClientError: Error, Equatable, Sendable {
 /// requests, and re-granting active sessions transparently after a Relay crash.
 final class AgentRelayClient: @unchecked Sendable {
 	private let queue = DispatchQueue(label: "dev.lpm.vault.agent.relay-client", qos: .userInitiated)
+	private let replyQueue = DispatchQueue(label: "dev.lpm.vault.agent.relay-replies", qos: .userInitiated, attributes: .concurrent)
+	private let recoveryQueue = DispatchQueue(label: "dev.lpm.vault.agent.relay-recovery", qos: .userInitiated)
+	private let dialQueue = DispatchQueue(label: "dev.lpm.vault.agent.relay-dial", qos: .userInitiated, attributes: .concurrent)
 	private let lock = NSLock()
 	private var connection: xpc_connection_t?
 	private var leaseActive = false
@@ -132,7 +135,7 @@ final class AgentRelayClient: @unchecked Sendable {
 			return
 		}
 		let message = makePayloadMessage(op: "lease", payload: payload)
-		xpc_connection_send_message_with_reply(conn, message, queue) { [weak self] _ in
+		xpc_connection_send_message_with_reply(conn, message, replyQueue) { [weak self] _ in
 			self?.lock.withLock {
 				self?.leaseActive = false
 			}
@@ -178,7 +181,7 @@ final class AgentRelayClient: @unchecked Sendable {
 			}
 			xpc_connection_cancel(conn)
 			if wasCurrent {
-				queue.async { [onRelayRestarted] in
+				recoveryQueue.async { [onRelayRestarted] in
 					onRelayRestarted()
 				}
 			}
@@ -194,14 +197,18 @@ final class AgentRelayClient: @unchecked Sendable {
 		let sid = xpc_dictionary_get_string(event, "session_id").map { String(cString: $0) } ?? ""
 		let bid = xpc_dictionary_get_string(event, "binding_id").map { String(cString: $0) } ?? ""
 		let path = xpc_dictionary_get_string(event, "socket_path").map { String(cString: $0) } ?? ""
-		let fd = onUnixDial(sid, bid, path)
-		if fd >= 0 {
-			defer { Darwin.close(fd) }
-			if let wrapped = xpc_fd_create(fd) {
-				xpc_dictionary_set_value(reply, "fd", wrapped)
+		let boxedConn = SendableXPCConn(raw: conn)
+		let boxedReply = SendableXPCConn(raw: reply)
+		dialQueue.async { [onUnixDial] in
+			let fd = onUnixDial(sid, bid, path)
+			if fd >= 0 {
+				defer { Darwin.close(fd) }
+				if let wrapped = xpc_fd_create(fd) {
+					xpc_dictionary_set_value(boxedReply.raw, "fd", wrapped)
+				}
 			}
+			xpc_connection_send_message(boxedConn.raw, boxedReply.raw)
 		}
-		xpc_connection_send_message(conn, reply)
 	}
 
 	private func makePayloadMessage(op: String, payload: Data) -> xpc_object_t {
@@ -225,7 +232,7 @@ final class AgentRelayClient: @unchecked Sendable {
 		}
 		let box = ReplyBox()
 		let sem = DispatchSemaphore(value: 0)
-		xpc_connection_send_message_with_reply(conn, message, queue) { reply in
+		xpc_connection_send_message_with_reply(conn, message, replyQueue) { reply in
 			if xpc_get_type(reply) == XPC_TYPE_ERROR {
 				box.result = .failure(.unavailable("Relay XPC connection error"))
 			} else if xpc_get_type(reply) == XPC_TYPE_DICTIONARY {

@@ -36,14 +36,20 @@ private final class FakeServiceController: AgentServiceControlling, @unchecked S
 private final class FakeAgentManager: AgentManaging, @unchecked Sendable {
 	private let lock = NSLock()
 	var snapshot: AgentManageSnapshot
+	var listStateError: AgentManageError?
 	var beginUpdateDrainCalls = 0
 
-	init(snapshot: AgentManageSnapshot) {
+	init(snapshot: AgentManageSnapshot, listStateError: AgentManageError? = nil) {
 		self.snapshot = snapshot
+		self.listStateError = listStateError
 	}
 
 	func listState() throws(AgentManageError) -> AgentManageSnapshot {
-		lock.withLock { snapshot }
+		let state = lock.withLock { (snapshot, listStateError) }
+		if let error = state.1 {
+			throw error
+		}
+		return state.0
 	}
 
 	func revokeWindow(_ windowId: String) throws(AgentManageError) -> AgentManageResponse {
@@ -137,7 +143,39 @@ struct AgentManagementTests {
 		let completed = try service.reregisterAfterUpdateIfIdle(manageClient: idleManager)
 		#expect(completed == .reregistered)
 		#expect(service.isUpdateReregistrationDeferred == false)
+		#expect(controller.unregisterCalls == 1)
 		#expect(controller.registerCalls == 1)
+	}
+
+	@Test func updateReregistrationFailsClosedWhenAgentStateCannotBeConfirmed() throws {
+		let controller = FakeServiceController(status: .enabled)
+		let service = AgentRegistrationService(controller: controller)
+		let timedOutManager = FakeAgentManager(snapshot: Self.emptySnapshot(), listStateError: .timedOut)
+
+		let outcome = try service.reregisterAfterUpdateIfIdle(manageClient: timedOutManager)
+		#expect(outcome == .deferredUntilApprovalsEnd)
+		#expect(service.isUpdateReregistrationDeferred == true)
+		#expect(controller.registerCalls == 0)
+
+		let stoppedManager = FakeAgentManager(snapshot: Self.emptySnapshot(), listStateError: .unavailable)
+		let whenStopped = try service.reregisterAfterUpdateIfIdle(manageClient: stoppedManager)
+		#expect(whenStopped == .reregistered)
+		#expect(controller.registerCalls == 1)
+	}
+
+	@Test func manageClientEncodesSnakeCaseFieldsMatchingRustManageRequest() {
+		#expect(AgentManageClient.revokeWindowBody("w1")["window_id"] as? String == "w1")
+		#expect(AgentManageClient.revokeAllWindowsBody(vaultId: "v1")["vault_id"] as? String == "v1")
+		#expect(AgentManageClient.revokeSessionBody("s1")["session_id"] as? String == "s1")
+		#expect(AgentManageClient.revokeAllSessionsBody(vaultId: "v1")["vault_id"] as? String == "v1")
+		let inv = AgentManageClient.invalidateVaultBody(vaultId: "v1", newGeneration: 7)
+		#expect(inv["vault_id"] as? String == "v1")
+		#expect(inv["new_generation"] as? UInt64 == 7)
+		let rel = AgentManageClient.releaseHeldBindingBody(vaultId: "v1", bindingId: "b1")
+		#expect(rel["vault_id"] as? String == "v1")
+		#expect(rel["binding_id"] as? String == "b1")
+		#expect(AgentManageClient.acknowledgeAlertBody("a1")["alert_id"] as? String == "a1")
+		#expect(AgentManageClient.clearLockedScreenCacheBody(vaultId: "v1")["vault_id"] as? String == "v1")
 	}
 
 	@Test func agentAndRelayEntitlementsAndLaunchAgentPlistMatchSpec() throws {

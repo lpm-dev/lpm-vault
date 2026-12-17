@@ -118,7 +118,8 @@ def main(argv=None):
 
 def sign_release(version, build, metadata=None):
     required = ["APPLE_DEVELOPER_ID_P12_BASE64", "APPLE_DEVELOPER_ID_P12_PASSWORD",
-                "APPLE_VAULT_PROVISIONING_PROFILE_BASE64", "APPLE_NOTARY_KEY_BASE64",
+                "APPLE_VAULT_PROVISIONING_PROFILE_BASE64", "APPLE_VAULT_AGENT_PROVISIONING_PROFILE_BASE64",
+                "APPLE_NOTARY_KEY_BASE64",
                 "APPLE_NOTARY_KEY_ID", "APPLE_NOTARY_ISSUER_ID", "SPARKLE_PRIVATE_KEY"]
     for name in required:
         if not os.environ.get(name):
@@ -131,6 +132,7 @@ def sign_release(version, build, metadata=None):
         paths = {}
         for name, filename in [("APPLE_DEVELOPER_ID_P12_BASE64", "identity.p12"),
                                ("APPLE_VAULT_PROVISIONING_PROFILE_BASE64", "vault.provisionprofile"),
+                               ("APPLE_VAULT_AGENT_PROVISIONING_PROFILE_BASE64", "vault-agent.provisionprofile"),
                                ("APPLE_NOTARY_KEY_BASE64", "notary.p8")]:
             paths[name] = directory / filename
             paths[name].write_bytes(base64.b64decode(os.environ[name], validate=True))
@@ -149,6 +151,7 @@ def sign_release(version, build, metadata=None):
                            ('LPM_VAULT_RELEASE_DATE', 'releaseDate'), ('LPM_VAULT_RELEASE_COMMIT', 'sourceCommit')]:
             environment[key] = metadata[field]
         environment["LPM_VAULT_PROVISIONING_PROFILE"] = str(paths["APPLE_VAULT_PROVISIONING_PROFILE_BASE64"])
+        environment["LPM_VAULT_AGENT_PROVISIONING_PROFILE"] = str(paths["APPLE_VAULT_AGENT_PROVISIONING_PROFILE_BASE64"])
         environment["APPLE_NOTARY_KEY_PATH"] = str(paths["APPLE_NOTARY_KEY_BASE64"])
         run("bash", "LPMVault/release-app.sh", "--version", version, "--build", build,
             "--output-dir", "release-output", env=environment)

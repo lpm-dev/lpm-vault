@@ -13,7 +13,13 @@ sign_helpers() {
 	[ -d "$agent_app" ] || { echo "Missing embedded helper app: $agent_app" >&2; return 1; }
 	[ -d "$relay_xpc" ] || { echo "Missing embedded relay XPC service: $relay_xpc" >&2; return 1; }
 
-	if [ -n "$agent_profile" ]; then
+	if [ "$identity" != "-" ]; then
+		[ -n "$agent_profile" ] && [ -f "$agent_profile" ] || {
+			echo "Missing Agent provisioning profile for Developer ID signing: $agent_profile" >&2
+			return 1
+		}
+		cp "$agent_profile" "$agent_app/Contents/embedded.provisionprofile"
+	elif [ -n "$agent_profile" ]; then
 		[ -f "$agent_profile" ] || { echo "Missing Agent provisioning profile: $agent_profile" >&2; return 1; }
 		cp "$agent_profile" "$agent_app/Contents/embedded.provisionprofile"
 	fi

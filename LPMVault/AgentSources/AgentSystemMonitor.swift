@@ -24,6 +24,9 @@ final class AgentSystemMonitor: @unchecked Sendable {
 	private var distributedObservers: [NSObjectProtocol] = []
 	private var termSource: DispatchSourceSignal?
 
+	private let lock = NSLock()
+	private var stopped = false
+
 	init(onEvent: @escaping @Sendable (AgentSystemLifecycleEvent) -> Void) {
 		self.onEvent = onEvent
 	}
@@ -33,32 +36,42 @@ final class AgentSystemMonitor: @unchecked Sendable {
 	}
 
 	func start() {
-		registerPowerNotifications()
-		registerScreenAndSessionNotifications()
-		registerTerminationSignal()
+		queue.sync {
+			registerPowerNotifications()
+			registerScreenAndSessionNotifications()
+			registerTerminationSignal()
+		}
 	}
 
 	func stop() {
-		let center = DistributedNotificationCenter.default()
-		for observer in distributedObservers {
-			center.removeObserver(observer)
+		let shouldStop = lock.withLock { () -> Bool in
+			guard !stopped else { return false }
+			stopped = true
+			return true
 		}
-		distributedObservers.removeAll()
+		guard shouldStop else { return }
+		queue.sync {
+			let center = DistributedNotificationCenter.default()
+			for observer in distributedObservers {
+				center.removeObserver(observer)
+			}
+			distributedObservers.removeAll()
 
-		if notifierObject != 0 {
-			IODeregisterForSystemPower(&notifierObject)
-			notifierObject = 0
+			if notifierObject != 0 {
+				IODeregisterForSystemPower(&notifierObject)
+				notifierObject = 0
+			}
+			if let notifyPortRef {
+				IONotificationPortDestroy(notifyPortRef)
+				self.notifyPortRef = nil
+			}
+			if rootPort != 0 {
+				IOServiceClose(rootPort)
+				rootPort = 0
+			}
+			termSource?.cancel()
+			termSource = nil
 		}
-		if let notifyPortRef {
-			IONotificationPortDestroy(notifyPortRef)
-			self.notifyPortRef = nil
-		}
-		if rootPort != 0 {
-			IOServiceClose(rootPort)
-			rootPort = 0
-		}
-		termSource?.cancel()
-		termSource = nil
 	}
 
 	private func registerPowerNotifications() {

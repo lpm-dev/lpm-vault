@@ -106,11 +106,13 @@ struct AgentCoreAndSecurityTests {
 			appLabel: "T3 Code",
 			agentQualifier: "Claude Code",
 			projectLabel: "my-app",
-			environmentClass: "production"
+			environmentClass: "production",
+			environments: ["production"]
 		)
 		#expect(reason.contains("Claude Code in T3 Code"))
-		#expect(reason.contains("use and update"))
-		#expect(reason.contains("production"))
+		#expect(reason.contains("PRODUCTION"))
+		#expect(reason.contains("my-app"))
+		#expect(reason.contains("up to 8 hours (ends after 30 minutes idle)"))
 	}
 
 	@Test func blobProjectorStripsUnapprovedEnvironmentClassesAndComputesCrossClassTaint() throws {
@@ -167,5 +169,304 @@ struct AgentCoreAndSecurityTests {
 
 		// Unallowlisted Unix socket path is refused.
 		#expect(manager.dialAllowlistedUnixSocket(sessionId: "sess-none", bindingId: "pg-1", socketPath: "/tmp/.s.PGSQL.5432") == -1)
+	}
+
+	@Test func validateBatchAcceptsEncodedExistingMarkerStatesAgainstRustCore() throws {
+		let engine = try AgentCoreEngine()
+		let nowMs: UInt64 = 1_800_000_000_000
+		let homeDigest = String(repeating: "b", count: 64)
+		let vaultId = "0123456789abcdef0123456789abcdef"
+
+		func runValidation(existingMarker: [String: Any]) throws -> [String: Any] {
+			let payload: [String: Any] = [
+				"request": [
+					"home": ["homeDigest": homeDigest],
+					"vaultId": vaultId,
+					"mode": "normal",
+					"operations": [
+						[
+							"op": "read_data",
+							"account": vaultId,
+							"include_access": true,
+							"environments": ["kind": "named", "names": ["default"]],
+						]
+					],
+				],
+				"scope": [
+					"vaultId": vaultId,
+					"valuesRequireApproval": false,
+					"allowedStageAccounts": [],
+					"existingMarker": existingMarker,
+				],
+			]
+			let data = try JSONSerialization.data(withJSONObject: payload)
+			let respData = try engine.validateBatch(json: data, nowMs: nowMs)
+			return try #require(try JSONSerialization.jsonObject(with: respData) as? [String: Any])
+		}
+
+		let absentResp = try runValidation(existingMarker: AgentService.encodeExistingMarkerState(.success(nil)))
+		#expect(absentResp["valid"] as? Bool == true)
+
+		let presentBytes = AgentSecretBytes(copying: Data("{\"version\":1}".utf8))
+		let presentResp = try runValidation(existingMarker: AgentService.encodeExistingMarkerState(.success(presentBytes)))
+		#expect(presentResp["valid"] as? Bool == true)
+
+		let unknownResp = try runValidation(existingMarker: AgentService.encodeExistingMarkerState(.failure(.macLocked)))
+		#expect(unknownResp["valid"] as? Bool == true)
+	}
+
+	@Test func canonicalProjectBindingsOpenSessionSucceedsAgainstRustCore() throws {
+		let engine = try AgentCoreEngine()
+		let nowMs: UInt64 = 1_800_000_000_000
+		let homeDigest = String(repeating: "c", count: 64)
+		let vaultId = "0123456789abcdef0123456789abcdef"
+
+		let canonicalBindings: [[String: Any]] = [
+			[
+				"id": "pg-primary",
+				"generation": 1,
+				"environment": "default",
+				"key": "DATABASE_URL",
+				"label": "Primary DB",
+				"hiddenForm": "postgres://app@db.example.com:5432/app",
+				"placeholderShape": "postgresql://lpm:***@127.0.0.1:0/app",
+				"state": ["status": "active"],
+				"policy": [
+					"maxLifetimeSecs": 3600,
+					"maxConnections": 16,
+				],
+				"spec": [
+					"kind": "postgresql",
+					"host": "db.example.com",
+					"port": 5432,
+					"database": "app",
+					"user": "app",
+					"provider": "generic",
+					"mode": "direct",
+					"urlSyntax": "uri",
+					"keptParams": [:],
+					"upstreamAuth": "scram",
+					"requireChannelBinding": false,
+					"plaintextLoopback": false,
+					"allowLocalVmBridgePlaintext": false,
+					"trust": ["kind": "bundled-roots"],
+				],
+			],
+			[
+				"id": "http-openai",
+				"generation": 1,
+				"environment": "default",
+				"key": "OPENAI_API_KEY",
+				"label": "OpenAI",
+				"hiddenForm": "sk-...",
+				"placeholderShape": "sk-lpm-***",
+				"state": ["status": "active"],
+				"policy": [
+					"maxLifetimeSecs": 3600,
+					"maxConnections": 32,
+				],
+				"spec": [
+					"kind": "http",
+					"presetId": "openai",
+					"hosts": ["api.openai.com"],
+					"placements": [["kind": "authorization-bearer"]],
+					"pathPolicy": ["mode": "deny-list", "denied": [["methods": [], "pathPrefix": "/v1/organization/admin_api_keys", "exact": false]]],
+					"placeholder": ["kind": "prefixed", "prefix": "sk-", "charset": "alphanumeric", "length": 32],
+					"isAdminClass": false,
+					"redactResponseFields": [],
+				],
+			],
+		]
+
+		let credRecordJSON = try JSONSerialization.data(withJSONObject: [
+			"schemaVersion": 1,
+			"vaultId": vaultId,
+			"generation": 1,
+			"credentials": [
+				"pg-primary": Data("pg-secret-pw".utf8).base64EncodedString(),
+				"http-openai": Data(("sk-" + "live_real_secret_123456").utf8).base64EncodedString(),
+				"unrelated-binding": Data("unused-secret".utf8).base64EncodedString(),
+			],
+		])
+		let needed = AgentService.activeBindingIds(in: canonicalBindings, environment: "default", requestedBindingIds: nil)
+		let decodedCreds = try #require(
+			AgentService.decodeBrokerCredentialsMap(
+				AgentSecretBytes(copying: credRecordJSON),
+				expectedVaultId: vaultId,
+				onlyBindingIds: needed
+			)
+		)
+		#expect(decodedCreds["unrelated-binding"] == nil)
+		#expect(decodedCreds.count == 2)
+
+		let built = AgentService.buildCanonicalOpenSessionBindings(
+			bindingsList: canonicalBindings,
+			environment: "default",
+			requestedBindingIds: nil,
+			credSecrets: decodedCreds
+		)
+		#expect(built.pgInputs.count == 1)
+		#expect(built.httpInputs.count == 1)
+		#expect(built.blobs.count == 2)
+
+		let openInputJSON = try JSONSerialization.data(withJSONObject: [
+			"request": [
+				"home": ["homeDigest": homeDigest],
+				"vaultId": vaultId,
+				"environment": "default",
+			],
+			"metadata": [
+				"desktopSessionId": "501-100001",
+				"appLabel": "Terminal",
+				"approvalMode": "approval_off",
+				"bindingsGeneration": 1,
+				"sensitiveEnvironments": [],
+				"preloadEnabled": true,
+			],
+			"pgBindings": built.pgInputs,
+			"httpBindings": built.httpInputs,
+		])
+		let frame = AgentLPMFFrame.encode(json: openInputJSON, blobs: built.blobs)
+		let opened = try engine.openSession(frame: frame, nowMs: nowMs)
+		let outObj = try #require(try JSONSerialization.jsonObject(with: opened.json) as? [String: Any])
+		let openedSession = try #require(outObj["opened"] as? [String: Any])
+		#expect((openedSession["pgGrants"] as? [[String: Any]])?.count == 1)
+		#expect(openedSession["httpProxy"] != nil)
+	}
+
+	@Test func manageRequestSnakeCasePayloadsAreAcceptedByRustCore() throws {
+		let engine = try AgentCoreEngine()
+		let nowMs: UInt64 = 1_800_000_000_000
+		let payloads: [[String: Any]] = [
+			["action": "list_state"],
+			["action": "revoke_window", "window_id": "win-1"],
+			["action": "revoke_all_windows", "vault_id": "0123456789abcdef0123456789abcdef"],
+			["action": "revoke_session", "session_id": "sess_1"],
+			["action": "revoke_all_sessions", "vault_id": "0123456789abcdef0123456789abcdef"],
+			["action": "invalidate_vault", "vault_id": "0123456789abcdef0123456789abcdef", "new_generation": 2],
+			["action": "release_held_binding", "vault_id": "0123456789abcdef0123456789abcdef", "binding_id": "pg-1"],
+			["action": "acknowledge_alert", "alert_id": "alert-1"],
+			["action": "clear_locked_screen_cache", "vault_id": "0123456789abcdef0123456789abcdef"],
+			["action": "begin_update_drain"],
+		]
+		for body in payloads {
+			let data = try JSONSerialization.data(withJSONObject: body)
+			let effData = try engine.handleManage(json: data, nowMs: nowMs)
+			let eff = try #require(try JSONSerialization.jsonObject(with: effData) as? [String: Any])
+			#expect(eff["response"] != nil)
+		}
+	}
+
+	@Test func approvalCoordinatorCoalescesWaitersAndPrunesExpiredWindowContexts() throws {
+		let engine = try AgentCoreEngine()
+		let coordinator = AgentApprovalCoordinator(core: engine)
+		let nowMs: UInt64 = 1_800_000_000_000
+		let homeDigest = String(repeating: "d", count: 64)
+		let vaultId = "0123456789abcdef0123456789abcdef"
+
+		let promptStarted = DispatchSemaphore(value: 0)
+		let releasePrompt = DispatchSemaphore(value: 0)
+		let group = DispatchGroup()
+		final class ResultBox: @unchecked Sendable {
+			let lock = NSLock()
+			var outcomes: [AgentApprovalOutcome] = []
+		}
+		let box = ResultBox()
+
+		let evaluateBlock: @Sendable (Any, String, @escaping @Sendable (Bool, Error?) -> Void) -> Void = { _, _, reply in
+			promptStarted.signal()
+			DispatchQueue.global().async {
+				_ = releasePrompt.wait(timeout: .now() + .seconds(5))
+				reply(true, nil)
+			}
+		}
+
+		group.enter()
+		DispatchQueue.global().async {
+			let out = coordinator.acquireWindow(
+				homeDigest: homeDigest,
+				credentialScope: nil,
+				vaultId: vaultId,
+				projectLabel: "my-app",
+				desktopSessionId: "501-100001",
+				environmentClass: "development",
+				appLabel: "Terminal",
+				agentQualifier: nil,
+				currentGeneration: 1,
+				nowMs: nowMs,
+				evaluate: { ctx, reason, reply in evaluateBlock(ctx, reason, reply) }
+			)
+			box.lock.withLock { box.outcomes.append(out) }
+			group.leave()
+		}
+
+		#expect(promptStarted.wait(timeout: .now() + .seconds(5)) == .success)
+
+		group.enter()
+		DispatchQueue.global().async {
+			let out = coordinator.acquireWindow(
+				homeDigest: homeDigest,
+				credentialScope: nil,
+				vaultId: vaultId,
+				projectLabel: "my-app",
+				desktopSessionId: "501-100001",
+				environmentClass: "development",
+				appLabel: "Terminal",
+				agentQualifier: nil,
+				currentGeneration: 1,
+				nowMs: nowMs + 10,
+				evaluate: { ctx, reason, reply in evaluateBlock(ctx, reason, reply) }
+			)
+			box.lock.withLock { box.outcomes.append(out) }
+			group.leave()
+		}
+
+		Thread.sleep(forTimeInterval: 0.05)
+		releasePrompt.signal()
+		#expect(group.wait(timeout: .now() + .seconds(5)) == .success)
+
+		let outcomes = box.lock.withLock { box.outcomes }
+		#expect(outcomes.count == 2)
+		guard case .approved(let winA) = outcomes[0], case .approved(let winB) = outcomes[1] else {
+			Issue.record("Expected both coalesced waiters to receive approved window, got \(outcomes)")
+			return
+		}
+		#expect(winA == winB)
+		#expect(coordinator.context(forWindowId: winA) != nil)
+		coordinator.retainOnlyWindows([])
+		#expect(coordinator.context(forWindowId: winA) == nil)
+	}
+
+	@Test func journalStageExtractionAndErrorEnvelopesEnforceProtocolContracts() throws {
+		let vaultA = "0123456789abcdef0123456789abcdef"
+		let vaultB = "fedcba9876543210fedcba9876543210"
+		let stageAcct = "\(AgentKeychainGroup.transactionStagePrefix)tx1:0"
+
+		let validJournal = try JSONSerialization.data(withJSONObject: [
+			"operations": [
+				["target_account": vaultA, "staged_account": stageAcct]
+			]
+		])
+		let validStages = try AgentService.extractJournalStageAccounts(journalData: validJournal, vaultId: vaultA).get()
+		#expect(validStages == [stageAcct])
+
+		let foreignJournal = try JSONSerialization.data(withJSONObject: [
+			"operations": [
+				["target_account": vaultB, "staged_account": stageAcct]
+			]
+		])
+		let foreignResult = AgentService.extractJournalStageAccounts(journalData: foreignJournal, vaultId: vaultA)
+		guard case .failure(let err) = foreignResult else {
+			Issue.record("Expected cross-vault journal to be rejected")
+			return
+		}
+		#expect(err.code == "scope_denied")
+
+		let closeErr = AgentService.makeErrorResponse(type: "close_session", code: "session_not_found", message: "missing")
+		#expect(closeErr["existed"] as? Bool == false)
+		let statusErr = AgentService.makeErrorResponse(type: "session_status", code: "session_not_found", message: "missing")
+		#expect(statusErr["active"] as? Bool == false)
+		let cancelErr = AgentService.makeErrorResponse(type: "cancel_session_queries", code: "relay_unavailable", message: "down")
+		#expect(cancelErr["cancelledConnections"] as? Int == 0)
 	}
 }

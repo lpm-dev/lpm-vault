@@ -14,9 +14,22 @@ RELAY_BUNDLE_ID = 'dev.lpm.vault.relay'
 
 EXPECTED_APP_GROUPS = [f'{TEAM_ID}.dev.lpm.vault.shared', f'{TEAM_ID}.dev.lpm.vault.broker']
 EXPECTED_AGENT_GROUPS = [f'{TEAM_ID}.dev.lpm.vault.broker', f'{TEAM_ID}.dev.lpm.vault.shared']
+EXPECTED_LAUNCH_AGENT_PROGRAM = 'Contents/Library/LoginItems/LPM Vault Agent.app/Contents/MacOS/LPM Vault Agent'
+ALLOWED_AGENT_ENTITLEMENT_KEYS = frozenset({
+    'com.apple.application-identifier',
+    'com.apple.developer.team-identifier',
+    'keychain-access-groups',
+})
+EXPECTED_RELAY_ENTITLEMENTS = {
+    'com.apple.security.app-sandbox': True,
+    'com.apple.security.network.client': True,
+    'com.apple.security.network.server': True,
+}
 PROHIBITED_ENTITLEMENT_PREFIXES = (
     'com.apple.security.get-task-allow',
     'com.apple.security.cs.allow-',
+    'com.apple.security.cs.debugger',
+    'com.apple.security.cs.disable-executable-page-protection',
     'com.apple.security.cs.disable-library-validation',
 )
 
@@ -114,6 +127,7 @@ def check_runtime_flag(label, bundle):
     _, stderr = run_output('codesign', '-d', '--verbose=4', str(bundle))
     if not re.search(r'flags=.*\(.*runtime.*\)', stderr):
         raise ValueError(f'{label} is missing the hardened runtime flag')
+    return stderr
 
 
 def verify_bundle(app_path, expected_archs, require_notarized_strings=True):
@@ -137,6 +151,10 @@ def verify_bundle(app_path, expected_archs, require_notarized_strings=True):
     la_plist = plistlib.loads(launch_agent_plist.read_bytes())
     if la_plist.get('Label') != AGENT_BUNDLE_ID:
         raise ValueError(f'LaunchAgent plist Label must be {AGENT_BUNDLE_ID}')
+    if la_plist.get('BundleProgram') != EXPECTED_LAUNCH_AGENT_PROGRAM:
+        raise ValueError(f'LaunchAgent plist BundleProgram must be {EXPECTED_LAUNCH_AGENT_PROGRAM}')
+    if not (app / EXPECTED_LAUNCH_AGENT_PROGRAM).is_file():
+        raise ValueError(f'LaunchAgent BundleProgram target is missing: {app / EXPECTED_LAUNCH_AGENT_PROGRAM}')
     if la_plist.get('EnableTransactions') is not True:
         raise ValueError('LaunchAgent plist must set EnableTransactions = true')
     if la_plist.get('EnablePressuredExit'):
@@ -154,11 +172,15 @@ def verify_bundle(app_path, expected_archs, require_notarized_strings=True):
         raise ValueError('LPM Vault.app has wrong application-identifier')
     if app_ent.get('keychain-access-groups') != EXPECTED_APP_GROUPS:
         raise ValueError(f'LPM Vault.app keychain-access-groups must be {EXPECTED_APP_GROUPS}, got {app_ent.get("keychain-access-groups")}')
-    check_runtime_flag('LPM Vault.app', app)
+    app_signing = check_runtime_flag('LPM Vault.app', app)
+    is_adhoc = 'Signature=adhoc' in app_signing
 
     # Agent entitlements, Info.plist, runtime & zero-AppKit check
     agent_ent = read_entitlements(agent)
     check_no_prohibited_entitlements('LPM Vault Agent.app', agent_ent)
+    extra_agent_keys = set(agent_ent.keys()) - ALLOWED_AGENT_ENTITLEMENT_KEYS
+    if extra_agent_keys:
+        raise ValueError(f'LPM Vault Agent.app carries unexpected entitlements: {sorted(extra_agent_keys)}')
     if agent_ent.get('com.apple.security.app-sandbox'):
         raise ValueError('LPM Vault Agent.app must not be sandboxed')
     if agent_ent.get('com.apple.application-identifier') != f'{TEAM_ID}.{AGENT_BUNDLE_ID}':
@@ -166,6 +188,8 @@ def verify_bundle(app_path, expected_archs, require_notarized_strings=True):
     if agent_ent.get('keychain-access-groups') != EXPECTED_AGENT_GROUPS:
         raise ValueError(f'LPM Vault Agent.app keychain-access-groups must be {EXPECTED_AGENT_GROUPS} (.broker first), got {agent_ent.get("keychain-access-groups")}')
     check_runtime_flag('LPM Vault Agent.app', agent)
+    if not is_adhoc and not (agent / 'Contents/embedded.provisionprofile').is_file():
+        raise ValueError('LPM Vault Agent.app must embed its provisioning profile on Developer ID builds')
     agent_info = plistlib.loads((agent / 'Contents/Info.plist').read_bytes())
     if agent_info.get('CFBundleIdentifier') != AGENT_BUNDLE_ID:
         raise ValueError('LPM Vault Agent.app Info.plist has wrong CFBundleIdentifier')
@@ -182,16 +206,8 @@ def verify_bundle(app_path, expected_archs, require_notarized_strings=True):
     # Relay entitlements, Info.plist & runtime
     relay_ent = read_entitlements(relay)
     check_no_prohibited_entitlements('LPM Vault Relay.xpc', relay_ent)
-    if relay_ent.get('com.apple.security.app-sandbox') is not True:
-        raise ValueError('LPM Vault Relay.xpc must enable App Sandbox')
-    if relay_ent.get('com.apple.security.network.client') is not True:
-        raise ValueError('LPM Vault Relay.xpc must enable network.client')
-    if relay_ent.get('com.apple.security.network.server') is not True:
-        raise ValueError('LPM Vault Relay.xpc must enable network.server')
-    if 'com.apple.application-identifier' in relay_ent or 'application-identifier' in relay_ent:
-        raise ValueError('LPM Vault Relay.xpc must not declare an application-identifier')
-    if 'keychain-access-groups' in relay_ent:
-        raise ValueError('LPM Vault Relay.xpc must not declare keychain-access-groups')
+    if relay_ent != EXPECTED_RELAY_ENTITLEMENTS:
+        raise ValueError(f'LPM Vault Relay.xpc entitlements must be exact {EXPECTED_RELAY_ENTITLEMENTS}, got {relay_ent}')
     check_runtime_flag('LPM Vault Relay.xpc', relay)
     relay_info = plistlib.loads((relay / 'Contents/Info.plist').read_bytes())
     if relay_info.get('CFBundleIdentifier') != RELAY_BUNDLE_ID:

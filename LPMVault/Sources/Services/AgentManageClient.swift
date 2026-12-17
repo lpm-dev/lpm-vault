@@ -170,6 +170,7 @@ final class AgentManageClient: AgentManaging, @unchecked Sendable {
 
 	private let queue = DispatchQueue(label: "dev.lpm.vault.agent-manage-client", qos: .userInitiated)
 	private let lock = NSLock()
+	private let helloLock = NSLock()
 	private var connection: xpc_connection_t?
 	private var helloVerified = false
 	private let clientVersion: String
@@ -194,8 +195,62 @@ final class AgentManageClient: AgentManaging, @unchecked Sendable {
 		}
 	}
 
+	static func listStateBody() -> [String: Any] {
+		["action": "list_state"]
+	}
+
+	static func revokeWindowBody(_ windowId: String) -> [String: Any] {
+		["action": "revoke_window", "window_id": windowId]
+	}
+
+	static func revokeAllWindowsBody(vaultId: String?) -> [String: Any] {
+		var body: [String: Any] = ["action": "revoke_all_windows"]
+		if let vaultId { body["vault_id"] = vaultId }
+		return body
+	}
+
+	static func revokeSessionBody(_ sessionId: String) -> [String: Any] {
+		["action": "revoke_session", "session_id": sessionId]
+	}
+
+	static func revokeAllSessionsBody(vaultId: String?) -> [String: Any] {
+		var body: [String: Any] = ["action": "revoke_all_sessions"]
+		if let vaultId { body["vault_id"] = vaultId }
+		return body
+	}
+
+	static func invalidateVaultBody(vaultId: String, newGeneration: UInt64) -> [String: Any] {
+		[
+			"action": "invalidate_vault",
+			"vault_id": vaultId,
+			"new_generation": newGeneration,
+		]
+	}
+
+	static func releaseHeldBindingBody(vaultId: String, bindingId: String) -> [String: Any] {
+		[
+			"action": "release_held_binding",
+			"vault_id": vaultId,
+			"binding_id": bindingId,
+		]
+	}
+
+	static func acknowledgeAlertBody(_ alertId: String) -> [String: Any] {
+		["action": "acknowledge_alert", "alert_id": alertId]
+	}
+
+	static func clearLockedScreenCacheBody(vaultId: String?) -> [String: Any] {
+		var body: [String: Any] = ["action": "clear_locked_screen_cache"]
+		if let vaultId { body["vault_id"] = vaultId }
+		return body
+	}
+
+	static func beginUpdateDrainBody() -> [String: Any] {
+		["action": "begin_update_drain"]
+	}
+
 	func listState() throws(AgentManageError) -> AgentManageSnapshot {
-		let response = try sendManage(["action": "list_state"])
+		let response = try sendManage(Self.listStateBody())
 		guard let state = response.state else {
 			throw .incompatible("Missing state snapshot from LPM Vault Agent.")
 		}
@@ -203,53 +258,39 @@ final class AgentManageClient: AgentManaging, @unchecked Sendable {
 	}
 
 	func revokeWindow(_ windowId: String) throws(AgentManageError) -> AgentManageResponse {
-		try sendManage(["action": "revoke_window", "windowId": windowId])
+		try sendManage(Self.revokeWindowBody(windowId))
 	}
 
 	func revokeAllWindows(vaultId: String? = nil) throws(AgentManageError) -> AgentManageResponse {
-		var body: [String: Any] = ["action": "revoke_all_windows"]
-		if let vaultId { body["vaultId"] = vaultId }
-		return try sendManage(body)
+		try sendManage(Self.revokeAllWindowsBody(vaultId: vaultId))
 	}
 
 	func revokeSession(_ sessionId: String) throws(AgentManageError) -> AgentManageResponse {
-		try sendManage(["action": "revoke_session", "sessionId": sessionId])
+		try sendManage(Self.revokeSessionBody(sessionId))
 	}
 
 	func revokeAllSessions(vaultId: String? = nil) throws(AgentManageError) -> AgentManageResponse {
-		var body: [String: Any] = ["action": "revoke_all_sessions"]
-		if let vaultId { body["vaultId"] = vaultId }
-		return try sendManage(body)
+		try sendManage(Self.revokeAllSessionsBody(vaultId: vaultId))
 	}
 
 	func invalidateVault(vaultId: String, newGeneration: UInt64) throws(AgentManageError) -> AgentManageResponse {
-		try sendManage([
-			"action": "invalidate_vault",
-			"vaultId": vaultId,
-			"newGeneration": newGeneration,
-		])
+		try sendManage(Self.invalidateVaultBody(vaultId: vaultId, newGeneration: newGeneration))
 	}
 
 	func releaseHeldBinding(vaultId: String, bindingId: String) throws(AgentManageError) -> AgentManageResponse {
-		try sendManage([
-			"action": "release_held_binding",
-			"vaultId": vaultId,
-			"bindingId": bindingId,
-		])
+		try sendManage(Self.releaseHeldBindingBody(vaultId: vaultId, bindingId: bindingId))
 	}
 
 	func acknowledgeAlert(_ alertId: String) throws(AgentManageError) -> AgentManageResponse {
-		try sendManage(["action": "acknowledge_alert", "alertId": alertId])
+		try sendManage(Self.acknowledgeAlertBody(alertId))
 	}
 
 	func clearLockedScreenCache(vaultId: String? = nil) throws(AgentManageError) -> AgentManageResponse {
-		var body: [String: Any] = ["action": "clear_locked_screen_cache"]
-		if let vaultId { body["vaultId"] = vaultId }
-		return try sendManage(body)
+		try sendManage(Self.clearLockedScreenCacheBody(vaultId: vaultId))
 	}
 
 	func beginUpdateDrain() throws(AgentManageError) -> AgentManageResponse {
-		try sendManage(["action": "begin_update_drain"])
+		try sendManage(Self.beginUpdateDrainBody())
 	}
 
 	func querySessionLog(
@@ -288,10 +329,22 @@ final class AgentManageClient: AgentManaging, @unchecked Sendable {
 		return decoded.entries
 	}
 
-	func revokeAllWindowsAndSessionsBestEffort() {
-		_ = try? revokeAllWindows(vaultId: nil)
-		_ = try? revokeAllSessions(vaultId: nil)
-		_ = try? clearLockedScreenCache(vaultId: nil)
+	/// Revokes every active approval window, Level-3 session, and locked-screen
+	/// cache entry before moving the LPM home. Succeeds when the Agent is not
+	/// registered/running (nothing to revoke); propagates errors otherwise so
+	/// the move never proceeds with live brokered sessions.
+	func revokeAllWindowsAndSessionsForHomeMove(
+		registrationStatus: AgentRegistrationStatus = AgentRegistrationService.shared.status
+	) throws(AgentManageError) {
+		do {
+			_ = try revokeAllWindows(vaultId: nil)
+			_ = try revokeAllSessions(vaultId: nil)
+			_ = try clearLockedScreenCache(vaultId: nil)
+		} catch .unavailable {
+			if registrationStatus == .enabled {
+				throw .unavailable
+			}
+		}
 	}
 
 	private func sendManage(_ body: [String: Any]) throws(AgentManageError) -> AgentManageResponse {
@@ -319,8 +372,14 @@ final class AgentManageClient: AgentManaging, @unchecked Sendable {
 	}
 
 	private func ensureHelloVerified() throws(AgentManageError) {
-		let alreadyVerified = lock.withLock { helloVerified && connection != nil }
-		if alreadyVerified { return }
+		if lock.withLock({ helloVerified && connection != nil }) {
+			return
+		}
+		helloLock.lock()
+		defer { helloLock.unlock() }
+		if lock.withLock({ helloVerified && connection != nil }) {
+			return
+		}
 
 		let helloBody: [String: Any] = [
 			"type": "hello",
@@ -347,7 +406,9 @@ final class AgentManageClient: AgentManaging, @unchecked Sendable {
 			throw .incompatible(reply.detail ?? "LPM Vault Agent protocol is incompatible.")
 		}
 		lock.withLock {
-			helloVerified = true
+			if connection != nil {
+				helloVerified = true
+			}
 		}
 	}
 
@@ -377,10 +438,18 @@ final class AgentManageClient: AgentManaging, @unchecked Sendable {
 				}
 			}
 		}
-		xpc_connection_resume(conn)
-		lock.withLock {
+		let winner: xpc_connection_t? = lock.withLock {
+			if let existing = connection {
+				return existing
+			}
+			xpc_connection_resume(conn)
 			connection = conn
 			helloVerified = false
+			return nil
+		}
+		if let winner {
+			xpc_connection_cancel(conn)
+			return winner
 		}
 		return conn
 	}
@@ -395,7 +464,16 @@ final class AgentManageClient: AgentManaging, @unchecked Sendable {
 		}
 
 		final class Box: @unchecked Sendable {
-			var outcome: Result<Data, AgentManageError> = .failure(.timedOut)
+			private let lock = NSLock()
+			private var stored: Result<Data, AgentManageError> = .failure(.timedOut)
+
+			func set(_ result: Result<Data, AgentManageError>) {
+				lock.withLock { stored = result }
+			}
+
+			func get() -> Result<Data, AgentManageError> {
+				lock.withLock { stored }
+			}
 		}
 		let box = Box()
 		let sem = DispatchSemaphore(value: 0)
@@ -406,19 +484,19 @@ final class AgentManageClient: AgentManaging, @unchecked Sendable {
 				let descPtr = xpc_dictionary_get_string(reply, XPC_ERROR_KEY_DESCRIPTION)
 				let desc = descPtr.map { String(cString: $0) } ?? ""
 				if desc.contains("Code Signing Requirement") || desc.contains("Peer Forbidden") || desc.contains("-67050") {
-					box.outcome = .failure(.impostor)
+					box.set(.failure(.impostor))
 				} else {
-					box.outcome = .failure(.unavailable)
+					box.set(.failure(.unavailable))
 				}
 			} else if type == XPC_TYPE_DICTIONARY {
 				var len = 0
 				if let ptr = xpc_dictionary_get_data(reply, Self.payloadKey, &len), len > 0 {
-					box.outcome = .success(Data(bytes: ptr, count: len))
+					box.set(.success(Data(bytes: ptr, count: len)))
 				} else {
-					box.outcome = .failure(.incompatible("Empty reply from LPM Vault Agent."))
+					box.set(.failure(.incompatible("Empty reply from LPM Vault Agent.")))
 				}
 			} else {
-				box.outcome = .failure(.incompatible("Unexpected XPC reply type."))
+				box.set(.failure(.incompatible("Unexpected XPC reply type.")))
 			}
 			sem.signal()
 		}
@@ -427,7 +505,7 @@ final class AgentManageClient: AgentManaging, @unchecked Sendable {
 			resetConnection()
 			throw .timedOut
 		}
-		switch box.outcome {
+		switch box.get() {
 		case .success(let data):
 			return data
 		case .failure(let error):

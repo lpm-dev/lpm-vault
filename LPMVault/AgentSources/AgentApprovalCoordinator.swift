@@ -16,12 +16,34 @@ enum AgentApprovalOutcome: Equatable, Sendable {
 
 /// Coordinates single-flight Touch ID / password approval prompts across
 /// coalesced waiters, manages evaluated `LAContext` lifetimes per window, and
-/// invalidates active prompts immediately when dismissed.
+/// invalidates active prompts immediately when dismissed or disconnected.
 final class AgentApprovalCoordinator: @unchecked Sendable {
-	private struct PendingWaiter {
+	private final class PendingWaiter: @unchecked Sendable {
 		let waiterId: String
-		let semaphore: DispatchSemaphore
-		var outcome: AgentApprovalOutcome?
+		let semaphore = DispatchSemaphore(value: 0)
+		private let outcomeLock = NSLock()
+		private var storedOutcome: AgentApprovalOutcome = .cancelled
+		private var resolved = false
+
+		init(waiterId: String) {
+			self.waiterId = waiterId
+		}
+
+		func resolve(with outcome: AgentApprovalOutcome) {
+			let shouldSignal: Bool = outcomeLock.withLock {
+				guard !resolved else { return false }
+				resolved = true
+				storedOutcome = outcome
+				return true
+			}
+			if shouldSignal {
+				semaphore.signal()
+			}
+		}
+
+		var outcome: AgentApprovalOutcome {
+			outcomeLock.withLock { storedOutcome }
+		}
 	}
 
 	private final class ActivePrompt {
@@ -58,6 +80,18 @@ final class AgentApprovalCoordinator: @unchecked Sendable {
 		}
 	}
 
+	/// Invalidates and drops every cached `LAContext` whose window ID is no
+	/// longer present in `liveWindowIds`.
+	func retainOnlyWindows(_ liveWindowIds: Set<String>) {
+		let stale: [LAContext] = lock.withLock {
+			let removedIds = contextsByWindowId.keys.filter { !liveWindowIds.contains($0) }
+			return removedIds.compactMap { contextsByWindowId.removeValue(forKey: $0) }
+		}
+		for ctx in stale {
+			ctx.invalidate()
+		}
+	}
+
 	func invalidateAllWindows() {
 		let contexts: [LAContext] = lock.withLock {
 			let all = Array(contextsByWindowId.values)
@@ -85,9 +119,8 @@ final class AgentApprovalCoordinator: @unchecked Sendable {
 		}
 		for prompt in prompts {
 			prompt.context.invalidate()
-			for idx in prompt.waiters.indices {
-				prompt.waiters[idx].outcome = outcome
-				prompt.waiters[idx].semaphore.signal()
+			for waiter in prompt.waiters {
+				waiter.resolve(with: outcome)
 			}
 		}
 	}
@@ -105,25 +138,30 @@ final class AgentApprovalCoordinator: @unchecked Sendable {
 		if !dismissed.isEmpty {
 			dismissPrompts(dismissed, outcome: .cancelled)
 		}
-		let waiterSem: DispatchSemaphore? = lock.withLock {
+		let (cancelledWaiter, orphanedContext): (PendingWaiter?, LAContext?) = lock.withLock {
 			guard let promptId = promptByWaiterId.removeValue(forKey: waiterId),
 				let prompt = activePrompts[promptId],
 				let idx = prompt.waiters.firstIndex(where: { $0.waiterId == waiterId })
 			else {
-				return nil
+				return (nil, nil)
 			}
-			var waiter = prompt.waiters.remove(at: idx)
-			waiter.outcome = .cancelled
-			return waiter.semaphore
+			let waiter = prompt.waiters.remove(at: idx)
+			if prompt.waiters.isEmpty {
+				activePrompts.removeValue(forKey: promptId)
+				return (waiter, prompt.context)
+			}
+			return (waiter, nil)
 		}
-		waiterSem?.signal()
+		orphanedContext?.invalidate()
+		cancelledWaiter?.resolve(with: .cancelled)
 	}
 
 	static func promptReason(
 		appLabel: String,
 		agentQualifier: String?,
 		projectLabel: String,
-		environmentClass: String
+		environmentClass: String,
+		environments: [String] = []
 	) -> String {
 		let caller: String
 		if let qualifier = agentQualifier, !qualifier.isEmpty {
@@ -131,8 +169,9 @@ final class AgentApprovalCoordinator: @unchecked Sendable {
 		} else {
 			caller = appLabel
 		}
-		let classLabel = environmentClass == "production" ? "production" : "development"
-		return "Allow \(caller) to use and update \(classLabel) secrets for \(projectLabel) for up to 30 minutes of use"
+		let classLabel = environmentClass == "production" ? "PRODUCTION" : "development"
+		let envDetail = environments.isEmpty ? "" : " (\(environments.joined(separator: ", ")))"
+		return "Allow \(caller) to use \(classLabel) secrets\(envDetail) for \(projectLabel) for up to 8 hours (ends after 30 minutes idle)"
 	}
 
 	/// Acquires or opens an approval window for the caller, coalescing concurrent
@@ -144,12 +183,15 @@ final class AgentApprovalCoordinator: @unchecked Sendable {
 		projectLabel: String,
 		desktopSessionId: String,
 		environmentClass: String,
+		environments: [String] = [],
 		appLabel: String,
 		agentQualifier: String?,
 		currentGeneration: UInt64,
-		nowMs: UInt64
+		nowMs: UInt64,
+		waiterId: String = UUID().uuidString,
+		onWaiterRegistered: ((String) -> Void)? = nil,
+		evaluate: ((LAContext, String, @escaping @Sendable (Bool, Error?) -> Void) -> Void)? = nil
 	) -> AgentApprovalOutcome {
-		let waiterId = UUID().uuidString
 		var homeObj: [String: Any] = ["homeDigest": homeDigest]
 		if let credentialScope {
 			homeObj["credentialScope"] = credentialScope
@@ -203,19 +245,18 @@ final class AgentApprovalCoordinator: @unchecked Sendable {
 			guard let promptId = decisionObj["prompt_id"] as? String ?? decisionObj["promptId"] as? String else {
 				return .unavailable("Missing prompt ID in approval decision.")
 			}
-			let coalesced = (decisionObj["coalesced_waiter"] as? Bool)
-				?? (decisionObj["coalescedWaiter"] as? Bool)
-				?? false
+			onWaiterRegistered?(waiterId)
 			return waitForPrompt(
 				promptId: promptId,
 				waiterId: waiterId,
-				coalesced: coalesced,
 				reason: Self.promptReason(
 					appLabel: appLabel,
 					agentQualifier: agentQualifier,
 					projectLabel: projectLabel,
-					environmentClass: environmentClass
-				)
+					environmentClass: environmentClass,
+					environments: environments
+				),
+				evaluate: evaluate
 			)
 
 		default:
@@ -226,15 +267,13 @@ final class AgentApprovalCoordinator: @unchecked Sendable {
 	private func waitForPrompt(
 		promptId: String,
 		waiterId: String,
-		coalesced: Bool,
-		reason: String
+		reason: String,
+		evaluate: ((LAContext, String, @escaping @Sendable (Bool, Error?) -> Void) -> Void)?
 	) -> AgentApprovalOutcome {
-		final class OutcomeBox: @unchecked Sendable {
-			var outcome: AgentApprovalOutcome = .cancelled
-		}
-		let semaphore = DispatchSemaphore(value: 0)
-		let waiter = PendingWaiter(waiterId: waiterId, semaphore: semaphore, outcome: nil)
+		let waiter = PendingWaiter(waiterId: waiterId)
 
+		// Elect leader atomically by whoever inserts `activePrompts[promptId]`,
+		// eliminating arrival-order races when a coalesced waiter arrives first.
 		let (isLeader, contextToEvaluate): (Bool, LAContext?) = lock.withLock {
 			if let existing = activePrompts[promptId] {
 				existing.waiters.append(waiter)
@@ -247,23 +286,21 @@ final class AgentApprovalCoordinator: @unchecked Sendable {
 			prompt.waiters.append(waiter)
 			activePrompts[promptId] = prompt
 			promptByWaiterId[waiterId] = promptId
-			return (!coalesced, ctx)
+			return (true, ctx)
 		}
 
 		if isLeader, let ctx = contextToEvaluate {
-			var canEvalError: NSError?
-			let policy: LAPolicy = .deviceOwnerAuthentication
-			if !ctx.canEvaluatePolicy(policy, error: &canEvalError) {
-				let nowMs = UInt64(Date().timeIntervalSince1970 * 1000)
-				_ = try? core.resolvePrompt(promptId: promptId, approved: false, nowMs: nowMs)
-				finishPrompt(promptId: promptId, approved: false, context: ctx, fallbackOutcome: .unavailable(canEvalError?.localizedDescription ?? "Authentication unavailable"))
-				return .unavailable(canEvalError?.localizedDescription ?? "Authentication unavailable")
-			}
-
-			let evalBox = OutcomeBox()
-			let evalDone = DispatchSemaphore(value: 0)
 			let boxedCtx = SendableLAContext(raw: ctx)
-			ctx.evaluatePolicy(policy, localizedReason: reason) { success, error in
+			let finishEvaluation: @Sendable (Bool, Error?) -> Void = { [weak self] success, _ in
+				guard let self else {
+					boxedCtx.raw.invalidate()
+					return
+				}
+				let stillActive: Bool = self.lock.withLock { self.activePrompts[promptId] != nil }
+				guard stillActive else {
+					boxedCtx.raw.invalidate()
+					return
+				}
 				let nowMs = UInt64(Date().timeIntervalSince1970 * 1000)
 				if success {
 					if let data = try? self.core.resolvePrompt(promptId: promptId, approved: true, nowMs: nowMs),
@@ -271,42 +308,56 @@ final class AgentApprovalCoordinator: @unchecked Sendable {
 						let resolved = parsed["resolved"] as? [String: Any],
 						let windowId = resolved["windowId"] as? String
 					{
-						evalBox.outcome = .approved(windowId: windowId)
-						self.finishPrompt(promptId: promptId, approved: true, windowId: windowId, context: boxedCtx.raw, fallbackOutcome: .approved(windowId: windowId))
+						self.finishPrompt(
+							promptId: promptId,
+							approved: true,
+							windowId: windowId,
+							context: boxedCtx.raw,
+							outcome: .approved(windowId: windowId)
+						)
 					} else {
 						boxedCtx.raw.invalidate()
-						evalBox.outcome = .cancelled
-						self.finishPrompt(promptId: promptId, approved: false, context: boxedCtx.raw, fallbackOutcome: .cancelled)
+						self.finishPrompt(promptId: promptId, approved: false, context: boxedCtx.raw, outcome: .cancelled)
 					}
 				} else {
 					boxedCtx.raw.invalidate()
-					let laCode = (error as? LAError)?.code
-					let outcome: AgentApprovalOutcome
-					if laCode == .userCancel || laCode == .appCancel || laCode == .systemCancel {
-						_ = try? self.core.resolvePrompt(promptId: promptId, approved: false, nowMs: nowMs)
-						outcome = .declined(retryAfterSecs: 60)
-					} else {
-						_ = try? self.core.resolvePrompt(promptId: promptId, approved: false, nowMs: nowMs)
-						outcome = .declined(retryAfterSecs: 60)
-					}
-					evalBox.outcome = outcome
-					self.finishPrompt(promptId: promptId, approved: false, context: boxedCtx.raw, fallbackOutcome: outcome)
+					_ = try? self.core.resolvePrompt(promptId: promptId, approved: false, nowMs: nowMs)
+					self.finishPrompt(promptId: promptId, approved: false, context: boxedCtx.raw, outcome: .declined(retryAfterSecs: 60))
 				}
-				evalDone.signal()
 			}
-			_ = evalDone.wait(timeout: .now() + .seconds(115))
-			return evalBox.outcome
+
+			if let evaluate {
+				evaluate(ctx, reason, finishEvaluation)
+			} else {
+				var canEvalError: NSError?
+				let policy: LAPolicy = .deviceOwnerAuthentication
+				if !ctx.canEvaluatePolicy(policy, error: &canEvalError) {
+					let nowMs = UInt64(Date().timeIntervalSince1970 * 1000)
+					_ = try? core.resolvePrompt(promptId: promptId, approved: false, nowMs: nowMs)
+					let msg = canEvalError?.localizedDescription ?? "Authentication unavailable"
+					finishPrompt(promptId: promptId, approved: false, context: ctx, outcome: .unavailable(msg))
+					return .unavailable(msg)
+				}
+				ctx.evaluatePolicy(policy, localizedReason: reason, reply: finishEvaluation)
+			}
+
+			let waited = waiter.semaphore.wait(timeout: .now() + .seconds(115))
+			if waited == .timedOut {
+				cancelWaiter(waiterId)
+				dismissPrompts([promptId], outcome: .cancelled)
+				let nowMs = UInt64(Date().timeIntervalSince1970 * 1000)
+				_ = try? core.resolvePrompt(promptId: promptId, approved: false, nowMs: nowMs)
+				return .cancelled
+			}
+			return waiter.outcome
 		}
 
-		let waited = semaphore.wait(timeout: .now() + .seconds(115))
+		let waited = waiter.semaphore.wait(timeout: .now() + .seconds(115))
 		if waited == .timedOut {
 			cancelWaiter(waiterId)
 			return .cancelled
 		}
-		return lock.withLock {
-			let prompt = activePrompts[promptId]
-			return prompt?.waiters.first(where: { $0.waiterId == waiterId })?.outcome ?? .cancelled
-		}
+		return waiter.outcome
 	}
 
 	private func finishPrompt(
@@ -314,23 +365,25 @@ final class AgentApprovalCoordinator: @unchecked Sendable {
 		approved: Bool,
 		windowId: String? = nil,
 		context: LAContext,
-		fallbackOutcome: AgentApprovalOutcome
+		outcome: AgentApprovalOutcome
 	) {
 		let waitersToWake: [PendingWaiter] = lock.withLock {
-			if approved, let windowId {
-				contextsByWindowId[windowId] = context
-			}
 			guard let prompt = activePrompts.removeValue(forKey: promptId) else {
 				return []
 			}
-			for idx in prompt.waiters.indices {
-				promptByWaiterId.removeValue(forKey: prompt.waiters[idx].waiterId)
-				prompt.waiters[idx].outcome = fallbackOutcome
+			if approved, let windowId {
+				contextsByWindowId[windowId] = context
+			}
+			for waiter in prompt.waiters {
+				promptByWaiterId.removeValue(forKey: waiter.waiterId)
 			}
 			return prompt.waiters
 		}
+		if waitersToWake.isEmpty && approved {
+			context.invalidate()
+		}
 		for waiter in waitersToWake {
-			waiter.semaphore.signal()
+			waiter.resolve(with: outcome)
 		}
 	}
 }

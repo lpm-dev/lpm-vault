@@ -115,9 +115,9 @@ final class AgentRegistrationService: @unchecked Sendable {
 	}
 
 	/// Re-registers the LaunchAgent after an app update only once no approval
-	/// windows or Level-3 sessions are active. If anything is open, signals
-	/// `begin_update_drain` and marks re-registration deferred until open
-	/// approvals end.
+	/// windows or Level-3 sessions are active. If anything is open—or the live
+	/// Agent state cannot be confirmed—defers re-registration instead of
+	/// disrupting active broker sessions.
 	func reregisterAfterUpdateIfIdle(
 		manageClient: any AgentManaging = AgentManageClient.shared
 	) throws -> AgentUpdateReregistrationOutcome {
@@ -125,11 +125,21 @@ final class AgentRegistrationService: @unchecked Sendable {
 			lock.withLock { pendingUpdateReregistration = false }
 			return .notNeeded
 		}
-		if let snapshot = try? manageClient.listState(), snapshot.hasOpenApprovalsOrSessions {
-			_ = try? manageClient.beginUpdateDrain()
+		do {
+			let snapshot = try manageClient.listState()
+			if snapshot.hasOpenApprovalsOrSessions {
+				_ = try? manageClient.beginUpdateDrain()
+				lock.withLock { pendingUpdateReregistration = true }
+				return .deferredUntilApprovalsEnd
+			}
+		} catch .unavailable {
+			// Agent is not running, so it holds no live approval windows or sessions.
+		} catch {
+			// Fail closed when Agent state is uncertain (timeout, refusal, mismatch).
 			lock.withLock { pendingUpdateReregistration = true }
 			return .deferredUntilApprovalsEnd
 		}
+		_ = try? controller.unregister()
 		try controller.register()
 		lock.withLock { pendingUpdateReregistration = false }
 		return .reregistered

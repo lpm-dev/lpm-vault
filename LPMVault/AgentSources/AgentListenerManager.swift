@@ -223,6 +223,8 @@ final class AgentListenerManager: @unchecked Sendable {
 		guard fd >= 0 else { return true }
 		defer { Darwin.close(fd) }
 		_ = fcntl(fd, F_SETFD, FD_CLOEXEC)
+		let flags = fcntl(fd, F_GETFL, 0)
+		if flags >= 0 { _ = fcntl(fd, F_SETFL, flags | O_NONBLOCK) }
 
 		var addr = sockaddr_in()
 		addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
@@ -235,7 +237,15 @@ final class AgentListenerManager: @unchecked Sendable {
 				Darwin.connect(fd, sa, socklen_t(MemoryLayout<sockaddr_in>.size))
 			}
 		}
-		return rc == 0
+		if rc == 0 { return true }
+		guard errno == EINPROGRESS else { return false }
+		var pfd = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
+		let pollRc = Darwin.poll(&pfd, 1, 100)
+		guard pollRc > 0 else { return false }
+		var soError: Int32 = 0
+		var soLen = socklen_t(MemoryLayout<Int32>.size)
+		guard getsockopt(fd, SOL_SOCKET, SO_ERROR, &soError, &soLen) == 0 else { return false }
+		return soError == 0
 	}
 
 	private static func connectUnixSocket(path: String) -> Int32 {
@@ -247,6 +257,8 @@ final class AgentListenerManager: @unchecked Sendable {
 		let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
 		guard fd >= 0 else { return -1 }
 		_ = fcntl(fd, F_SETFD, FD_CLOEXEC)
+		let flags = fcntl(fd, F_GETFL, 0)
+		if flags >= 0 { _ = fcntl(fd, F_SETFL, flags | O_NONBLOCK) }
 
 		addr.sun_len = UInt8(MemoryLayout<sockaddr_un>.size)
 		addr.sun_family = sa_family_t(AF_UNIX)
@@ -262,10 +274,24 @@ final class AgentListenerManager: @unchecked Sendable {
 				Darwin.connect(fd, sa, socklen_t(MemoryLayout<sockaddr_un>.size))
 			}
 		}
-		guard rc == 0 else {
-			Darwin.close(fd)
-			return -1
+		if rc != 0 {
+			if errno != EINPROGRESS {
+				Darwin.close(fd)
+				return -1
+			}
+			var pfd = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
+			let pollRc = Darwin.poll(&pfd, 1, 2_000)
+			var soError: Int32 = 0
+			var soLen = socklen_t(MemoryLayout<Int32>.size)
+			guard pollRc > 0,
+				getsockopt(fd, SOL_SOCKET, SO_ERROR, &soError, &soLen) == 0,
+				soError == 0
+			else {
+				Darwin.close(fd)
+				return -1
+			}
 		}
+		if flags >= 0 { _ = fcntl(fd, F_SETFL, flags) }
 		return fd
 	}
 }

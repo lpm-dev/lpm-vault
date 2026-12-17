@@ -138,7 +138,8 @@ enum AgentPeerInspector {
 		let attributes: [CFString: Any] = [kSecGuestAttributeAudit: tokenData]
 		var secCode: SecCode?
 		guard SecCodeCopyGuestWithAttributes(nil, attributes as CFDictionary, [], &secCode) == errSecSuccess,
-			let secCode
+			let secCode,
+			SecCodeCheckValidity(secCode, [], nil) == errSecSuccess
 		else {
 			return nil
 		}
@@ -237,11 +238,16 @@ enum AgentPeerInspector {
 	}
 
 	private static func parentPid(of pid: pid_t) -> pid_t? {
-		var info = proc_bsdinfo()
-		let expected = Int32(MemoryLayout<proc_bsdinfo>.stride)
-		let written = proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, expected)
-		guard written == expected else { return nil }
-		return pid_t(info.pbi_ppid)
+		// Use sysctl(KERN_PROC_PID) rather than proc_pidinfo so root-owned
+		// intermediaries like /usr/bin/login remain traversable.
+		var mib: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_PID, pid]
+		var kp = kinfo_proc()
+		var size = MemoryLayout<kinfo_proc>.stride
+		let rc = mib.withUnsafeMutableBufferPointer { buf in
+			sysctl(buf.baseAddress, UInt32(buf.count), &kp, &size, nil, 0)
+		}
+		guard rc == 0, size >= MemoryLayout<kinfo_proc>.stride else { return nil }
+		return kp.kp_eproc.e_ppid
 	}
 
 	private static func enclosingAppDisplayName(forExecutablePath path: String) -> String? {
@@ -251,7 +257,7 @@ enum AgentPeerInspector {
 		}
 		let appURL = URL(fileURLWithPath: NSString.path(withComponents: Array(components[...appIndex])))
 		let infoURL = appURL.appendingPathComponent("Contents/Info.plist")
-		if let data = try? Data(contentsOf: infoURL),
+		if let data = readBoundedRegularFile(at: infoURL.path, maxBytes: 1_048_576),
 			let plist = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any]
 		{
 			if let display = plist["CFBundleDisplayName"] as? String, !display.isEmpty {
@@ -263,6 +269,36 @@ enum AgentPeerInspector {
 		}
 		let raw = components[appIndex]
 		return sanitizeLabel(String(raw.dropLast(4)))
+	}
+
+	private static func readBoundedRegularFile(at path: String, maxBytes: Int) -> Data? {
+		let fd = path.withCString { Darwin.open($0, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK) }
+		guard fd >= 0 else { return nil }
+		defer { _ = Darwin.close(fd) }
+		var st = stat()
+		guard Darwin.fstat(fd, &st) == 0,
+			(st.st_mode & mode_t(S_IFMT)) == mode_t(S_IFREG),
+			st.st_size > 0,
+			st.st_size <= off_t(maxBytes)
+		else {
+			return nil
+		}
+		var data = Data()
+		data.reserveCapacity(Int(st.st_size))
+		var chunk = [UInt8](repeating: 0, count: 16_384)
+		while data.count <= maxBytes {
+			let n = chunk.withUnsafeMutableBytes { buf in
+				Darwin.read(fd, buf.baseAddress, buf.count)
+			}
+			if n == 0 { break }
+			if n < 0 {
+				if errno == EINTR { continue }
+				return nil
+			}
+			if data.count + n > maxBytes { return nil }
+			data.append(chunk, count: n)
+		}
+		return data
 	}
 
 	private static func classifyAgentQualifier(path: String, name: String) -> String? {

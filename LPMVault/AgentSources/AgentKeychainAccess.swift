@@ -14,7 +14,8 @@ enum AgentKeychainGroup {
 	static let transactionMarkerAccount = "__vault_transaction_v3__"
 	static let transactionStagePrefix = "__vault_transaction_stage_v3__:"
 	static let companionMarkerPrefix = "__vault_features_v1__:"
-	static let companionRecordPrefix = "__vault_record_v1__:"
+	static let companionRecordPrefix = "__vault_companion_v1__:"
+	static let approvalMarker = Data("lpm-cli-access:require-approval:v1".utf8)
 
 	static func brokerService(credentialScope: String?) -> String {
 		if let scope = credentialScope, !scope.isEmpty {
@@ -107,11 +108,12 @@ final class AgentKeychainAccess: @unchecked Sendable {
 		]
 		if let authContext {
 			query[kSecUseAuthenticationContext as String] = authContext
-		} else if nonInteractive {
+		} else {
 			let ctx = LAContext()
 			ctx.interactionNotAllowed = true
 			query[kSecUseAuthenticationContext as String] = ctx
 		}
+		_ = nonInteractive
 
 		var result: CFTypeRef?
 		let status = SecItemCopyMatching(query as CFDictionary, &result)
@@ -171,15 +173,12 @@ final class AgentKeychainAccess: @unchecked Sendable {
 		service: String,
 		matchingAccounts: Set<String>? = nil
 	) throws(AgentKeychainError) -> [(String, AgentKeychainAccessClass)] {
-		let ctx = LAContext()
-		ctx.interactionNotAllowed = true
 		let query: [String: Any] = [
 			kSecClass as String: kSecClassGenericPassword,
 			kSecAttrAccessGroup as String: group,
 			kSecAttrService as String: service,
 			kSecAttrSynchronizable as String: kCFBooleanFalse!,
 			kSecUseDataProtectionKeychain as String: true,
-			kSecUseAuthenticationContext as String: ctx,
 			kSecReturnAttributes as String: true,
 			kSecMatchLimit as String: kSecMatchLimitAll,
 		]
@@ -218,6 +217,9 @@ final class AgentKeychainAccess: @unchecked Sendable {
 		if addOnly && existingAttrs != nil {
 			return false
 		}
+		if existingAttrs?.access == .contradictory {
+			throw .accessDenied
+		}
 
 		let desiredRequireApproval: Bool
 		switch accessIntent {
@@ -229,12 +231,15 @@ final class AgentKeychainAccess: @unchecked Sendable {
 			desiredRequireApproval = true
 		}
 
-		let needsReplace = existingAttrs == nil
-			|| (accessIntent != .keepExisting && (existingAttrs?.access == .requireApproval) != desiredRequireApproval)
+		// Never allow weakening an existing requireApproval item or touching its
+		// ACL via a delete-then-add race; use atomic SecItemUpdate in place.
+		if let existingAttrs {
+			if existingAttrs.access == .requireApproval && accessIntent == .automatic {
+				throw .accessDenied
+			}
+			var dataCopy = secret.copiedData()
+			defer { dataCopy.resetBytes(in: 0..<dataCopy.count) }
 
-		let dataCopy = secret.copiedData()
-
-		if !needsReplace, existingAttrs != nil {
 			var query: [String: Any] = [
 				kSecClass as String: kSecClassGenericPassword,
 				kSecAttrAccessGroup as String: group,
@@ -243,10 +248,14 @@ final class AgentKeychainAccess: @unchecked Sendable {
 				kSecAttrSynchronizable as String: kCFBooleanFalse!,
 				kSecUseDataProtectionKeychain as String: true,
 			]
-			if let authContext {
-				query[kSecUseAuthenticationContext as String] = authContext
+			let ctx = authContext ?? Self.nonInteractiveContext()
+			query[kSecUseAuthenticationContext as String] = ctx
+
+			var update: [String: Any] = [kSecValueData as String: dataCopy]
+			if accessIntent != .keepExisting && (existingAttrs.access == .requireApproval) != desiredRequireApproval {
+				let approvalAttrs = try Self.approvalAttributes(requireApproval: desiredRequireApproval)
+				update.merge(approvalAttrs) { _, replacement in replacement }
 			}
-			let update: [String: Any] = [kSecValueData as String: dataCopy]
 			let status = SecItemUpdate(query as CFDictionary, update as CFDictionary)
 			if status != errSecSuccess {
 				throw mapStatus(status)
@@ -254,9 +263,8 @@ final class AgentKeychainAccess: @unchecked Sendable {
 			return true
 		}
 
-		if existingAttrs != nil {
-			_ = try deleteItem(group: group, service: service, account: account, authContext: authContext)
-		}
+		var dataCopy = secret.copiedData()
+		defer { dataCopy.resetBytes(in: 0..<dataCopy.count) }
 
 		var attrs: [String: Any] = [
 			kSecClass as String: kSecClassGenericPassword,
@@ -266,24 +274,10 @@ final class AgentKeychainAccess: @unchecked Sendable {
 			kSecAttrSynchronizable as String: kCFBooleanFalse!,
 			kSecUseDataProtectionKeychain as String: true,
 			kSecValueData as String: dataCopy,
+			kSecUseAuthenticationContext as String: authContext ?? Self.nonInteractiveContext(),
 		]
-		if desiredRequireApproval {
-			var cfError: Unmanaged<CFError>?
-			guard let accessControl = SecAccessControlCreateWithFlags(
-				nil,
-				kSecAttrAccessibleWhenUnlockedThisDeviceOnly,
-				.userPresence,
-				&cfError
-			) else {
-				throw .accessDenied
-			}
-			attrs[kSecAttrAccessControl as String] = accessControl
-		} else {
-			attrs[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
-		}
-		if let authContext {
-			attrs[kSecUseAuthenticationContext as String] = authContext
-		}
+		let approvalAttrs = try Self.approvalAttributes(requireApproval: desiredRequireApproval)
+		attrs.merge(approvalAttrs) { _, replacement in replacement }
 		let status = SecItemAdd(attrs as CFDictionary, nil)
 		if status != errSecSuccess {
 			throw mapStatus(status)
@@ -306,9 +300,7 @@ final class AgentKeychainAccess: @unchecked Sendable {
 			kSecAttrSynchronizable as String: kCFBooleanFalse!,
 			kSecUseDataProtectionKeychain as String: true,
 		]
-		if let authContext {
-			query[kSecUseAuthenticationContext as String] = authContext
-		}
+		query[kSecUseAuthenticationContext as String] = authContext ?? Self.nonInteractiveContext()
 		let status = SecItemDelete(query as CFDictionary)
 		if status == errSecItemNotFound {
 			return false
@@ -319,11 +311,54 @@ final class AgentKeychainAccess: @unchecked Sendable {
 		return true
 	}
 
-	private func classifyAccess(attributes: [String: Any]) -> AgentKeychainAccessClass {
-		if attributes[kSecAttrAccessControl as String] != nil {
-			return .requireApproval
+	private static func nonInteractiveContext() -> LAContext {
+		let ctx = LAContext()
+		ctx.interactionNotAllowed = true
+		return ctx
+	}
+
+	private static func approvalAttributes(requireApproval: Bool) throws(AgentKeychainError) -> [String: Any] {
+		var cfError: Unmanaged<CFError>?
+		let flags: SecAccessControlCreateFlags = requireApproval ? .userPresence : []
+		guard let accessControl = SecAccessControlCreateWithFlags(
+			nil,
+			kSecAttrAccessibleWhenUnlockedThisDeviceOnly,
+			flags,
+			&cfError
+		) else {
+			_ = cfError?.takeRetainedValue()
+			throw .accessDenied
 		}
-		return .automatic
+		return [
+			kSecAttrAccessControl as String: accessControl,
+			kSecAttrGeneric as String: requireApproval ? AgentKeychainGroup.approvalMarker : Data(),
+		]
+	}
+
+	func classifyAccess(attributes: [String: Any]) -> AgentKeychainAccessClass {
+		if let accessible = attributes[kSecAttrAccessible as String] {
+			guard let accessibleStr = accessible as? String,
+				accessibleStr == kSecAttrAccessibleWhenUnlockedThisDeviceOnly as String
+			else {
+				return .contradictory
+			}
+		}
+		guard let genericValue = attributes[kSecAttrGeneric as String] else {
+			return .automatic
+		}
+		guard let marker = genericValue as? Data else {
+			return .contradictory
+		}
+		if marker.isEmpty {
+			return .automatic
+		}
+		guard marker == AgentKeychainGroup.approvalMarker,
+			let control = attributes[kSecAttrAccessControl as String],
+			CFGetTypeID(control as CFTypeRef) == SecAccessControlGetTypeID()
+		else {
+			return .contradictory
+		}
+		return .requireApproval
 	}
 
 	private func formatMdat(attributes: [String: Any]) -> String {

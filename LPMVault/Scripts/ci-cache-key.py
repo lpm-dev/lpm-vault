@@ -69,6 +69,10 @@ def cache_files(kind, root):
     elif kind == 'release':
         project = root / 'LPMVault/LPMVault.xcodeproj'
         inputs = common + [workflows / 'release-bundle.yml', project / 'project.pbxproj', root / 'LPMVault/Info.plist']
+        for rel in ('LPMVault/AgentInfo.plist', 'LPMVault/RelayInfo.plist'):
+            plist = root / rel
+            if plist.is_file():
+                inputs.append(plist)
         inputs += [p for p in project.rglob('*') if p.is_file() and
                    (p.suffix == '.xcscheme' or p.name == 'Package.resolved')]
         sources = provenances + files_under(root, ['Sources', 'AgentSources', 'RelaySources', 'LaunchAgents'])

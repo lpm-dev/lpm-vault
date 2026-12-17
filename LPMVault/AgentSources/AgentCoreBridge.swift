@@ -22,20 +22,19 @@ final class AgentSecretBytes: @unchecked Sendable {
 		self.locked = (Darwin.mlock(raw, bytes.count) == 0)
 	}
 
-	convenience init(copying data: Data) {
-		let bytes = data.withUnsafeBytes { AgentSecretBytes($0) }
-		self.init(bytes)
-	}
-
-	private init(_ other: AgentSecretBytes) {
-		if other.storage.isEmpty {
+	init(copying data: Data) {
+		if data.isEmpty {
 			self.storage = UnsafeMutableRawBufferPointer(start: nil, count: 0)
 			self.locked = false
 			return
 		}
-		let count = other.storage.count
+		let count = data.count
 		let raw = UnsafeMutableRawPointer.allocate(byteCount: count, alignment: 1)
-		raw.copyMemory(from: other.storage.baseAddress!, byteCount: count)
+		data.withUnsafeBytes { bytes in
+			if let base = bytes.baseAddress {
+				raw.copyMemory(from: base, byteCount: count)
+			}
+		}
 		self.storage = UnsafeMutableRawBufferPointer(start: raw, count: count)
 		self.locked = (Darwin.mlock(raw, count) == 0)
 	}
@@ -66,7 +65,8 @@ final class AgentSecretBytes: @unchecked Sendable {
 enum AgentLPMFFrame {
 	static let magic: [UInt8] = [0x4C, 0x50, 0x4D, 0x46]
 	static let version: UInt8 = 1
-	static let maxBlobs = 256
+	static let maxInputBlobs = 256
+	static let maxOutputBlobs = 2_048
 
 	struct Decoded: @unchecked Sendable {
 		let json: Data
@@ -133,7 +133,7 @@ enum AgentLPMFFrame {
 				| UInt32(bytes[idx + 3])
 		}
 		let fieldCount = Int(readU32(at: 5))
-		guard fieldCount >= 1, (fieldCount - 1) <= maxBlobs else { return nil }
+		guard fieldCount >= 1, (fieldCount - 1) <= maxOutputBlobs, (fieldCount - 1) <= (bytes.count - 9) / 4 else { return nil }
 		var cursor = 9
 		guard cursor + 4 <= bytes.count else { return nil }
 		let jsonLen = Int(readU32(at: cursor))

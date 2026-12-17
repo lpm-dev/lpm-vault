@@ -9,13 +9,60 @@ private struct SendableXPCObject: @unchecked Sendable {
 }
 
 private final class PeerConnectionState: @unchecked Sendable {
-	let identity: AgentPeerIdentity
 	let isManageChannel: Bool
-	var helloVerified = false
+	private let lock = NSLock()
+	private var cachedIdentity: AgentPeerIdentity?
+	private var verifiedHello = false
+	private var closed = false
+	private var activeWaiterIds: Set<String> = []
 
-	init(identity: AgentPeerIdentity, isManageChannel: Bool) {
-		self.identity = identity
+	init(isManageChannel: Bool) {
 		self.isManageChannel = isManageChannel
+	}
+
+	func resolveIdentity(for peer: xpc_connection_t) -> AgentPeerIdentity {
+		if let existing = lock.withLock({ cachedIdentity }) {
+			return existing
+		}
+		let inspected = AgentPeerInspector.inspect(connection: peer)
+		return lock.withLock {
+			if let existing = cachedIdentity {
+				return existing
+			}
+			cachedIdentity = inspected
+			return inspected
+		}
+	}
+
+	var helloVerified: Bool {
+		get { lock.withLock { verifiedHello } }
+		set { lock.withLock { verifiedHello = newValue } }
+	}
+
+	func registerWaiter(_ waiterId: String) -> Bool {
+		lock.withLock {
+			guard !closed else { return false }
+			activeWaiterIds.insert(waiterId)
+			return true
+		}
+	}
+
+	func unregisterWaiter(_ waiterId: String) {
+		_ = lock.withLock {
+			activeWaiterIds.remove(waiterId)
+		}
+	}
+
+	/// Marks the peer closed once and returns `(didClose, activeWaiters)` so
+	/// callers decrement connection counts once and cancel any in-flight prompts.
+	func markClosedAndDrainWaiters() -> (Bool, [String]) {
+		lock.withLock {
+			guard !closed else { return (false, []) }
+			closed = true
+			let waiters = Array(activeWaiterIds)
+			activeWaiterIds.removeAll()
+			return (true, waiters)
+		}
 	}
 }
 
@@ -28,6 +75,8 @@ final class AgentService: @unchecked Sendable {
 	static let idleExitTimeoutSeconds: TimeInterval = 10 * 60
 	private static let tickInterval: DispatchTimeInterval = .seconds(5)
 	private static let payloadKey = "payload"
+	private static let maxWirePayloadBytes = 2 * 1024 * 1024
+	private static let maxConcurrentWorkers = 16
 
 	let core: AgentCoreEngine
 	let keychain: AgentKeychainAccess
@@ -36,9 +85,12 @@ final class AgentService: @unchecked Sendable {
 	private var relayClient: AgentRelayClient!
 	private var systemMonitor: AgentSystemMonitor?
 
-	private let cliQueue = DispatchQueue(label: "dev.lpm.vault.agent.cli", qos: .userInitiated, attributes: .concurrent)
+	private let cliEventQueue = DispatchQueue(label: "dev.lpm.vault.agent.cli.events", qos: .userInitiated)
+	private let workerQueue = DispatchQueue(label: "dev.lpm.vault.agent.cli.workers", qos: .userInitiated, attributes: .concurrent)
+	private let workerLimit = DispatchSemaphore(value: AgentService.maxConcurrentWorkers)
 	private let manageQueue = DispatchQueue(label: "dev.lpm.vault.agent.manage", qos: .userInitiated)
 	private let maintenanceQueue = DispatchQueue(label: "dev.lpm.vault.agent.maintenance", qos: .utility)
+	private let persistQueue = DispatchQueue(label: "dev.lpm.vault.agent.persist", qos: .utility)
 
 	private var cliListener: xpc_connection_t?
 	private var manageListener: xpc_connection_t?
@@ -80,7 +132,7 @@ final class AgentService: @unchecked Sendable {
 		startMachListener(
 			serviceName: AgentPeerRequirements.cliMachService,
 			requirement: AgentPeerRequirements.cliRequirement,
-			queue: cliQueue,
+			queue: cliEventQueue,
 			isManage: false
 		)
 		startMachListener(
@@ -134,8 +186,7 @@ final class AgentService: @unchecked Sendable {
 			return
 		}
 
-		let identity = AgentPeerInspector.inspect(connection: peer)
-		let peerState = PeerConnectionState(identity: identity, isManageChannel: isManage)
+		let peerState = PeerConnectionState(isManageChannel: isManage)
 
 		stateLock.withLock {
 			activeConnectionCount += 1
@@ -148,10 +199,19 @@ final class AgentService: @unchecked Sendable {
 			guard let self else { return }
 			let type = xpc_get_type(event)
 			if type == XPC_TYPE_ERROR {
+				if xpc_equal(event, XPC_ERROR_TERMINATION_IMMINENT) {
+					return
+				}
 				xpc_connection_cancel(boxedPeer.raw)
-				self.stateLock.withLock {
-					self.activeConnectionCount = max(0, self.activeConnectionCount - 1)
-					self.lastActivityAt = Date()
+				let (didClose, waiters) = peerState.markClosedAndDrainWaiters()
+				if didClose {
+					self.stateLock.withLock {
+						self.activeConnectionCount = max(0, self.activeConnectionCount - 1)
+						self.lastActivityAt = Date()
+					}
+					for waiterId in waiters {
+						self.approvals.cancelWaiter(waiterId)
+					}
 				}
 				return
 			}
@@ -160,7 +220,18 @@ final class AgentService: @unchecked Sendable {
 				return
 			}
 			self.recordActivity()
-			self.handlePeerMessage(event, on: boxedPeer.raw, state: peerState)
+			if isManage {
+				self.handlePeerMessage(event, on: boxedPeer.raw, state: peerState)
+			} else {
+				// Dispatch blocking CLI work off the peer's event queue so disconnect
+				// errors arrive immediately and cancel any active Touch ID prompt.
+				let boxedEvent = SendableXPCObject(raw: event)
+				self.workerQueue.async {
+					self.workerLimit.wait()
+					defer { self.workerLimit.signal() }
+					self.handlePeerMessage(boxedEvent.raw, on: boxedPeer.raw, state: peerState)
+				}
+			}
 		}
 		xpc_connection_resume(peer)
 	}
@@ -173,54 +244,56 @@ final class AgentService: @unchecked Sendable {
 		var length = 0
 		guard let ptr = xpc_dictionary_get_data(message, Self.payloadKey, &length),
 			length > 0,
-			length <= 4 * 1024 * 1024
+			length <= Self.maxWirePayloadBytes
 		else {
-			sendReply(to: message, on: peer, json: makeErrorResponse(type: "hello", code: "helper_incompatible", message: "Empty or oversized broker payload."))
+			sendReply(to: message, on: peer, json: Self.makeErrorResponse(type: "hello", code: "helper_incompatible", message: "Empty or oversized broker payload."))
 			return
 		}
 		let payload = Data(bytes: ptr, count: length)
 		guard let root = try? JSONSerialization.jsonObject(with: payload) as? [String: Any] else {
-			sendReply(to: message, on: peer, json: makeErrorResponse(type: "hello", code: "helper_incompatible", message: "Malformed JSON payload."))
+			sendReply(to: message, on: peer, json: Self.makeErrorResponse(type: "hello", code: "helper_incompatible", message: "Malformed JSON payload."))
 			return
 		}
 
+		let identity = state.resolveIdentity(for: peer)
+
 		if state.isManageChannel {
-			handleManageChannelMessage(root, rawPayload: payload, message: message, on: peer, state: state)
+			handleManageChannelMessage(root, rawPayload: payload, message: message, on: peer, state: state, identity: identity)
 			return
 		}
 
 		guard let requestType = root["type"] as? String else {
-			sendReply(to: message, on: peer, json: makeErrorResponse(type: "hello", code: "helper_incompatible", message: "Missing request type."))
+			sendReply(to: message, on: peer, json: Self.makeErrorResponse(type: "hello", code: "helper_incompatible", message: "Missing request type."))
 			return
 		}
 
 		if requestType == "hello" {
-			let reply = handleHello(root, state: state)
+			let reply = handleHello(root, state: state, identity: identity)
 			sendReply(to: message, on: peer, json: reply)
 			return
 		}
 
 		guard state.helloVerified else {
-			sendReply(to: message, on: peer, json: makeErrorResponse(type: requestType, code: "helper_incompatible", message: "hello must succeed before sending any request."))
+			sendReply(to: message, on: peer, json: Self.makeErrorResponse(type: requestType, code: "helper_incompatible", message: "hello must succeed before sending any request."))
 			return
 		}
 
-		guard state.identity.isGraphicalDesktopSession else {
-			sendReply(to: message, on: peer, json: makeErrorResponse(type: requestType, code: "session_refused", message: "LPM Vault's helper refused this session because it is not an interactive desktop login."))
+		guard identity.isGraphicalDesktopSession else {
+			sendReply(to: message, on: peer, json: Self.makeErrorResponse(type: requestType, code: "session_refused", message: "LPM Vault's helper refused this session because it is not an interactive desktop login."))
 			return
 		}
 
 		switch requestType {
 		case "keychain_batch":
-			let reply = handleKeychainBatch(root, rawPayload: payload, state: state)
+			let reply = handleKeychainBatch(root, state: state, identity: identity)
 			sendReply(to: message, on: peer, json: reply)
 		case "notice":
-			handleNotice(root, state: state)
+			handleNotice(root, identity: identity)
 			if xpc_dictionary_create_reply(message) != nil {
 				sendReply(to: message, on: peer, json: ["type": "notice_ack"])
 			}
 		case "open_session":
-			let reply = handleOpenSession(root, state: state)
+			let reply = handleOpenSession(root, state: state, identity: identity)
 			sendReply(to: message, on: peer, json: reply)
 		case "renew_session":
 			let reply = handleRenewSession(root)
@@ -238,12 +311,12 @@ final class AgentService: @unchecked Sendable {
 			let reply = handleSessionLog(root)
 			sendReply(to: message, on: peer, json: reply)
 		default:
-			sendReply(to: message, on: peer, json: makeErrorResponse(type: requestType, code: "helper_incompatible", message: "Unsupported broker request type: \(requestType)"))
+			sendReply(to: message, on: peer, json: Self.makeErrorResponse(type: requestType, code: "helper_incompatible", message: "Unsupported broker request type: \(requestType)"))
 		}
 	}
 
-	private func handleHello(_ root: [String: Any], state: PeerConnectionState) -> [String: Any] {
-		if !state.isManageChannel && !state.identity.isGraphicalDesktopSession {
+	private func handleHello(_ root: [String: Any], state: PeerConnectionState, identity: AgentPeerIdentity) -> [String: Any] {
+		if !state.isManageChannel && !identity.isGraphicalDesktopSession {
 			return [
 				"type": "hello",
 				"ok": false,
@@ -291,7 +364,7 @@ final class AgentService: @unchecked Sendable {
 		if !state.isManageChannel {
 			let check = AgentPeerInspector.validateCliVersion(
 				claimedVersion: clientVersion,
-				signedVersion: state.identity.signedClientVersion
+				signedVersion: identity.signedClientVersion
 			)
 			if !check.ok {
 				return [
@@ -328,11 +401,12 @@ final class AgentService: @unchecked Sendable {
 		rawPayload: Data,
 		message: xpc_object_t,
 		on peer: xpc_connection_t,
-		state: PeerConnectionState
+		state: PeerConnectionState,
+		identity: AgentPeerIdentity
 	) {
 		if let type = root["type"] as? String {
 			if type == "hello" {
-				sendReply(to: message, on: peer, json: handleHello(root, state: state))
+				sendReply(to: message, on: peer, json: handleHello(root, state: state, identity: identity))
 				return
 			}
 			guard state.helloVerified else {
@@ -355,10 +429,11 @@ final class AgentService: @unchecked Sendable {
 			let effData = try core.handleManage(json: rawPayload, nowMs: nowMs)
 			if let eff = try? JSONSerialization.jsonObject(with: effData) as? [String: Any] {
 				applyCoreEffects(eff)
+				pruneStaleApprovalContexts(nowMs: nowMs)
 				if let responseObj = eff["response"] as? [String: Any] {
 					sendReply(to: message, on: peer, json: responseObj)
 					persistStateIfChanged()
-					updateIdleTransaction()
+					updateIdleTransaction(nowMs: nowMs)
 					return
 				}
 			}
@@ -367,71 +442,93 @@ final class AgentService: @unchecked Sendable {
 			sendReply(to: message, on: peer, json: ["ok": false, "error": ["code": "operation_forbidden", "message": "Manage request rejected."]])
 		}
 		persistStateIfChanged()
-		updateIdleTransaction()
+		updateIdleTransaction(nowMs: nowMs)
 	}
 
 	// MARK: - Typed Keychain Batch Proxy
 
 	private func handleKeychainBatch(
 		_ root: [String: Any],
-		rawPayload: Data,
-		state: PeerConnectionState
+		state: PeerConnectionState,
+		identity: AgentPeerIdentity
 	) -> [String: Any] {
 		guard let homeObj = root["home"] as? [String: Any],
 			let homeDigest = homeObj["homeDigest"] as? String,
 			let vaultId = root["vaultId"] as? String,
 			let operations = root["operations"] as? [[String: Any]]
 		else {
-			return makeErrorResponse(type: "keychain_batch", code: "scope_denied", message: "Malformed keychain batch request.")
+			return Self.makeErrorResponse(type: "keychain_batch", code: "scope_denied", message: "Malformed keychain batch request.")
 		}
 		let credentialScope = homeObj["credentialScope"] as? String
 		let mode = (root["mode"] as? String) ?? "normal"
-		let allowedStageAccounts = (root["allowedStageAccounts"] as? [String]) ?? []
 
 		let sharedService = AgentKeychainGroup.sharedService(credentialScope: credentialScope)
 		let brokerService = AgentKeychainGroup.brokerService(credentialScope: credentialScope)
 
 		// Determine approval requirement directly from the values item's attributes (never trusting client claims).
-		let valuesAttrs = try? keychain.readAttributes(
-			group: AgentKeychainGroup.shared,
-			service: sharedService,
-			account: vaultId
-		)
+		let valuesAttrs: AgentKeychainAttributes?
+		do {
+			valuesAttrs = try keychain.readAttributes(
+				group: AgentKeychainGroup.shared,
+				service: sharedService,
+				account: vaultId
+			)
+		} catch {
+			return mapKeychainError(type: "keychain_batch", error: error)
+		}
+		if valuesAttrs?.access == .contradictory {
+			return Self.makeErrorResponse(
+				type: "keychain_batch",
+				code: "operation_forbidden",
+				message: "Values item has contradictory approval metadata; repair in LPM Vault."
+			)
+		}
 		let valuesRequireApproval = (valuesAttrs?.access == .requireApproval)
 
-		// Read authoritative protection record & marker state.
-		let protectionMeta = loadProtectionMetadata(brokerService: brokerService, sharedService: sharedService, vaultId: vaultId)
-		let sensitiveEnvs = protectionMeta.sensitiveEnvironments
-		let generation = protectionMeta.generation
+		// Derive allowed stage accounts authoritatively from the stored transaction journal.
+		let allowedStageAccounts: [String]
+		switch deriveAllowedStageAccounts(sharedService: sharedService, vaultId: vaultId, operations: operations) {
+		case .allowed(let accounts):
+			allowedStageAccounts = accounts
+		case .error(let errResponse):
+			return errResponse
+		}
+
+		// Read authoritative protection record & bindings metadata for generation and prompt label.
+		let projectMeta = loadProjectMetadata(brokerService: brokerService, sharedService: sharedService, vaultId: vaultId)
+		let sensitiveEnvs = projectMeta.sensitiveEnvironments
+		let generation = projectMeta.effectiveGeneration
 
 		// Build AccountScopeContext and run LPMAgentCore policy + replay check.
 		let existingMarker: [String: Any] = loadExistingMarkerContext(sharedService: sharedService, vaultId: vaultId)
-		let scopeCtx: [String: Any] = [
-			"vaultId": vaultId,
-			"valuesRequireApproval": valuesRequireApproval,
-			"allowedStageAccounts": allowedStageAccounts,
-			"existingMarker": existingMarker,
-		]
 		var batchWithoutType = root
 		batchWithoutType.removeValue(forKey: "type")
 
 		let nowMs = Self.nowMs()
-		let validateObj: [String: Any] = ["request": batchWithoutType, "scope": scopeCtx]
-		guard let validateData = try? JSONSerialization.data(withJSONObject: validateObj),
-			let valRespData = try? core.validateBatch(json: validateData, nowMs: nowMs),
-			let valResp = try? JSONSerialization.jsonObject(with: valRespData) as? [String: Any]
-		else {
-			return makeErrorResponse(type: "keychain_batch", code: "operation_forbidden", message: "Failed to validate batch policy.")
+		guard let valResp = validateBatchWithCore(
+			batchWithoutType: batchWithoutType,
+			vaultId: vaultId,
+			valuesRequireApproval: valuesRequireApproval,
+			allowedStageAccounts: allowedStageAccounts,
+			existingMarker: existingMarker,
+			nowMs: nowMs
+		) else {
+			return Self.makeErrorResponse(type: "keychain_batch", code: "operation_forbidden", message: "Failed to validate batch policy.")
 		}
 		guard (valResp["valid"] as? Bool) == true else {
 			let violation = (valResp["violation"] as? String) ?? "Keychain batch denied by policy."
-			return makeErrorResponse(type: "keychain_batch", code: "operation_forbidden", message: violation)
+			return Self.makeErrorResponse(type: "keychain_batch", code: "operation_forbidden", message: violation)
 		}
 		let cachedReplays = (valResp["cachedReplays"] as? [String: [String: Any]]) ?? [:]
 
-		// Determine required environment classes across all operations.
+		// Determine required environment classes and explicit environment names across all operations.
 		var requiredClasses = Set<String>()
+		var namedEnvironments = Set<String>()
+		var hasMutatingOp = false
 		for op in operations {
+			if let opKind = op["op"] as? String, opKind == "update" || opKind == "add" || opKind == "delete" {
+				hasMutatingOp = true
+			}
 			if let envsObj = op["environments"] as? [String: Any],
 				let kind = envsObj["kind"] as? String
 			{
@@ -440,6 +537,7 @@ final class AgentService: @unchecked Sendable {
 					requiredClasses.insert("production")
 				} else if kind == "named", let names = envsObj["names"] as? [String] {
 					for name in names {
+						namedEnvironments.insert(name)
 						requiredClasses.insert(AgentBlobProjector.classifyEnvironment(name, sensitiveEnvironments: sensitiveEnvs))
 					}
 				}
@@ -449,36 +547,57 @@ final class AgentService: @unchecked Sendable {
 			requiredClasses.insert("development")
 		}
 
-		// Locked-screen cache-only serving (§6.3): never prompts, fails fast on writes.
+		// Locked-screen cache-only serving: never prompts, fails fast on writes.
 		if mode == "locked_screen_cache_only" {
 			return executeLockedScreenBatch(
 				homeObj: homeObj,
+				homeDigest: homeDigest,
 				vaultId: vaultId,
 				operations: operations,
 				sensitiveEnvs: sensitiveEnvs,
 				requiredClasses: requiredClasses,
+				valuesRequireApproval: valuesRequireApproval,
 				generation: generation,
-				state: state,
+				identity: identity,
 				nowMs: nowMs
 			)
 		}
 
 		// Acquire approval windows for each required class when approval is On.
 		var windowIdsByClass: [String: String] = [:]
+		var promptedForApproval = false
 		if valuesRequireApproval {
 			for envClass in requiredClasses.sorted() {
+				let waiterId = UUID().uuidString
+				var registeredWaiter = false
+				let envList = namedEnvironments
+					.filter { AgentBlobProjector.classifyEnvironment($0, sensitiveEnvironments: sensitiveEnvs) == envClass }
+					.sorted()
 				let outcome = approvals.acquireWindow(
 					homeDigest: homeDigest,
 					credentialScope: credentialScope,
 					vaultId: vaultId,
-					projectLabel: vaultId,
-					desktopSessionId: state.identity.desktopSessionId,
+					projectLabel: projectMeta.projectLabel,
+					desktopSessionId: identity.desktopSessionId,
 					environmentClass: envClass,
-					appLabel: state.identity.appLabel,
-					agentQualifier: state.identity.agentQualifier,
+					environments: envList,
+					appLabel: identity.appLabel,
+					agentQualifier: identity.agentQualifier,
 					currentGeneration: generation,
-					nowMs: nowMs
+					nowMs: nowMs,
+					waiterId: waiterId,
+					onWaiterRegistered: { id in
+						promptedForApproval = true
+						if state.registerWaiter(id) {
+							registeredWaiter = true
+						} else {
+							self.approvals.cancelWaiter(id)
+						}
+					}
 				)
+				if registeredWaiter {
+					state.unregisterWaiter(waiterId)
+				}
 				switch outcome {
 				case .approved(let windowId):
 					windowIdsByClass[envClass] = windowId
@@ -494,11 +613,54 @@ final class AgentService: @unchecked Sendable {
 						],
 					]
 				case .cancelled:
-					return makeErrorResponse(type: "keychain_batch", code: "approval_cancelled", message: "Env access approval was cancelled; no secrets were released.")
+					return Self.makeErrorResponse(type: "keychain_batch", code: "approval_cancelled", message: "Env access approval was cancelled; no secrets were released.")
 				case .macLocked:
-					return makeErrorResponse(type: "keychain_batch", code: "mac_locked", message: "Your Mac is locked; unlock it to continue.")
+					return Self.makeErrorResponse(type: "keychain_batch", code: "mac_locked", message: "Your Mac is locked; unlock it to continue.")
 				case .unavailable(let detail):
-					return makeErrorResponse(type: "keychain_batch", code: "approval_unavailable", message: detail)
+					return Self.makeErrorResponse(type: "keychain_batch", code: "approval_unavailable", message: detail)
+				}
+			}
+
+			// Re-verify marker and values approval policy if we blocked on a prompt before mutating.
+			if promptedForApproval && hasMutatingOp {
+				let refreshedAttrs: AgentKeychainAttributes?
+				do {
+					refreshedAttrs = try keychain.readAttributes(
+						group: AgentKeychainGroup.shared,
+						service: sharedService,
+						account: vaultId
+					)
+				} catch {
+					return mapKeychainError(type: "keychain_batch", error: error)
+				}
+				if refreshedAttrs?.access == .contradictory {
+					return Self.makeErrorResponse(
+						type: "keychain_batch",
+						code: "operation_forbidden",
+						message: "Values item has contradictory approval metadata; repair in LPM Vault."
+					)
+				}
+				let refreshedMarker = loadExistingMarkerContext(sharedService: sharedService, vaultId: vaultId)
+				let refreshedStageAccounts: [String]
+				switch deriveAllowedStageAccounts(sharedService: sharedService, vaultId: vaultId, operations: operations) {
+				case .allowed(let accounts):
+					refreshedStageAccounts = accounts
+				case .error(let errResponse):
+					return errResponse
+				}
+				guard let reval = validateBatchWithCore(
+					batchWithoutType: batchWithoutType,
+					vaultId: vaultId,
+					valuesRequireApproval: refreshedAttrs?.access == .requireApproval,
+					allowedStageAccounts: refreshedStageAccounts,
+					existingMarker: refreshedMarker,
+					nowMs: Self.nowMs()
+				), (reval["valid"] as? Bool) == true else {
+					return Self.makeErrorResponse(
+						type: "keychain_batch",
+						code: "operation_forbidden",
+						message: "Project protection state changed while awaiting approval."
+					)
 				}
 			}
 		}
@@ -516,38 +678,44 @@ final class AgentService: @unchecked Sendable {
 				continue
 			}
 			guard let opKind = op["op"] as? String else {
-				return makeErrorResponse(type: "keychain_batch", code: "operation_forbidden", message: "Missing op kind.")
+				return Self.makeErrorResponse(type: "keychain_batch", code: "operation_forbidden", message: "Missing op kind.")
 			}
 
 			do {
 				switch opKind {
 				case "read_data":
 					guard let account = op["account"] as? String else {
-						return makeErrorResponse(type: "keychain_batch", code: "scope_denied", message: "Missing account.")
+						return Self.makeErrorResponse(type: "keychain_batch", code: "scope_denied", message: "Missing account.")
 					}
 					let includeAccess = (op["include_access"] as? Bool) ?? (op["includeAccess"] as? Bool) ?? false
 					let opAllowedClasses = allowedClassesForOperation(op, sensitiveEnvs: sensitiveEnvs, approvedClasses: requiredClasses)
 
-					// Fast path: check mdat and serve from window copy when unchanged (§14).
+					// Fast path: check mdat and serve from window copy when unchanged.
 					var itemSecret: AgentSecretBytes?
 					var itemAccess: AgentKeychainAccessClass?
 
-					if let winId = primaryWindowId,
-						let attrs = try keychain.readAttributes(group: AgentKeychainGroup.shared, service: sharedService, account: account)
-					{
-						itemAccess = attrs.access
-						if let cached = tryWindowCopyGet(
-							homeObj: homeObj,
-							vaultId: vaultId,
-							envClass: windowIdsByClass["production"] != nil ? "production" : "development",
-							generation: generation,
-							windowId: winId,
-							account: account,
-							mdat: attrs.mdatFingerprint,
-							state: state,
-							nowMs: nowMs
-						) {
-							itemSecret = cached
+					if let winId = primaryWindowId {
+						let attrs: AgentKeychainAttributes?
+						if account == vaultId {
+							attrs = valuesAttrs
+						} else {
+							attrs = try keychain.readAttributes(group: AgentKeychainGroup.shared, service: sharedService, account: account)
+						}
+						if let attrs {
+							itemAccess = attrs.access
+							if let cached = tryWindowCopyGet(
+								homeObj: homeObj,
+								vaultId: vaultId,
+								envClass: windowIdsByClass["production"] != nil ? "production" : "development",
+								generation: generation,
+								windowId: winId,
+								account: account,
+								mdat: attrs.mdatFingerprint,
+								identity: identity,
+								nowMs: nowMs
+							) {
+								itemSecret = cached
+							}
 						}
 					}
 
@@ -557,7 +725,7 @@ final class AgentService: @unchecked Sendable {
 							service: sharedService,
 							account: account,
 							authContext: authContext,
-							nonInteractive: !valuesRequireApproval
+							nonInteractive: !valuesRequireApproval || authContext == nil
 						) {
 							itemSecret = read.data
 							itemAccess = read.access
@@ -571,24 +739,25 @@ final class AgentService: @unchecked Sendable {
 									account: account,
 									mdat: read.mdat,
 									payload: read.data,
-									state: state,
+									identity: identity,
 									nowMs: nowMs
 								)
 							}
-							// Maintain §6.3 locked-screen copy for protected projects.
-							if protectionMeta.isProtected {
-								putLockedCache(
-									homeObj: homeObj,
-									vaultId: vaultId,
-									envClass: requiredClasses.contains("production") ? "production" : "development",
-									generation: generation,
-									account: account,
-									windowId: primaryWindowId,
-									approvalMode: valuesRequireApproval ? "require_window" : "approval_off",
-									payload: read.data,
-									state: state,
-									nowMs: nowMs
-								)
+							if projectMeta.isProtected {
+								for cls in requiredClasses.sorted() {
+									putLockedCache(
+										homeObj: homeObj,
+										vaultId: vaultId,
+										envClass: cls,
+										generation: generation,
+										account: account,
+										windowId: windowIdsByClass[cls],
+										approvalMode: valuesRequireApproval ? "require_window" : "approval_off",
+										payload: read.data,
+										identity: identity,
+										nowMs: nowMs
+									)
+								}
 							}
 						}
 					}
@@ -598,46 +767,34 @@ final class AgentService: @unchecked Sendable {
 						resultEntry["access"] = access.rawValue
 					}
 					if let secret = itemSecret {
-						let finalPayload: AgentSecretBytes
-						var projected = false
-						var tainted: [[String]] = []
-						if account == vaultId, opAllowedClasses.count < 2,
-							let proj = AgentBlobProjector.projectValuesBlob(
-								raw: secret,
-								sensitiveEnvironments: sensitiveEnvs,
-								allowedClasses: opAllowedClasses
+						guard let projectedResult = Self.projectReadDataIfNeeded(
+							account: account,
+							vaultId: vaultId,
+							secret: secret,
+							sensitiveEnvs: sensitiveEnvs,
+							opAllowedClasses: opAllowedClasses
+						) else {
+							return Self.makeErrorResponse(
+								type: "keychain_batch",
+								code: "operation_forbidden",
+								message: "Failed to project cross-environment secrets."
 							)
-						{
-							finalPayload = proj.data
-							projected = proj.projected
-							tainted = proj.crossClassTaintedKeys
-						} else if account == AgentKeychainGroup.sharedRecordAccount(kind: "overrides", vaultId: vaultId),
-							opAllowedClasses.count < 2,
-							let proj = AgentBlobProjector.projectOverridesRecord(
-								expectedVaultId: vaultId,
-								raw: secret,
-								sensitiveEnvironments: sensitiveEnvs,
-								allowedClasses: opAllowedClasses
-							)
-						{
-							finalPayload = proj.data
-							projected = proj.projected
-						} else {
-							finalPayload = secret
 						}
-						resultEntry["data"] = finalPayload.copiedData().base64EncodedString()
-						if projected {
+						var copied = projectedResult.payload.copiedData()
+						defer { Self.wipeData(&copied) }
+						resultEntry["data"] = copied.base64EncodedString()
+						if projectedResult.projected {
 							resultEntry["projected"] = true
 						}
-						if !tainted.isEmpty {
-							resultEntry["cross_class_tainted_keys"] = tainted
+						if !projectedResult.tainted.isEmpty {
+							resultEntry["cross_class_tainted_keys"] = projectedResult.tainted
 						}
 					}
 					results.append(resultEntry)
 
 				case "read_attributes":
 					guard let account = op["account"] as? String else {
-						return makeErrorResponse(type: "keychain_batch", code: "scope_denied", message: "Missing account.")
+						return Self.makeErrorResponse(type: "keychain_batch", code: "scope_denied", message: "Missing account.")
 					}
 					let attrs = try keychain.readAttributes(group: AgentKeychainGroup.shared, service: sharedService, account: account)
 					var entry: [String: Any] = ["kind": "attributes"]
@@ -659,12 +816,13 @@ final class AgentService: @unchecked Sendable {
 					guard let account = op["account"] as? String,
 						let operationId = (op["operation_id"] as? String) ?? (op["operationId"] as? String),
 						let base64Data = op["data"] as? String,
-						let rawBytes = Data(base64Encoded: base64Data),
+						var rawBytes = Data(base64Encoded: base64Data),
 						let accessStr = op["access"] as? String,
 						let accessIntent = AgentWriteAccessIntent(rawValue: accessStr)
 					else {
-						return makeErrorResponse(type: "keychain_batch", code: "operation_forbidden", message: "Malformed write operation.")
+						return Self.makeErrorResponse(type: "keychain_batch", code: "operation_forbidden", message: "Malformed write operation.")
 					}
+					defer { Self.wipeData(&rawBytes) }
 					let secret = AgentSecretBytes(copying: rawBytes)
 					let applied = try keychain.writeItem(
 						group: AgentKeychainGroup.shared,
@@ -683,7 +841,7 @@ final class AgentService: @unchecked Sendable {
 					guard let account = op["account"] as? String,
 						let operationId = (op["operation_id"] as? String) ?? (op["operationId"] as? String)
 					else {
-						return makeErrorResponse(type: "keychain_batch", code: "operation_forbidden", message: "Malformed delete operation.")
+						return Self.makeErrorResponse(type: "keychain_batch", code: "operation_forbidden", message: "Malformed delete operation.")
 					}
 					let existed = try keychain.deleteItem(
 						group: AgentKeychainGroup.shared,
@@ -696,14 +854,14 @@ final class AgentService: @unchecked Sendable {
 					results.append(entry)
 
 				default:
-					return makeErrorResponse(type: "keychain_batch", code: "operation_forbidden", message: "Unsupported operation: \(opKind)")
+					return Self.makeErrorResponse(type: "keychain_batch", code: "operation_forbidden", message: "Unsupported operation: \(opKind)")
 				}
 			} catch {
 				return mapKeychainError(type: "keychain_batch", error: error)
 			}
 		}
 
-		updateIdleTransaction()
+		updateIdleTransaction(nowMs: nowMs)
 		return [
 			"type": "keychain_batch",
 			"ok": true,
@@ -713,22 +871,39 @@ final class AgentService: @unchecked Sendable {
 
 	private func executeLockedScreenBatch(
 		homeObj: [String: Any],
+		homeDigest: String,
 		vaultId: String,
 		operations: [[String: Any]],
 		sensitiveEnvs: Set<String>,
 		requiredClasses: Set<String>,
+		valuesRequireApproval: Bool,
 		generation: UInt64,
-		state: PeerConnectionState,
+		identity: AgentPeerIdentity,
 		nowMs: UInt64
 	) -> [String: Any] {
 		var results: [[String: Any]] = []
+		results.reserveCapacity(operations.count)
 		let envClass = requiredClasses.contains("production") ? "production" : "development"
-		for op in operations {
-			guard let opKind = op["op"] as? String else {
-				return makeErrorResponse(type: "keychain_batch", code: "mac_locked", message: "Your Mac is locked; unlock it to continue.")
+
+		var liveWindowId: String?
+		if valuesRequireApproval {
+			liveWindowId = findMatchingLiveWindowId(
+				vaultId: vaultId,
+				envClass: envClass,
+				identity: identity,
+				nowMs: nowMs
+			)
+			guard liveWindowId != nil else {
+				return Self.makeErrorResponse(type: "keychain_batch", code: "mac_locked", message: "Your Mac is locked; unlock it to continue.")
 			}
-			guard opKind == "read_data", let account = op["account"] as? String else {
-				return makeErrorResponse(type: "keychain_batch", code: "mac_locked", message: "Your Mac is locked; unlock it to continue.")
+		}
+
+		for op in operations {
+			guard let opKind = op["op"] as? String,
+				opKind == "read_data",
+				let account = op["account"] as? String
+			else {
+				return Self.makeErrorResponse(type: "keychain_batch", code: "mac_locked", message: "Your Mac is locked; unlock it to continue.")
 			}
 			guard let cached = tryLockedCacheGet(
 				homeObj: homeObj,
@@ -736,26 +911,50 @@ final class AgentService: @unchecked Sendable {
 				envClass: envClass,
 				generation: generation,
 				account: account,
-				windowId: nil,
-				state: state,
+				windowId: liveWindowId,
+				identity: identity,
 				nowMs: nowMs
 			) else {
-				return makeErrorResponse(type: "keychain_batch", code: "mac_locked", message: "Your Mac is locked; unlock it to continue.")
+				return Self.makeErrorResponse(type: "keychain_batch", code: "mac_locked", message: "Your Mac is locked; unlock it to continue.")
 			}
-			results.append([
+			let opAllowedClasses = allowedClassesForOperation(op, sensitiveEnvs: sensitiveEnvs, approvedClasses: requiredClasses)
+			guard let projectedResult = Self.projectReadDataIfNeeded(
+				account: account,
+				vaultId: vaultId,
+				secret: cached,
+				sensitiveEnvs: sensitiveEnvs,
+				opAllowedClasses: opAllowedClasses
+			) else {
+				return Self.makeErrorResponse(
+					type: "keychain_batch",
+					code: "operation_forbidden",
+					message: "Failed to project cross-environment secrets."
+				)
+			}
+			var copied = projectedResult.payload.copiedData()
+			defer { Self.wipeData(&copied) }
+			var entry: [String: Any] = [
 				"kind": "data",
-				"data": cached.copiedData().base64EncodedString(),
-			])
+				"data": copied.base64EncodedString(),
+			]
+			if projectedResult.projected {
+				entry["projected"] = true
+			}
+			if !projectedResult.tainted.isEmpty {
+				entry["cross_class_tainted_keys"] = projectedResult.tainted
+			}
+			results.append(entry)
 		}
+		_ = homeDigest
 		return ["type": "keychain_batch", "ok": true, "results": results]
 	}
 
-	// MARK: - Fire-and-forget Notices (§6.3)
+	// MARK: - Fire-and-forget Notices
 
-	private func handleNotice(_ root: [String: Any], state: PeerConnectionState) {
+	private func handleNotice(_ root: [String: Any], identity: AgentPeerIdentity) {
 		guard let noticeKind = root["notice"] as? String,
 			let homeObj = root["home"] as? [String: Any],
-			let vaultId = root["vaultId"] as? String
+			let vaultId = (root["vault_id"] as? String) ?? (root["vaultId"] as? String)
 		else {
 			return
 		}
@@ -765,7 +964,7 @@ final class AgentService: @unchecked Sendable {
 		let nowMs = Self.nowMs()
 
 		if noticeKind == "project_changed" {
-			let clearReq: [String: Any] = ["action": "clear_locked_screen_cache", "vaultId": vaultId]
+			let clearReq: [String: Any] = ["action": "clear_locked_screen_cache", "vault_id": vaultId]
 			if let data = try? JSONSerialization.data(withJSONObject: clearReq) {
 				_ = try? core.handleManage(json: data, nowMs: nowMs)
 			}
@@ -773,8 +972,8 @@ final class AgentService: @unchecked Sendable {
 		}
 
 		if noticeKind == "project_in_use" {
-			let protectionMeta = loadProtectionMetadata(brokerService: brokerService, sharedService: sharedService, vaultId: vaultId)
-			guard protectionMeta.isProtected else { return }
+			let projectMeta = loadProjectMetadata(brokerService: brokerService, sharedService: sharedService, vaultId: vaultId)
+			guard projectMeta.isProtected else { return }
 			// Only warm approval-Off items passively (approval-On items require a live window).
 			let valuesAttrs = try? keychain.readAttributes(group: AgentKeychainGroup.shared, service: sharedService, account: vaultId)
 			guard valuesAttrs?.access == .automatic else { return }
@@ -792,60 +991,101 @@ final class AgentService: @unchecked Sendable {
 					authContext: nil,
 					nonInteractive: true
 				) {
-					putLockedCache(
-						homeObj: homeObj,
-						vaultId: vaultId,
-						envClass: "development",
-						generation: protectionMeta.generation,
-						account: account,
-						windowId: nil,
-						approvalMode: "approval_off",
-						payload: read.data,
-						state: state,
-						nowMs: nowMs
-					)
+					for envClass in ["development", "production"] {
+						putLockedCache(
+							homeObj: homeObj,
+							vaultId: vaultId,
+							envClass: envClass,
+							generation: projectMeta.effectiveGeneration,
+							account: account,
+							windowId: nil,
+							approvalMode: "approval_off",
+							payload: read.data,
+							identity: identity,
+							nowMs: nowMs
+						)
+					}
 				}
 			}
-			updateIdleTransaction()
+			updateIdleTransaction(nowMs: nowMs)
 		}
 	}
 
 	// MARK: - Level-3 Sessions
 
-	private func handleOpenSession(_ root: [String: Any], state: PeerConnectionState) -> [String: Any] {
+	private func handleOpenSession(
+		_ root: [String: Any],
+		state: PeerConnectionState,
+		identity: AgentPeerIdentity
+	) -> [String: Any] {
 		guard let homeObj = root["home"] as? [String: Any],
 			let homeDigest = homeObj["homeDigest"] as? String,
 			let vaultId = root["vaultId"] as? String,
 			let environment = root["environment"] as? String
 		else {
-			return makeErrorResponse(type: "open_session", code: "scope_denied", message: "Malformed OpenSessionRequest.")
+			return Self.makeErrorResponse(type: "open_session", code: "scope_denied", message: "Malformed OpenSessionRequest.")
 		}
 		let credentialScope = homeObj["credentialScope"] as? String
 		let sharedService = AgentKeychainGroup.sharedService(credentialScope: credentialScope)
 		let brokerService = AgentKeychainGroup.brokerService(credentialScope: credentialScope)
 
-		let protectionMeta = loadProtectionMetadata(brokerService: brokerService, sharedService: sharedService, vaultId: vaultId)
-		let envClass = AgentBlobProjector.classifyEnvironment(environment, sensitiveEnvironments: protectionMeta.sensitiveEnvironments)
+		// Read authoritative protection & bindings metadata up front (non-interactive)
+		// so both approval window and session open use the exact same effective generation.
+		let projectMeta = loadProjectMetadata(brokerService: brokerService, sharedService: sharedService, vaultId: vaultId)
+		let envClass = AgentBlobProjector.classifyEnvironment(environment, sensitiveEnvironments: projectMeta.sensitiveEnvironments)
+
+		guard let bindingsDoc = projectMeta.bindingsDocument,
+			let bindingsList = bindingsDoc["bindings"] as? [[String: Any]]
+		else {
+			return Self.makeErrorResponse(type: "open_session", code: "credential_held", message: "No brokered bindings found for this project.")
+		}
+		let preloadEnabled = (bindingsDoc["preloadEnabled"] as? Bool) ?? true
 
 		// Decide approval requirement from the values item's attributes (never trusting credentials ACL alone).
-		let valuesAttrs = try? keychain.readAttributes(group: AgentKeychainGroup.shared, service: sharedService, account: vaultId)
+		let valuesAttrs: AgentKeychainAttributes?
+		do {
+			valuesAttrs = try keychain.readAttributes(group: AgentKeychainGroup.shared, service: sharedService, account: vaultId)
+		} catch {
+			return mapKeychainError(type: "open_session", error: error)
+		}
+		if valuesAttrs?.access == .contradictory {
+			return Self.makeErrorResponse(
+				type: "open_session",
+				code: "operation_forbidden",
+				message: "Values item has contradictory approval metadata; repair in LPM Vault."
+			)
+		}
 		let valuesRequireApproval = (valuesAttrs?.access == .requireApproval)
 
 		let nowMs = Self.nowMs()
 		var windowId: String?
 		if valuesRequireApproval {
+			let waiterId = UUID().uuidString
+			var registeredWaiter = false
 			let outcome = approvals.acquireWindow(
 				homeDigest: homeDigest,
 				credentialScope: credentialScope,
 				vaultId: vaultId,
-				projectLabel: vaultId,
-				desktopSessionId: state.identity.desktopSessionId,
+				projectLabel: projectMeta.projectLabel,
+				desktopSessionId: identity.desktopSessionId,
 				environmentClass: envClass,
-				appLabel: state.identity.appLabel,
-				agentQualifier: state.identity.agentQualifier,
-				currentGeneration: protectionMeta.generation,
-				nowMs: nowMs
+				environments: [environment],
+				appLabel: identity.appLabel,
+				agentQualifier: identity.agentQualifier,
+				currentGeneration: projectMeta.effectiveGeneration,
+				nowMs: nowMs,
+				waiterId: waiterId,
+				onWaiterRegistered: { id in
+					if state.registerWaiter(id) {
+						registeredWaiter = true
+					} else {
+						self.approvals.cancelWaiter(id)
+					}
+				}
 			)
+			if registeredWaiter {
+				state.unregisterWaiter(waiterId)
+			}
 			switch outcome {
 			case .approved(let wid):
 				windowId = wid
@@ -860,34 +1100,23 @@ final class AgentService: @unchecked Sendable {
 					],
 				]
 			case .cancelled:
-				return makeErrorResponse(type: "open_session", code: "approval_cancelled", message: "Env access approval was cancelled; no secrets were released.")
+				return Self.makeErrorResponse(type: "open_session", code: "approval_cancelled", message: "Env access approval was cancelled; no secrets were released.")
 			case .macLocked:
-				return makeErrorResponse(type: "open_session", code: "mac_locked", message: "Your Mac is locked; unlock it to continue.")
+				return Self.makeErrorResponse(type: "open_session", code: "mac_locked", message: "Your Mac is locked; unlock it to continue.")
 			case .unavailable(let detail):
-				return makeErrorResponse(type: "open_session", code: "approval_unavailable", message: detail)
+				return Self.makeErrorResponse(type: "open_session", code: "approval_unavailable", message: detail)
 			}
 		}
 
 		let authContext = windowId.flatMap { approvals.context(forWindowId: $0) }
+		let requestedBindingIds: Set<String>? = (root["bindingIds"] as? [String]).map(Set.init)
+		let neededBindingIds = Self.activeBindingIds(
+			in: bindingsList,
+			environment: environment,
+			requestedBindingIds: requestedBindingIds
+		)
 
-		// Read broker bindings and credentials from `.broker` group.
-		let bindingsAccount = AgentKeychainGroup.bindingsAccount(vaultId: vaultId)
 		let credentialsAccount = AgentKeychainGroup.credentialsAccount(vaultId: vaultId)
-		guard let bindingsRead = try? keychain.readItem(
-			group: AgentKeychainGroup.broker,
-			service: brokerService,
-			account: bindingsAccount,
-			authContext: nil,
-			nonInteractive: true
-		),
-			let bindingsDoc = try? JSONSerialization.jsonObject(with: bindingsRead.data.copiedData()) as? [String: Any],
-			let bindingsList = bindingsDoc["bindings"] as? [[String: Any]]
-		else {
-			return makeErrorResponse(type: "open_session", code: "credential_held", message: "No brokered bindings found for this project.")
-		}
-		let bindingsGeneration = (bindingsDoc["generation"] as? UInt64) ?? UInt64((bindingsDoc["generation"] as? Int) ?? 1)
-		let preloadEnabled = (bindingsDoc["preloadEnabled"] as? Bool) ?? true
-
 		let credentialsRead: (data: AgentSecretBytes, access: AgentKeychainAccessClass, mdat: String)?
 		do {
 			credentialsRead = try keychain.readItem(
@@ -895,77 +1124,39 @@ final class AgentService: @unchecked Sendable {
 				service: brokerService,
 				account: credentialsAccount,
 				authContext: authContext,
-				nonInteractive: !valuesRequireApproval
+				nonInteractive: !valuesRequireApproval || authContext == nil
 			)
 		} catch {
 			return mapKeychainError(type: "open_session", error: error)
 		}
 		guard let credentialsRead,
-			let credSecrets = decodeBrokerCredentialsMap(credentialsRead.data)
+			let credSecrets = Self.decodeBrokerCredentialsMap(
+				credentialsRead.data,
+				expectedVaultId: vaultId,
+				onlyBindingIds: neededBindingIds
+			)
 		else {
-			return makeErrorResponse(type: "open_session", code: "credential_held", message: "Brokered credentials for this project are missing or unreadable.")
+			return Self.makeErrorResponse(type: "open_session", code: "credential_held", message: "Brokered credentials for this project are missing or unreadable.")
 		}
 
-		let requestedBindingIds: Set<String>? = (root["bindingIds"] as? [String]).map(Set.init)
-		var blobs: [AgentSecretBytes] = []
-		var pgInputs: [[String: Any]] = []
-		var httpInputs: [[String: Any]] = []
-		var unixSocketBindings: [String: String] = [:]
-
-		for entry in bindingsList {
-			guard let envName = entry["environment"] as? String,
-				envName == environment,
-				let enabled = entry["enabled"] as? Bool,
-				enabled,
-				let bindingId = entry["bindingId"] as? String,
-				let envKey = entry["envKey"] as? String,
-				let kind = entry["kind"] as? String,
-				let secret = credSecrets[bindingId]
-			else {
-				continue
-			}
-			if let requestedBindingIds, !requestedBindingIds.contains(bindingId) {
-				continue
-			}
-			blobs.append(secret)
-			let blobIdx = blobs.count
-
-			if kind == "postgresql", let pgConfig = entry["postgresql"] as? [String: Any] {
-				if let socketPath = pgConfig["unixSocketPath"] as? String, !socketPath.isEmpty {
-					unixSocketBindings[bindingId] = socketPath
-				}
-				var item: [String: Any] = [
-					"bindingId": bindingId,
-					"envKey": envKey,
-					"binding": pgConfig,
-					"passwordBlob": blobIdx,
-				]
-				if let maxConn = entry["maxConnections"] { item["maxConnections"] = maxConn }
-				if let lifetime = entry["lifetimeSecs"] { item["lifetimeSecs"] = lifetime }
-				pgInputs.append(item)
-			} else if kind == "http", let httpConfig = entry["http"] as? [String: Any] {
-				var item: [String: Any] = [
-					"bindingId": bindingId,
-					"envKey": envKey,
-					"binding": httpConfig,
-					"secretBlob": blobIdx,
-				]
-				if let lifetime = entry["lifetimeSecs"] { item["lifetimeSecs"] = lifetime }
-				httpInputs.append(item)
-			}
-		}
+		let built = Self.buildCanonicalOpenSessionBindings(
+			bindingsList: bindingsList,
+			environment: environment,
+			requestedBindingIds: requestedBindingIds,
+			credSecrets: credSecrets
+		)
 
 		var requestWithoutType = root
 		requestWithoutType.removeValue(forKey: "type")
 		var metadataObj: [String: Any] = [
-			"desktopSessionId": state.identity.desktopSessionId,
-			"appLabel": state.identity.appLabel,
+			"desktopSessionId": identity.desktopSessionId,
+			"appLabel": identity.appLabel,
 			"approvalMode": valuesRequireApproval ? "require_window" : "approval_off",
-			"bindingsGeneration": bindingsGeneration,
-			"sensitiveEnvironments": Array(protectionMeta.sensitiveEnvironments).sorted(),
+			"bindingsGeneration": projectMeta.effectiveGeneration,
+			"sensitiveEnvironments": Array(projectMeta.sensitiveEnvironments).sorted(),
 			"preloadEnabled": preloadEnabled,
 		]
-		if let qualifier = state.identity.agentQualifier {
+		if let qualifier = identity.agentQualifier {
 			metadataObj["agentQualifier"] = qualifier
 		}
 		if let windowId {
@@ -975,13 +1166,13 @@ final class AgentService: @unchecked Sendable {
 		let openInputObj: [String: Any] = [
 			"request": requestWithoutType,
 			"metadata": metadataObj,
-			"pgBindings": pgInputs,
-			"httpBindings": httpInputs,
+			"pgBindings": built.pgInputs,
+			"httpBindings": built.httpInputs,
 		]
 		guard let openInputJSON = try? JSONSerialization.data(withJSONObject: openInputObj) else {
-			return makeErrorResponse(type: "open_session", code: "helper_incompatible", message: "Failed to encode OpenSession frame.")
+			return Self.makeErrorResponse(type: "open_session", code: "helper_incompatible", message: "Failed to encode OpenSession frame.")
 		}
-		let inputFrame = AgentLPMFFrame.encode(json: openInputJSON, blobs: blobs)
+		let inputFrame = AgentLPMFFrame.encode(json: openInputJSON, blobs: built.blobs)
 
 		let decodedOutput: AgentLPMFFrame.Decoded
 		do {
@@ -990,9 +1181,9 @@ final class AgentService: @unchecked Sendable {
 			if let errObj = try? JSONSerialization.jsonObject(with: errData) as? [String: Any] {
 				return ["type": "open_session", "ok": false, "error": errObj]
 			}
-			return makeErrorResponse(type: "open_session", code: "scope_denied", message: "Session open refused.")
+			return Self.makeErrorResponse(type: "open_session", code: "scope_denied", message: "Session open refused.")
 		} catch {
-			return makeErrorResponse(type: "open_session", code: "relay_unavailable", message: "Agent core failed to prepare session.")
+			return Self.makeErrorResponse(type: "open_session", code: "relay_unavailable", message: "Agent core failed to prepare session.")
 		}
 
 		guard let outJSON = try? JSONSerialization.jsonObject(with: decodedOutput.json) as? [String: Any],
@@ -1001,7 +1192,7 @@ final class AgentService: @unchecked Sendable {
 			let relayFrameBlobIdx = outJSON["relayGrantFrameBlob"] as? Int,
 			let relayGrantFrame = decodedOutput.blob(at: relayFrameBlobIdx)
 		else {
-			return makeErrorResponse(type: "open_session", code: "relay_unavailable", message: "Malformed OpenSession output from Agent core.")
+			return Self.makeErrorResponse(type: "open_session", code: "relay_unavailable", message: "Malformed OpenSession output from Agent core.")
 		}
 
 		// Extract ports to bind Agent-owned loopback listeners before pushing grant to Relay.
@@ -1022,11 +1213,11 @@ final class AgentService: @unchecked Sendable {
 				pgPorts: pgPorts,
 				httpPort: httpPort,
 				allowResumeReusePorts: resumePortsSet,
-				unixSocketBindings: unixSocketBindings
+				unixSocketBindings: built.unixSocketBindings
 			)
 		} catch {
 			_ = try? core.abortFailedOpen(sessionId: sessionId)
-			return makeErrorResponse(type: "open_session", code: "ports_exhausted", message: "Failed to bind local broker listener port.")
+			return Self.makeErrorResponse(type: "open_session", code: "ports_exhausted", message: "Failed to bind local broker listener port.")
 		}
 
 		// Push verbatim LPMF grant + Agent-owned listener FDs to the sandboxed Relay.
@@ -1038,11 +1229,11 @@ final class AgentService: @unchecked Sendable {
 			if let errObj = try? JSONSerialization.jsonObject(with: errData) as? [String: Any] {
 				return ["type": "open_session", "ok": false, "error": errObj]
 			}
-			return makeErrorResponse(type: "open_session", code: "relay_unavailable", message: "Relay refused session grant.")
+			return Self.makeErrorResponse(type: "open_session", code: "relay_unavailable", message: "Relay refused session grant.")
 		} catch {
 			listeners.releaseSession(sessionId)
 			_ = try? core.abortFailedOpen(sessionId: sessionId)
-			return makeErrorResponse(type: "open_session", code: "relay_unavailable", message: "LPM Vault Relay is unavailable; retry or open LPM Vault.")
+			return Self.makeErrorResponse(type: "open_session", code: "relay_unavailable", message: "LPM Vault Relay is unavailable; retry or open LPM Vault.")
 		}
 
 		// Materialize CLI OpenedSession JSON by resolving 1-based blob indices.
@@ -1050,11 +1241,11 @@ final class AgentService: @unchecked Sendable {
 			listeners.releaseSession(sessionId)
 			_ = try? relayClient.revokeSession(requestJSON: Data("{\"sessionId\":\"\(sessionId)\",\"runEndChecks\":false,\"cancelQueries\":false}".utf8))
 			_ = try? core.abortFailedOpen(sessionId: sessionId)
-			return makeErrorResponse(type: "open_session", code: "relay_unavailable", message: "Failed to assemble opened session response.")
+			return Self.makeErrorResponse(type: "open_session", code: "relay_unavailable", message: "Failed to assemble opened session response.")
 		}
 
 		persistStateIfChanged()
-		updateIdleTransaction()
+		updateIdleTransaction(nowMs: nowMs)
 		return [
 			"type": "open_session",
 			"ok": true,
@@ -1069,7 +1260,7 @@ final class AgentService: @unchecked Sendable {
 			let respData = try? core.renewSession(json: data, nowMs: Self.nowMs()),
 			var resp = try? JSONSerialization.jsonObject(with: respData) as? [String: Any]
 		else {
-			return makeErrorResponse(type: "renew_session", code: "session_not_found", message: "Failed to renew session.")
+			return Self.makeErrorResponse(type: "renew_session", code: "session_not_found", message: "Failed to renew session.")
 		}
 		resp["type"] = "renew_session"
 		return resp
@@ -1078,12 +1269,13 @@ final class AgentService: @unchecked Sendable {
 	private func handleCloseSession(_ root: [String: Any]) -> [String: Any] {
 		var body = root
 		body.removeValue(forKey: "type")
+		let nowMs = Self.nowMs()
 		guard let data = try? JSONSerialization.data(withJSONObject: body),
-			let respData = try? core.closeSession(json: data, nowMs: Self.nowMs()),
+			let respData = try? core.closeSession(json: data, nowMs: nowMs),
 			let parsed = try? JSONSerialization.jsonObject(with: respData) as? [String: Any],
 			var resp = parsed["response"] as? [String: Any]
 		else {
-			return makeErrorResponse(type: "close_session", code: "session_not_found", message: "Failed to close session.")
+			return Self.makeErrorResponse(type: "close_session", code: "session_not_found", message: "Failed to close session.")
 		}
 		if let relayRevoke = parsed["relayRevoke"] as? [String: Any],
 			let sid = relayRevoke["sessionId"] as? String
@@ -1094,7 +1286,7 @@ final class AgentService: @unchecked Sendable {
 			listeners.releaseSession(sid)
 		}
 		persistStateIfChanged()
-		updateIdleTransaction()
+		updateIdleTransaction(nowMs: nowMs)
 		resp["type"] = "close_session"
 		return resp
 	}
@@ -1106,7 +1298,7 @@ final class AgentService: @unchecked Sendable {
 			let respData = try? core.sessionStatus(json: data, nowMs: Self.nowMs()),
 			var resp = try? JSONSerialization.jsonObject(with: respData) as? [String: Any]
 		else {
-			return makeErrorResponse(type: "session_status", code: "session_not_found", message: "Failed to query session status.")
+			return Self.makeErrorResponse(type: "session_status", code: "session_not_found", message: "Failed to query session status.")
 		}
 		resp["type"] = "session_status"
 		return resp
@@ -1119,7 +1311,7 @@ final class AgentService: @unchecked Sendable {
 			let respData = try? relayClient.cancelQueries(requestJSON: data),
 			var resp = try? JSONSerialization.jsonObject(with: respData) as? [String: Any]
 		else {
-			return makeErrorResponse(type: "cancel_session_queries", code: "relay_unavailable", message: "Relay unavailable for query cancellation.")
+			return Self.makeErrorResponse(type: "cancel_session_queries", code: "relay_unavailable", message: "Relay unavailable for query cancellation.")
 		}
 		resp.removeValue(forKey: "abiVersion")
 		resp["type"] = "cancel_session_queries"
@@ -1133,7 +1325,7 @@ final class AgentService: @unchecked Sendable {
 			let respData = try? core.querySessionLog(json: data),
 			var resp = try? JSONSerialization.jsonObject(with: respData) as? [String: Any]
 		else {
-			return makeErrorResponse(type: "session_log", code: "scope_denied", message: "Invalid session log query (homeDigest is required).")
+			return Self.makeErrorResponse(type: "session_log", code: "scope_denied", message: "Invalid session log query (homeDigest is required).")
 		}
 		resp["type"] = "session_log"
 		return resp
@@ -1160,9 +1352,11 @@ final class AgentService: @unchecked Sendable {
 		}
 		pollRelayEvents(nowMs: nowMs)
 		persistStateIfChanged()
-		checkSecurityAlertsForNotifications(nowMs: nowMs)
-		updateIdleTransaction()
-		checkIdleExit(nowMs: nowMs)
+		let snapshot = fetchStateSnapshot(nowMs: nowMs)
+		pruneStaleApprovalContexts(snapshot: snapshot)
+		checkSecurityAlertsForNotifications(snapshot: snapshot)
+		updateIdleTransaction(snapshot: snapshot)
+		checkIdleExit(snapshot: snapshot)
 	}
 
 	private func handleSystemLifecycleEvent(_ event: AgentSystemLifecycleEvent) {
@@ -1174,15 +1368,17 @@ final class AgentService: @unchecked Sendable {
 		}
 		if event == .systemWillSleep || event == .fastUserSwitchedOut || event == .sessionLoggingOut {
 			approvals.invalidateAllWindows()
+		} else {
+			pruneStaleApprovalContexts(nowMs: nowMs)
 		}
 		if event == .sessionLoggingOut {
 			_ = try? relayClient.revokeAll()
 			listeners.closeAll()
-			persistStateIfChanged()
+			persistStateIfChanged(sync: true)
 			Darwin._exit(0)
 		}
 		persistStateIfChanged()
-		updateIdleTransaction()
+		updateIdleTransaction(nowMs: nowMs)
 	}
 
 	private func regrantSessionsAfterRelayRestart() {
@@ -1253,34 +1449,85 @@ final class AgentService: @unchecked Sendable {
 		}
 	}
 
-	private func persistStateIfChanged() {
-		guard let exported = try? core.exportPersistentState() else { return }
-		let changed = stateLock.withLock { () -> Bool in
-			if lastPersistedState == exported { return false }
-			lastPersistedState = exported
-			return true
+	private func persistStateIfChanged(sync: Bool = false) {
+		let work: @Sendable () -> Void = { [weak self] in
+			guard let self, let exported = try? self.core.exportPersistentState() else { return }
+			let alreadyPersisted = self.stateLock.withLock { self.lastPersistedState == exported }
+			guard !alreadyPersisted else { return }
+			let secret = AgentSecretBytes(copying: exported)
+			do {
+				_ = try self.keychain.writeItem(
+					group: AgentKeychainGroup.broker,
+					service: AgentKeychainGroup.brokerBaseService,
+					account: AgentKeychainGroup.persistentStateAccount,
+					secret: secret,
+					accessIntent: .automatic,
+					authContext: nil,
+					addOnly: false
+				)
+				self.stateLock.withLock {
+					self.lastPersistedState = exported
+				}
+			} catch {
+				// Leave `lastPersistedState` untouched so the next tick retries.
+			}
 		}
-		guard changed else { return }
-		let secret = AgentSecretBytes(copying: exported)
-		_ = try? keychain.writeItem(
-			group: AgentKeychainGroup.broker,
-			service: AgentKeychainGroup.brokerBaseService,
-			account: AgentKeychainGroup.persistentStateAccount,
-			secret: secret,
-			accessIntent: .automatic,
-			authContext: nil,
-			addOnly: false
-		)
+		if sync {
+			persistQueue.sync(execute: work)
+		} else {
+			persistQueue.async(execute: work)
+		}
 	}
 
-	private func checkSecurityAlertsForNotifications(nowMs: UInt64) {
+	private func fetchStateSnapshot(nowMs: UInt64) -> [String: Any]? {
+		guard let snapData = try? core.stateSnapshot(nowMs: nowMs) else { return nil }
+		return try? JSONSerialization.jsonObject(with: snapData) as? [String: Any]
+	}
+
+	private func pruneStaleApprovalContexts(nowMs: UInt64) {
+		pruneStaleApprovalContexts(snapshot: fetchStateSnapshot(nowMs: nowMs))
+	}
+
+	private func pruneStaleApprovalContexts(snapshot: [String: Any]?) {
+		guard let snapshot else { return }
+		let windows = (snapshot["windows"] as? [[String: Any]]) ?? []
+		let liveIds = Set(windows.compactMap { $0["windowId"] as? String })
+		approvals.retainOnlyWindows(liveIds)
+	}
+
+	private func findMatchingLiveWindowId(
+		vaultId: String,
+		envClass: String,
+		identity: AgentPeerIdentity,
+		nowMs: UInt64
+	) -> String? {
+		guard let snap = fetchStateSnapshot(nowMs: nowMs),
+			let windows = snap["windows"] as? [[String: Any]]
+		else {
+			return nil
+		}
+		for win in windows {
+			guard (win["vaultId"] as? String) == vaultId,
+				(win["environmentClass"] as? String) == envClass,
+				(win["appLabel"] as? String) == identity.appLabel,
+				(win["agentQualifier"] as? String) == identity.agentQualifier,
+				let wid = win["windowId"] as? String
+			else {
+				continue
+			}
+			return wid
+		}
+		return nil
+	}
+
+	private func checkSecurityAlertsForNotifications(snapshot: [String: Any]?) {
 		guard Bundle.main.bundleURL.pathExtension == "app",
-			let snapData = try? core.stateSnapshot(nowMs: nowMs),
-			let snap = try? JSONSerialization.jsonObject(with: snapData) as? [String: Any],
-			let alerts = snap["alerts"] as? [[String: Any]]
+			let alerts = snapshot?["alerts"] as? [[String: Any]],
+			!alerts.isEmpty
 		else {
 			return
 		}
+		var pending: [(String, String)] = []
 		for alert in alerts {
 			guard let alertId = alert["alertId"] as? String,
 				let acknowledged = alert["acknowledged"] as? Bool,
@@ -1290,19 +1537,34 @@ final class AgentService: @unchecked Sendable {
 				continue
 			}
 			let isNew = stateLock.withLock { seenAlertIds.insert(alertId).inserted }
-			guard isNew else { continue }
-			let content = UNMutableNotificationContent()
-			content.title = "LPM Vault Agent Security Alert"
-			content.body = summary
-			content.sound = .default
-			let request = UNNotificationRequest(identifier: "lpm-alert-\(alertId)", content: content, trigger: nil)
-			UNUserNotificationCenter.current().add(request)
+			if isNew {
+				pending.append((alertId, summary))
+			}
+		}
+		guard !pending.isEmpty else { return }
+		let notifications = pending
+		UNUserNotificationCenter.current().getNotificationSettings { settings in
+			guard settings.authorizationStatus == .authorized || settings.authorizationStatus == .provisional else {
+				return
+			}
+			let center = UNUserNotificationCenter.current()
+			for (alertId, summary) in notifications {
+				let content = UNMutableNotificationContent()
+				content.title = "LPM Vault Agent Security Alert"
+				content.body = summary
+				content.sound = .default
+				let request = UNNotificationRequest(identifier: "lpm-alert-\(alertId)", content: content, trigger: nil)
+				center.add(request)
+			}
 		}
 	}
 
-	private func updateIdleTransaction() {
-		let nowMs = Self.nowMs()
-		let keepAlive = hasActiveState(nowMs: nowMs)
+	private func updateIdleTransaction(nowMs: UInt64) {
+		updateIdleTransaction(snapshot: fetchStateSnapshot(nowMs: nowMs))
+	}
+
+	private func updateIdleTransaction(snapshot: [String: Any]?) {
+		let keepAlive = Self.hasActiveState(snapshot: snapshot)
 		let action: Int = stateLock.withLock {
 			if keepAlive && !transactionHeld {
 				transactionHeld = true
@@ -1320,26 +1582,22 @@ final class AgentService: @unchecked Sendable {
 		}
 	}
 
-	private func checkIdleExit(nowMs: UInt64) {
+	private func checkIdleExit(snapshot: [String: Any]?) {
 		let (connections, idleSeconds) = stateLock.withLock {
 			(activeConnectionCount, Date().timeIntervalSince(lastActivityAt))
 		}
 		guard connections == 0,
 			idleSeconds >= Self.idleExitTimeoutSeconds,
-			!hasActiveState(nowMs: nowMs)
+			!Self.hasActiveState(snapshot: snapshot)
 		else {
 			return
 		}
-		persistStateIfChanged()
+		persistStateIfChanged(sync: true)
 		Darwin._exit(0)
 	}
 
-	private func hasActiveState(nowMs: UInt64) -> Bool {
-		guard let data = try? core.stateSnapshot(nowMs: nowMs),
-			let snap = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
-		else {
-			return false
-		}
+	private static func hasActiveState(snapshot: [String: Any]?) -> Bool {
+		guard let snap = snapshot else { return false }
 		let windows = (snap["windows"] as? [Any])?.count ?? 0
 		let sessions = (snap["sessions"] as? [Any])?.count ?? 0
 		let lockedCacheProjects = (snap["lockedCacheProjects"] as? Int) ?? 0
@@ -1354,64 +1612,279 @@ final class AgentService: @unchecked Sendable {
 
 	// MARK: - Helpers
 
-	private struct ProtectionMetadata {
+	private struct ProjectMetadata {
 		let isProtected: Bool
-		let generation: UInt64
+		let protectionGeneration: UInt64
+		let bindingsGeneration: UInt64
+		let effectiveGeneration: UInt64
+		let projectLabel: String
 		let sensitiveEnvironments: Set<String>
+		let bindingsDocument: [String: Any]?
 	}
 
-	private func loadProtectionMetadata(
+	private func loadProjectMetadata(
 		brokerService: String,
 		sharedService: String,
 		vaultId: String
-	) -> ProtectionMetadata {
-		let brokerRead = try? keychain.readItem(
+	) -> ProjectMetadata {
+		let brokerProt = try? keychain.readItem(
 			group: AgentKeychainGroup.broker,
 			service: brokerService,
 			account: AgentKeychainGroup.protectionAccount(vaultId: vaultId),
 			authContext: nil,
 			nonInteractive: true
 		)
-		let sharedRead = brokerRead ?? (try? keychain.readItem(
+		let protRead = brokerProt ?? (try? keychain.readItem(
 			group: AgentKeychainGroup.shared,
 			service: sharedService,
 			account: AgentKeychainGroup.sharedRecordAccount(kind: "protection", vaultId: vaultId),
 			authContext: nil,
 			nonInteractive: true
 		))
-		guard let data = sharedRead?.data.copiedData(),
+		var isProtected = false
+		var protGen: UInt64 = 0
+		var sensitive = Set<String>()
+		if let data = protRead?.data.copiedData(),
 			let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
-		else {
-			return ProtectionMetadata(isProtected: false, generation: 0, sensitiveEnvironments: [])
+		{
+			isProtected = true
+			protGen = Self.jsonUInt64(obj["generation"]) ?? 0
+			sensitive = Set((obj["sensitiveEnvironments"] as? [String]) ?? [])
 		}
-		let gen = (obj["generation"] as? UInt64) ?? UInt64((obj["generation"] as? Int) ?? 0)
-		let sensitive = Set((obj["sensitiveEnvironments"] as? [String]) ?? [])
-		return ProtectionMetadata(isProtected: true, generation: gen, sensitiveEnvironments: sensitive)
+
+		var bindingsDoc: [String: Any]?
+		var bindingsGen: UInt64 = 0
+		var projectLabel = vaultId
+		if let bindingsRead = try? keychain.readItem(
+			group: AgentKeychainGroup.broker,
+			service: brokerService,
+			account: AgentKeychainGroup.bindingsAccount(vaultId: vaultId),
+			authContext: nil,
+			nonInteractive: true
+		),
+			let parsed = try? JSONSerialization.jsonObject(with: bindingsRead.data.copiedData()) as? [String: Any]
+		{
+			bindingsDoc = parsed
+			bindingsGen = Self.jsonUInt64(parsed["generation"]) ?? 1
+			if let label = parsed["projectLabel"] as? String, !label.isEmpty {
+				projectLabel = label
+			}
+		}
+
+		let effective = protGen <= UInt64.max - bindingsGen ? (protGen + bindingsGen) : UInt64.max
+		return ProjectMetadata(
+			isProtected: isProtected,
+			protectionGeneration: protGen,
+			bindingsGeneration: bindingsGen,
+			effectiveGeneration: effective,
+			projectLabel: projectLabel,
+			sensitiveEnvironments: sensitive,
+			bindingsDocument: bindingsDoc
+		)
+	}
+
+	private static func jsonUInt64(_ raw: Any?) -> UInt64? {
+		if let u = raw as? UInt64 { return u }
+		if let i = raw as? Int, i >= 0 { return UInt64(i) }
+		if let n = raw as? NSNumber { return n.uint64Value }
+		return nil
+	}
+
+	private func validateBatchWithCore(
+		batchWithoutType: [String: Any],
+		vaultId: String,
+		valuesRequireApproval: Bool,
+		allowedStageAccounts: [String],
+		existingMarker: [String: Any],
+		nowMs: UInt64
+	) -> [String: Any]? {
+		let scopeCtx: [String: Any] = [
+			"vaultId": vaultId,
+			"valuesRequireApproval": valuesRequireApproval,
+			"allowedStageAccounts": allowedStageAccounts,
+			"existingMarker": existingMarker,
+		]
+		let validateObj: [String: Any] = ["request": batchWithoutType, "scope": scopeCtx]
+		guard let validateData = try? JSONSerialization.data(withJSONObject: validateObj),
+			validateData.count <= Self.maxWirePayloadBytes,
+			let valRespData = try? core.validateBatch(json: validateData, nowMs: nowMs),
+			let valResp = try? JSONSerialization.jsonObject(with: valRespData) as? [String: Any]
+		else {
+			return nil
+		}
+		return valResp
+	}
+
+	static func encodeExistingMarkerState(_ result: Result<AgentSecretBytes?, AgentKeychainError>) -> [String: Any] {
+		switch result {
+		case .success(let secret):
+			guard let secret else {
+				return ["state": "absent"]
+			}
+			let data = secret.copiedData()
+			return ["state": "present", "bytes": [UInt8](data)]
+		case .failure:
+			return ["state": "unknown"]
+		}
 	}
 
 	private func loadExistingMarkerContext(sharedService: String, vaultId: String) -> [String: Any] {
 		let markerAccount = AgentKeychainGroup.sharedMarkerAccount(vaultId: vaultId)
-		guard let read = try? keychain.readItem(
-			group: AgentKeychainGroup.shared,
-			service: sharedService,
-			account: markerAccount,
-			authContext: nil,
-			nonInteractive: true
-		) else {
-			return ["status": "absent"]
+		do {
+			let read = try keychain.readItem(
+				group: AgentKeychainGroup.shared,
+				service: sharedService,
+				account: markerAccount,
+				authContext: nil,
+				nonInteractive: true
+			)
+			return Self.encodeExistingMarkerState(.success(read?.data))
+		} catch {
+			return Self.encodeExistingMarkerState(.failure(error))
 		}
-		guard let obj = try? JSONSerialization.jsonObject(with: read.data.copiedData()) as? [String: Any],
-			let features = obj["features"] as? [String: [String: Any]]
+	}
+
+	private enum StageAccountResolution {
+		case allowed([String])
+		case error([String: Any])
+	}
+
+	private func deriveAllowedStageAccounts(
+		sharedService: String,
+		vaultId: String,
+		operations: [[String: Any]]
+	) -> StageAccountResolution {
+		let touchesTx = operations.contains { op in
+			guard let acct = op["account"] as? String else { return false }
+			return acct == AgentKeychainGroup.transactionMarkerAccount
+				|| acct.hasPrefix(AgentKeychainGroup.transactionStagePrefix)
+		}
+
+		let storedJournal: AgentSecretBytes?
+		do {
+			storedJournal = try keychain.readItem(
+				group: AgentKeychainGroup.shared,
+				service: sharedService,
+				account: AgentKeychainGroup.transactionMarkerAccount,
+				authContext: nil,
+				nonInteractive: true
+			)?.data
+		} catch {
+			if touchesTx {
+				return .error(mapKeychainError(type: "keychain_batch", error: error))
+			}
+			return .allowed([])
+		}
+
+		if let storedJournal {
+			switch Self.extractJournalStageAccounts(journalData: storedJournal.copiedData(), vaultId: vaultId) {
+			case .success(let stages):
+				return .allowed(stages)
+			case .failure(let err):
+				if touchesTx {
+					return .error(Self.makeErrorResponse(type: "keychain_batch", code: err.code, message: err.message))
+				}
+				return .allowed([])
+			}
+		}
+
+		// When no journal exists yet, allow stage accounts declared by a journal
+		// being written in the same batch after verifying every target belongs to this vault.
+		var stages: [String] = []
+		for op in operations {
+			guard let opKind = op["op"] as? String,
+				(opKind == "add" || opKind == "update"),
+				(op["account"] as? String) == AgentKeychainGroup.transactionMarkerAccount,
+				let b64 = op["data"] as? String,
+				let data = Data(base64Encoded: b64)
+			else {
+				continue
+			}
+			switch Self.extractJournalStageAccounts(journalData: data, vaultId: vaultId) {
+			case .success(let declared):
+				stages.append(contentsOf: declared)
+			case .failure(let err):
+				return .error(Self.makeErrorResponse(type: "keychain_batch", code: err.code, message: err.message))
+			}
+		}
+		return .allowed(stages)
+	}
+
+	struct JournalValidationError: Error, Equatable {
+		let code: String
+		let message: String
+	}
+
+	static func extractJournalStageAccounts(
+		journalData: Data,
+		vaultId: String
+	) -> Result<[String], JournalValidationError> {
+		guard let obj = try? JSONSerialization.jsonObject(with: journalData) as? [String: Any],
+			let ops = obj["operations"] as? [[String: Any]]
 		else {
-			return ["status": "corrupted"]
+			return .failure(JournalValidationError(code: "operation_forbidden", message: "Stored transaction journal is unreadable."))
 		}
-		let hasProtected = features["protected"] != nil
-		let hasBrokered = features["brokered"] != nil
-		return [
-			"status": "parsed",
-			"hasProtected": hasProtected,
-			"hasBrokered": hasBrokered,
-		]
+		let expectedMarker = AgentKeychainGroup.sharedMarkerAccount(vaultId: vaultId)
+		let b64Vault = AgentKeychainGroup.base64UrlVaultId(vaultId)
+		var stages: [String] = []
+		for op in ops {
+			let target = (op["target_account"] as? String) ?? (op["targetAccount"] as? String) ?? ""
+			let belongsToVault: Bool = {
+				if target == vaultId || target == expectedMarker { return true }
+				if target.hasPrefix(AgentKeychainGroup.companionRecordPrefix) {
+					let rest = target.dropFirst(AgentKeychainGroup.companionRecordPrefix.count)
+					let parts = rest.split(separator: ":", omittingEmptySubsequences: false)
+					return parts.count >= 2 && String(parts[1]) == b64Vault
+				}
+				return false
+			}()
+			guard belongsToVault else {
+				return .failure(JournalValidationError(code: "scope_denied", message: "Open transaction journal belongs to a different vault."))
+			}
+			if let staged = (op["staged_account"] as? String) ?? (op["stagedAccount"] as? String), !staged.isEmpty {
+				stages.append(staged)
+			}
+		}
+		return .success(stages)
+	}
+
+	private struct ProjectedReadData {
+		let payload: AgentSecretBytes
+		let projected: Bool
+		let tainted: [[String]]
+	}
+
+	private static func projectReadDataIfNeeded(
+		account: String,
+		vaultId: String,
+		secret: AgentSecretBytes,
+		sensitiveEnvs: Set<String>,
+		opAllowedClasses: Set<String>
+	) -> ProjectedReadData? {
+		if account == vaultId, opAllowedClasses.count < 2 {
+			guard let proj = AgentBlobProjector.projectValuesBlob(
+				raw: secret,
+				sensitiveEnvironments: sensitiveEnvs,
+				allowedClasses: opAllowedClasses
+			) else {
+				return nil
+			}
+			return ProjectedReadData(payload: proj.data, projected: proj.projected, tainted: proj.crossClassTaintedKeys)
+		}
+		if account == AgentKeychainGroup.sharedRecordAccount(kind: "overrides", vaultId: vaultId),
+			opAllowedClasses.count < 2
+		{
+			guard let proj = AgentBlobProjector.projectOverridesRecord(
+				expectedVaultId: vaultId,
+				raw: secret,
+				sensitiveEnvironments: sensitiveEnvs,
+				allowedClasses: opAllowedClasses
+			) else {
+				return nil
+			}
+			return ProjectedReadData(payload: proj.data, projected: proj.projected, tainted: [])
+		}
+		return ProjectedReadData(payload: secret, projected: false, tainted: [])
 	}
 
 	private func allowedClassesForOperation(
@@ -1449,19 +1922,134 @@ final class AgentService: @unchecked Sendable {
 		return set
 	}
 
-	private func decodeBrokerCredentialsMap(_ raw: AgentSecretBytes) -> [String: AgentSecretBytes]? {
-		let data = raw.copiedData()
+	static func activeBindingIds(
+		in bindingsList: [[String: Any]],
+		environment: String,
+		requestedBindingIds: Set<String>?
+	) -> Set<String> {
+		var needed = Set<String>()
+		for entry in bindingsList {
+			guard let envName = entry["environment"] as? String,
+				envName == environment,
+				let stateObj = entry["state"] as? [String: Any],
+				(stateObj["status"] as? String) == "active",
+				let bindingId = entry["id"] as? String
+			else {
+				continue
+			}
+			if let requestedBindingIds, !requestedBindingIds.contains(bindingId) {
+				continue
+			}
+			needed.insert(bindingId)
+		}
+		return needed
+	}
+
+	struct CanonicalSessionBindings {
+		let blobs: [AgentSecretBytes]
+		let pgInputs: [[String: Any]]
+		let httpInputs: [[String: Any]]
+		let unixSocketBindings: [String: String]
+	}
+
+	/// Maps canonical `ProjectBindingsRecord.bindings` entries (`id`, `key`,
+	/// `state: {status: "active"}`, `policy: {maxConnections, maxLifetimeSecs}`,
+	/// `spec: {kind: "postgresql"|"http", ...}`) into the `OpenSessionFrameInput`
+	/// arrays expected by `LPMAgentCore`.
+	static func buildCanonicalOpenSessionBindings(
+		bindingsList: [[String: Any]],
+		environment: String,
+		requestedBindingIds: Set<String>?,
+		credSecrets: [String: AgentSecretBytes]
+	) -> CanonicalSessionBindings {
+		var blobs: [AgentSecretBytes] = []
+		var pgInputs: [[String: Any]] = []
+		var httpInputs: [[String: Any]] = []
+		var unixSocketBindings: [String: String] = [:]
+
+		for entry in bindingsList {
+			guard let envName = entry["environment"] as? String,
+				envName == environment,
+				let stateObj = entry["state"] as? [String: Any],
+				(stateObj["status"] as? String) == "active",
+				let bindingId = entry["id"] as? String,
+				let envKey = entry["key"] as? String,
+				var spec = entry["spec"] as? [String: Any],
+				let kind = spec.removeValue(forKey: "kind") as? String,
+				let secret = credSecrets[bindingId]
+			else {
+				continue
+			}
+			if let requestedBindingIds, !requestedBindingIds.contains(bindingId) {
+				continue
+			}
+			blobs.append(secret)
+			let blobIdx = blobs.count
+			let policy = entry["policy"] as? [String: Any]
+
+			if kind == "postgresql" {
+				if let socketPath = spec["unixSocketPath"] as? String, !socketPath.isEmpty {
+					unixSocketBindings[bindingId] = socketPath
+				}
+				var item: [String: Any] = [
+					"bindingId": bindingId,
+					"envKey": envKey,
+					"binding": spec,
+					"passwordBlob": blobIdx,
+				]
+				if let maxConn = policy?["maxConnections"] { item["maxConnections"] = maxConn }
+				if let lifetime = policy?["maxLifetimeSecs"] { item["lifetimeSecs"] = lifetime }
+				pgInputs.append(item)
+			} else if kind == "http" {
+				var item: [String: Any] = [
+					"bindingId": bindingId,
+					"envKey": envKey,
+					"binding": spec,
+					"secretBlob": blobIdx,
+				]
+				if let lifetime = policy?["maxLifetimeSecs"] { item["lifetimeSecs"] = lifetime }
+				httpInputs.append(item)
+			}
+		}
+
+		return CanonicalSessionBindings(
+			blobs: blobs,
+			pgInputs: pgInputs,
+			httpInputs: httpInputs,
+			unixSocketBindings: unixSocketBindings
+		)
+	}
+
+	static func decodeBrokerCredentialsMap(
+		_ raw: AgentSecretBytes,
+		expectedVaultId: String? = nil,
+		onlyBindingIds: Set<String>? = nil
+	) -> [String: AgentSecretBytes]? {
+		var data = raw.copiedData()
+		defer { Self.wipeData(&data) }
 		guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+			return nil
+		}
+		if let expectedVaultId, let recordVaultId = obj["vaultId"] as? String, recordVaultId != expectedVaultId {
 			return nil
 		}
 		let map = (obj["credentials"] as? [String: String]) ?? (obj as? [String: String])
 		guard let map else { return nil }
 		var result: [String: AgentSecretBytes] = [:]
 		for (bindingId, b64) in map {
-			guard let bytes = Data(base64Encoded: b64) else { return nil }
+			if let onlyBindingIds, !onlyBindingIds.contains(bindingId) {
+				continue
+			}
+			guard var bytes = Data(base64Encoded: b64) else { return nil }
+			defer { Self.wipeData(&bytes) }
 			result[bindingId] = AgentSecretBytes(copying: bytes)
 		}
 		return result
+	}
+
+	private static func wipeData(_ data: inout Data) {
+		guard !data.isEmpty else { return }
+		data.resetBytes(in: 0..<data.count)
 	}
 
 	private func materializeOpenedSession(
@@ -1474,18 +2062,19 @@ final class AgentService: @unchecked Sendable {
 			for pg in pgFramed {
 				guard let tokIdx = pg["sessionTokenBlob"] as? Int,
 					let tokBlob = decoded.blob(at: tokIdx),
-					let token = String(data: tokBlob.copiedData(), encoding: .utf8),
 					let envBlobMap = pg["standinEnvBlobs"] as? [String: Int]
 				else {
 					return nil
 				}
+				var tokData = tokBlob.copiedData()
+				defer { Self.wipeData(&tokData) }
+				guard let token = String(data: tokData, encoding: .utf8) else { return nil }
 				var envMap: [String: String] = [:]
 				for (k, idx) in envBlobMap {
-					guard let blob = decoded.blob(at: idx),
-						let val = String(data: blob.copiedData(), encoding: .utf8)
-					else {
-						return nil
-					}
+					guard let blob = decoded.blob(at: idx) else { return nil }
+					var valData = blob.copiedData()
+					defer { Self.wipeData(&valData) }
+					guard let val = String(data: valData, encoding: .utf8) else { return nil }
 					envMap[k] = val
 				}
 				var item = pg
@@ -1501,9 +2090,18 @@ final class AgentService: @unchecked Sendable {
 			guard let urlIdx = httpFramed["proxyUrlBlob"] as? Int,
 				let tokIdx = httpFramed["proxyTokenBlob"] as? Int,
 				let urlBlob = decoded.blob(at: urlIdx),
-				let tokBlob = decoded.blob(at: tokIdx),
-				let proxyUrl = String(data: urlBlob.copiedData(), encoding: .utf8),
-				let proxyToken = String(data: tokBlob.copiedData(), encoding: .utf8)
+				let tokBlob = decoded.blob(at: tokIdx)
+			else {
+				return nil
+			}
+			var urlData = urlBlob.copiedData()
+			var tokData = tokBlob.copiedData()
+			defer {
+				Self.wipeData(&urlData)
+				Self.wipeData(&tokData)
+			}
+			guard let proxyUrl = String(data: urlData, encoding: .utf8),
+				let proxyToken = String(data: tokData, encoding: .utf8)
 			else {
 				return nil
 			}
@@ -1525,21 +2123,21 @@ final class AgentService: @unchecked Sendable {
 		windowId: String,
 		account: String,
 		mdat: String,
-		state: PeerConnectionState,
+		identity: AgentPeerIdentity,
 		nowMs: UInt64
 	) -> AgentSecretBytes? {
 		var req: [String: Any] = [
 			"home": homeObj,
 			"vaultId": vaultId,
-			"desktopSessionId": state.identity.desktopSessionId,
+			"desktopSessionId": identity.desktopSessionId,
 			"environmentClass": envClass,
-			"appLabel": state.identity.appLabel,
+			"appLabel": identity.appLabel,
 			"generation": generation,
 			"windowId": windowId,
 			"account": account,
 			"mdatFingerprint": mdat,
 		]
-		if let q = state.identity.agentQualifier { req["agentQualifier"] = q }
+		if let q = identity.agentQualifier { req["agentQualifier"] = q }
 		guard let data = try? JSONSerialization.data(withJSONObject: req),
 			let decoded = try? core.windowCopyGet(json: data, nowMs: nowMs),
 			let obj = try? JSONSerialization.jsonObject(with: decoded.json) as? [String: Any],
@@ -1561,22 +2159,22 @@ final class AgentService: @unchecked Sendable {
 		account: String,
 		mdat: String,
 		payload: AgentSecretBytes,
-		state: PeerConnectionState,
+		identity: AgentPeerIdentity,
 		nowMs: UInt64
 	) {
 		var req: [String: Any] = [
 			"home": homeObj,
 			"vaultId": vaultId,
-			"desktopSessionId": state.identity.desktopSessionId,
+			"desktopSessionId": identity.desktopSessionId,
 			"environmentClass": envClass,
-			"appLabel": state.identity.appLabel,
+			"appLabel": identity.appLabel,
 			"generation": generation,
 			"windowId": windowId,
 			"account": account,
 			"mdatFingerprint": mdat,
 			"payloadBlob": 1,
 		]
-		if let q = state.identity.agentQualifier { req["agentQualifier"] = q }
+		if let q = identity.agentQualifier { req["agentQualifier"] = q }
 		guard let json = try? JSONSerialization.data(withJSONObject: req) else { return }
 		let frame = AgentLPMFFrame.encode(json: json, blobs: [payload])
 		_ = try? core.windowCopyPut(frame: frame, nowMs: nowMs)
@@ -1589,19 +2187,19 @@ final class AgentService: @unchecked Sendable {
 		generation: UInt64,
 		account: String,
 		windowId: String?,
-		state: PeerConnectionState,
+		identity: AgentPeerIdentity,
 		nowMs: UInt64
 	) -> AgentSecretBytes? {
 		var req: [String: Any] = [
 			"home": homeObj,
 			"vaultId": vaultId,
-			"desktopSessionId": state.identity.desktopSessionId,
+			"desktopSessionId": identity.desktopSessionId,
 			"environmentClass": envClass,
-			"appLabel": state.identity.appLabel,
+			"appLabel": identity.appLabel,
 			"generation": generation,
 			"account": account,
 		]
-		if let q = state.identity.agentQualifier { req["agentQualifier"] = q }
+		if let q = identity.agentQualifier { req["agentQualifier"] = q }
 		if let windowId { req["windowId"] = windowId }
 		guard let data = try? JSONSerialization.data(withJSONObject: req),
 			let decoded = try? core.lockedCacheGet(json: data, nowMs: nowMs),
@@ -1624,21 +2222,21 @@ final class AgentService: @unchecked Sendable {
 		windowId: String?,
 		approvalMode: String,
 		payload: AgentSecretBytes,
-		state: PeerConnectionState,
+		identity: AgentPeerIdentity,
 		nowMs: UInt64
 	) {
 		var req: [String: Any] = [
 			"home": homeObj,
 			"vaultId": vaultId,
-			"desktopSessionId": state.identity.desktopSessionId,
+			"desktopSessionId": identity.desktopSessionId,
 			"environmentClass": envClass,
-			"appLabel": state.identity.appLabel,
+			"appLabel": identity.appLabel,
 			"generation": generation,
 			"account": account,
 			"approvalMode": approvalMode,
 			"payloadBlob": 1,
 		]
-		if let q = state.identity.agentQualifier { req["agentQualifier"] = q }
+		if let q = identity.agentQualifier { req["agentQualifier"] = q }
 		if let windowId { req["windowId"] = windowId }
 		guard let json = try? JSONSerialization.data(withJSONObject: req) else { return }
 		let frame = AgentLPMFFrame.encode(json: json, blobs: [payload])
@@ -1666,21 +2264,21 @@ final class AgentService: @unchecked Sendable {
 	private func mapKeychainError(type: String, error: AgentKeychainError) -> [String: Any] {
 		switch error {
 		case .macLocked:
-			return makeErrorResponse(type: type, code: "mac_locked", message: "Your Mac is locked; unlock it to continue.")
+			return Self.makeErrorResponse(type: type, code: "mac_locked", message: "Your Mac is locked; unlock it to continue.")
 		case .authFailed:
-			return makeErrorResponse(type: type, code: "approval_declined", message: "Env access approval was declined.")
+			return Self.makeErrorResponse(type: type, code: "approval_declined", message: "Env access approval was declined.")
 		case .accessDenied:
-			return makeErrorResponse(type: type, code: "scope_denied", message: "Keychain access group entitlement denied.")
+			return Self.makeErrorResponse(type: type, code: "scope_denied", message: "Keychain access group entitlement denied.")
 		case .itemNotFound:
-			return makeErrorResponse(type: type, code: "credential_held", message: "Requested Keychain item does not exist.")
+			return Self.makeErrorResponse(type: type, code: "credential_held", message: "Requested Keychain item does not exist.")
 		case .osStatus(let status):
-			return makeErrorResponse(type: type, code: "approval_unavailable", message: "Keychain error (OSStatus \(status)).")
+			return Self.makeErrorResponse(type: type, code: "approval_unavailable", message: "Keychain error (OSStatus \(status)).")
 		case .invalidPayload(let detail):
-			return makeErrorResponse(type: type, code: "helper_incompatible", message: detail)
+			return Self.makeErrorResponse(type: type, code: "helper_incompatible", message: detail)
 		}
 	}
 
-	private func makeErrorResponse(type: String, code: String, message: String) -> [String: Any] {
+	static func makeErrorResponse(type: String, code: String, message: String) -> [String: Any] {
 		var dict: [String: Any] = [
 			"type": type,
 			"ok": false,
@@ -1689,8 +2287,19 @@ final class AgentService: @unchecked Sendable {
 				"message": message,
 			],
 		]
-		if type == "keychain_batch" {
+		switch type {
+		case "keychain_batch":
 			dict["results"] = []
+		case "close_session":
+			dict["existed"] = false
+		case "session_status":
+			dict["active"] = false
+		case "cancel_session_queries":
+			dict["cancelledConnections"] = 0
+		case "session_log":
+			dict["entries"] = []
+		default:
+			break
 		}
 		return dict
 	}
