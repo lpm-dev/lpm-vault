@@ -1101,6 +1101,9 @@ final class AgentService: @unchecked Sendable {
 						defaultRequireApproval: valuesRequireApproval
 					)
 					if account == overridesAccount {
+						if projectMeta.isProtected {
+							markOverridesPresenceUnknown(key: cacheKey, expectedEpoch: capturedCacheEpoch)
+						}
 						if applied {
 							loadedOverridesBlobForTaint = secret
 							observedOverridesPresence = .cached
@@ -1127,6 +1130,9 @@ final class AgentService: @unchecked Sendable {
 						}
 					} else if account == vaultId {
 						loadedValuesBlobForTaint = applied ? secret : nil
+						if projectMeta.isProtected {
+							clearLockedCacheForVault(vaultId: vaultId, nowMs: nowMs)
+						}
 					}
 					let entry: [String: Any] = ["kind": "written", "applied": applied]
 					recordReplayOutcome(homeDigest: homeDigest, vaultId: vaultId, operationId: operationId, result: entry, nowMs: nowMs)
@@ -1152,6 +1158,9 @@ final class AgentService: @unchecked Sendable {
 						}
 					} else if account == vaultId {
 						loadedValuesBlobForTaint = nil
+						if projectMeta.isProtected {
+							clearLockedCacheForVault(vaultId: vaultId, nowMs: nowMs)
+						}
 					}
 					let entry: [String: Any] = ["kind": "deleted", "existed": existed]
 					recordReplayOutcome(homeDigest: homeDigest, vaultId: vaultId, operationId: operationId, result: entry, nowMs: nowMs)
@@ -1315,6 +1324,9 @@ final class AgentService: @unchecked Sendable {
 				let opLookupClass = opAllowedClasses.contains("production") ? "production" : (opAllowedClasses.first ?? lookupClass)
 				let opWindowId = valuesRequireApproval ? liveWindowByClass[opLookupClass] : nil
 				if valuesRequireApproval && opWindowId == nil {
+					return Self.makeErrorResponse(type: "keychain_batch", code: "mac_locked", message: "Your Mac is locked; unlock it to continue.")
+				}
+				if account == overridesAccount && cached.overridesPresence != .cached {
 					return Self.makeErrorResponse(type: "keychain_batch", code: "mac_locked", message: "Your Mac is locked; unlock it to continue.")
 				}
 				guard let cachedBlob = tryLockedCacheGet(
@@ -2548,6 +2560,14 @@ final class AgentService: @unchecked Sendable {
 			overridesPresence: overridesPresence
 		)
 		return stateLock.withLock { cachedProjects[key]?.overridesPresence ?? .unknown }
+	}
+
+	private func clearLockedCacheForVault(vaultId: String, nowMs: UInt64) {
+		invalidateCachedProject(vaultId: vaultId)
+		let clearReq: [String: Any] = ["action": "clear_locked_screen_cache", "vault_id": vaultId]
+		if let data = try? JSONSerialization.data(withJSONObject: clearReq) {
+			_ = try? core.handleManage(json: data, nowMs: nowMs)
+		}
 	}
 
 	private func invalidateCachedProject(vaultId: String) {
