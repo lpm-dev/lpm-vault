@@ -5,7 +5,7 @@ import Security
 import Testing
 @testable import LPMVaultAgent
 
-@Suite("Agent core, peer security, projection, and listener ownership")
+@Suite("Agent core, peer security, projection, and listener ownership", .serialized)
 struct AgentCoreAndSecurityTests {
 	@Test func agentCoreCreatesAndServesStateSnapshotAndLpmfFraming() throws {
 		let engine = try AgentCoreEngine()
@@ -396,14 +396,14 @@ struct AgentCoreAndSecurityTests {
 
 		let evaluateBlock: @Sendable (Any, String, @escaping @Sendable (Bool, Error?) -> Void) -> Void = { _, _, reply in
 			promptStarted.signal()
-			DispatchQueue.global().async {
+			Thread.detachNewThread {
 				_ = releasePrompt.wait(timeout: .now() + .seconds(5))
 				reply(true, nil)
 			}
 		}
 
 		group.enter()
-		DispatchQueue.global().async {
+		Thread.detachNewThread {
 			let out = coordinator.acquireWindow(
 				homeDigest: homeDigest,
 				credentialScope: nil,
@@ -424,7 +424,7 @@ struct AgentCoreAndSecurityTests {
 		#expect(promptStarted.wait(timeout: .now() + .seconds(5)) == .success)
 
 		group.enter()
-		DispatchQueue.global().async {
+		Thread.detachNewThread {
 			let out = coordinator.acquireWindow(
 				homeDigest: homeDigest,
 				credentialScope: nil,
@@ -447,7 +447,7 @@ struct AgentCoreAndSecurityTests {
 		#expect(group.wait(timeout: .now() + .seconds(5)) == .success)
 
 		let outcomes = box.lock.withLock { box.outcomes }
-		#expect(outcomes.count == 2)
+		try #require(outcomes.count == 2)
 		guard case .approved(let winA) = outcomes[0], case .approved(let winB) = outcomes[1] else {
 			Issue.record("Expected both coalesced waiters to receive approved window, got \(outcomes)")
 			return
@@ -1476,7 +1476,7 @@ struct AgentCoreAndSecurityTests {
 		let box = Box()
 
 		group.enter()
-		DispatchQueue.global().async {
+		Thread.detachNewThread {
 			let out = coordinator.acquireWindow(
 				homeDigest: homeDigest,
 				credentialScope: nil,
@@ -1497,7 +1497,7 @@ struct AgentCoreAndSecurityTests {
 				},
 				evaluate: { _, _, reply in
 					box.lock.withLock { box.evalCount += 1 }
-					DispatchQueue.global().async {
+					Thread.detachNewThread {
 						reply(true, nil)
 					}
 				}
@@ -1509,7 +1509,7 @@ struct AgentCoreAndSecurityTests {
 		#expect(leaderRegistered.wait(timeout: .now() + .seconds(5)) == .success)
 
 		group.enter()
-		DispatchQueue.global().async {
+		Thread.detachNewThread {
 			let out = coordinator.acquireWindow(
 				homeDigest: homeDigest,
 				credentialScope: nil,
@@ -1566,7 +1566,7 @@ struct AgentCoreAndSecurityTests {
 		let box = Box()
 
 		group.enter()
-		DispatchQueue.global().async {
+		Thread.detachNewThread {
 			let out = coordinator.acquireWindow(
 				homeDigest: homeDigest,
 				credentialScope: nil,
@@ -1593,7 +1593,7 @@ struct AgentCoreAndSecurityTests {
 		#expect(evalEntered.wait(timeout: .now() + .seconds(5)) == .success)
 
 		group.enter()
-		DispatchQueue.global().async {
+		Thread.detachNewThread {
 			let out = coordinator.acquireWindow(
 				homeDigest: homeDigest,
 				credentialScope: nil,
