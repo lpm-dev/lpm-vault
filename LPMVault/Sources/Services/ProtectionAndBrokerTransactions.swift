@@ -262,6 +262,8 @@ extension SharedKeychainStore {
 				throw KeychainStoreError.brokered(code: error.code, message: error.message)
 			}
 
+			let disableIntentAccount = Self.pendingDisableProtectionAccount(vaultId: vaultId)
+			_ = try brokerStore?.backend.delete(account: disableIntentAccount)
 			if !resumingBrokerWrite && !retryingIdentical {
 				try brokerStore?.writeProtection(record)
 			}
@@ -271,7 +273,6 @@ extension SharedKeychainStore {
 					+ step.deletes.map { .delete(account: $0) }
 				try applyVaultTransaction(mutations, history: nil)
 			}
-			_ = try? brokerStore?.backend.delete(account: Self.pendingDisableProtectionAccount(vaultId: vaultId))
 			try Self.removeLegacyVaultFileStrict(vaultId: vaultId, home: home)
 			return record
 		}
@@ -293,7 +294,7 @@ extension SharedKeychainStore {
 				)
 			}
 			let disableIntentAccount = Self.pendingDisableProtectionAccount(vaultId: vaultId)
-			let currentGeneration = (try? brokerStore?.readProtection(vaultId: vaultId))?.generation
+			let currentGeneration = (try brokerStore?.readProtection(vaultId: vaultId))?.generation
 			guard let currentMarker = try markerUnlocked(vaultId) else {
 				_ = try brokerStore?.deleteProtection(vaultId: vaultId)
 				_ = try brokerStore?.backend.delete(account: disableIntentAccount)
@@ -789,7 +790,7 @@ extension SharedKeychainStore {
 		home: LPMHome = .current,
 		preflightValues: () throws -> VaultRestoreWriteResult?,
 		writeValues: () throws -> VaultRestoreWriteResult,
-		priorMetadataMutation: VaultKeychainMutation? = nil,
+		snapshotPriorMetadata: (() throws -> VaultKeychainMutation?)? = nil,
 		rollbackCreatedProject: (() throws -> Void)? = nil
 	) throws -> VaultRestoreWriteResult {
 		try VaultKeychainTransactionLock.withLock {
@@ -923,15 +924,22 @@ extension SharedKeychainStore {
 			}
 
 			if existsLocally,
-				let localBindings,
-				localBindings.hasExposedBindings,
+				let localBindingsRead,
+				localBindingsRead.record.hasExposedBindings,
 				!backupRawEnvironments.isEmpty
 			{
 				if let localCreds = try loadLocalCredentialsOnce() {
 					do {
+						_ = try brokeredCall {
+							try BrokeredEngine.validateCredentials(
+								vaultId: vaultId,
+								bindings: localBindingsRead.raw,
+								credentials: localCreds
+							)
+						}
 						let aliasMatches = try Self.detectBrokeredAliasKeys(
 							incomingEnvironments: backupRawEnvironments,
-							localBindings: localBindings,
+							localBindings: localBindingsRead.record,
 							localCredentials: localCreds
 						)
 						for (env, keys) in aliasMatches {
@@ -1086,7 +1094,20 @@ extension SharedKeychainStore {
 				}
 
 				var entries: [BrokeredEngine.CredentialEntry] = []
-				if !preservedLocalIds.isEmpty, let priorCreds = try loadLocalCredentialsOnce() {
+				if !preservedLocalIds.isEmpty {
+					guard let localBindingsRead, let priorCreds = try loadLocalCredentialsOnce() else {
+						return .failure(.brokered(
+							code: "brokered.credentials_missing",
+							message: "Local broker credentials are missing for preserved bindings."
+						))
+					}
+					_ = try brokeredCall {
+						try BrokeredEngine.validateCredentials(
+							vaultId: vaultId,
+							bindings: localBindingsRead.raw,
+							credentials: priorCreds
+						)
+					}
 					let extracted = try brokeredCall { try BrokeredEngine.extractBase64Credentials(from: priorCreds) }
 					for entry in extracted where preservedLocalIds.contains(entry.bindingId) {
 						let decoded = try brokeredCall { try BrokeredEngine.decodeBase64Secret(entry.base64) }
@@ -1138,7 +1159,8 @@ extension SharedKeychainStore {
 				}
 			}
 
-			// Snapshot prior state for rollback only when broker/protection stages will execute.
+			// Snapshot prior state inside this single lock before staging any mutation.
+			let priorMetadataMutation: VaultKeychainMutation? = try snapshotPriorMetadata?()
 			let priorBrokerBindingsRaw = localBindingsRead?.raw
 			let priorBrokerCredentials: SecretBytes? = hasBrokerItems ? (try loadLocalCredentialsOnce()) : nil
 			let priorBrokerCredentialsAccess: VaultCliAccess = {
@@ -1288,18 +1310,25 @@ extension SharedKeychainStore {
 						}
 
 					case .writeValues:
-						valuesWriteAttempted = true
 						valuesResult = try writeValues()
-						if case .failure(.transactionOutcomeIndeterminate) = valuesResult {
+						switch valuesResult {
+						case .written:
+							valuesWriteAttempted = true
+							valuesCommitted = true
+						case .failure(.transactionOutcomeIndeterminate):
 							// Keep protection, marker, and staged broker items intact when
 							// the values transaction outcome is indeterminate.
 							return valuesResult
-						}
-						guard case .written = valuesResult else {
+						case .failure(.duplicateItem), .changedSinceReview:
+							// Pre-write collision: this restore never created or overwrote
+							// the values item, so rollback must not delete an existing item.
+							rollbackRestoreStages()
+							return valuesResult
+						case .failure:
+							valuesWriteAttempted = true
 							rollbackRestoreStages()
 							return valuesResult
 						}
-						valuesCommitted = true
 
 					case .activateBrokerItems:
 						if let finalBindingsData, let finalMirrorBytes, let brokerStore {
@@ -1323,6 +1352,23 @@ extension SharedKeychainStore {
 								}
 								if !combined.isEmpty {
 									try applyVaultTransaction(combined, history: nil)
+								}
+							} else if localMarkerHasBrokered || sharedMirrorRaw != nil {
+								guard let currentMarker = try markerUnlocked(vaultId) else {
+									throw KeychainStoreError.integrityValidationFailed
+								}
+								let txns = try brokeredCall {
+									try BrokeredEngine.planDisable(
+										vaultId: vaultId,
+										marker: currentMarker,
+										inventory: try projectNamesUnlocked(vaultId)
+									)
+								}
+								for tx in txns {
+									let mutations: [VaultKeychainMutation] =
+										tx.writes.map { .write(account: $0.account, data: $0.bytes) }
+										+ tx.deletes.map { .delete(account: $0) }
+									try applyVaultTransaction(mutations, history: nil)
 								}
 							}
 							try brokerStore.writeValidatedBindings(raw: finalBindingsData, vaultId: vaultId)
@@ -2562,8 +2608,18 @@ extension SharedKeychainStore {
 		return count
 	}
 
+	/// Matches Rust `char::is_alphanumeric() || ch == '_'`: Unicode `Alphabetic`
+	/// or `Numeric_Type != None` (excluding combining marks like U+0301 while
+	/// including `Other_Alphabetic` characters like Ⓐ).
 	private static func isWordScalar(_ scalar: UnicodeScalar) -> Bool {
-		scalar == "_" || CharacterSet.alphanumerics.contains(scalar)
+		let v = scalar.value
+		if v < 0x80 {
+			return v == 0x5F
+				|| (v >= 0x30 && v <= 0x39)
+				|| (v >= 0x41 && v <= 0x5A)
+				|| (v >= 0x61 && v <= 0x7A)
+		}
+		return scalar.properties.isAlphabetic || scalar.properties.numericType != nil
 	}
 
 	private static func firstScalar(in bytes: UnsafeBufferPointer<UInt8>, from index: Int) -> UnicodeScalar? {
@@ -2601,8 +2657,8 @@ extension SharedKeychainStore {
 		requireWordBoundary: Bool
 	) -> Bool {
 		guard !needle.isEmpty, haystack.count >= needle.count else { return false }
-		let firstWord = requireWordBoundary && (firstScalar(in: needle, from: 0).map(isWordScalar) ?? true)
-		let lastWord = requireWordBoundary && (prevScalar(in: needle, before: needle.count).map(isWordScalar) ?? true)
+		var cachedFirstWord: Bool?
+		var cachedLastWord: Bool?
 		let limit = haystack.count - needle.count
 		let first = needle[0]
 		for i in 0...limit where haystack[i] == first {
@@ -2613,6 +2669,16 @@ extension SharedKeychainStore {
 			}
 			guard matched else { continue }
 			if !requireWordBoundary { return true }
+			let firstWord = cachedFirstWord ?? {
+				let v = firstScalar(in: needle, from: 0).map(isWordScalar) ?? true
+				cachedFirstWord = v
+				return v
+			}()
+			let lastWord = cachedLastWord ?? {
+				let v = prevScalar(in: needle, before: needle.count).map(isWordScalar) ?? true
+				cachedLastWord = v
+				return v
+			}()
 			let leftOk = !firstWord || (prevScalar(in: haystack, before: i).map { !isWordScalar($0) } ?? true)
 			let rightOk = !lastWord || (firstScalar(in: haystack, from: i + needle.count).map { !isWordScalar($0) } ?? true)
 			if leftOk && rightOk { return true }

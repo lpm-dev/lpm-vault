@@ -4597,14 +4597,6 @@ final class KeychainService: KeychainServiceProtocol, @unchecked Sendable {
 		writeValues: () -> VaultRestoreWriteResult
 	) -> VaultRestoreWriteResult {
 		do {
-			let priorMetadataMutation: VaultKeychainMutation? = try VaultKeychainTransactionLock.withLock {
-				guard !isNewProject,
-					let state = try? ensureProjectIndexThrowing()
-				else { return nil }
-				let account = projectMetadataAccount(storageID: state.marker.storageId, vaultId: vaultId)
-				guard let data = try readItemThrowing(account: account) else { return nil }
-				return .write(account: account, data: data)
-			}
 			return try store.executeFourStageProtectedRestore(
 				vaultId: vaultId,
 				backupRawEnvironments: backupRawEnvironments,
@@ -4613,7 +4605,16 @@ final class KeychainService: KeychainServiceProtocol, @unchecked Sendable {
 				isNewProject: isNewProject,
 				preflightValues: preflightValues,
 				writeValues: writeValues,
-				priorMetadataMutation: priorMetadataMutation,
+				snapshotPriorMetadata: {
+					guard !isNewProject else { return nil }
+					guard let markerData = try self.readItemThrowing(account: Self.projectIndexMarkerAccount) else {
+						return nil
+					}
+					let state = try self.decodeProjectIndexMarker(markerData)
+					let account = self.projectMetadataAccount(storageID: state.marker.storageId, vaultId: vaultId)
+					guard let data = try self.readItemThrowing(account: account) else { return nil }
+					return .write(account: account, data: data)
+				},
 				rollbackCreatedProject: {
 					try self.removeProjectRecordsThrowing(vaultId: vaultId, deletePayload: true)
 				}

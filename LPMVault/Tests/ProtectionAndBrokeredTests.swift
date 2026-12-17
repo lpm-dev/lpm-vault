@@ -1584,4 +1584,317 @@ struct ProtectionAndBrokeredTests {
 				|| inventory.projects.first { $0.vaultId == mv }?.protectionStateUnknown == true
 		)
 	}
+
+	@Test("create restore duplicate-item collision never deletes an existing item")
+	func createRestoreDuplicateItemCollisionPreservesExistingPayload() async throws {
+		final class MissingFromListingSharedBackend: KeychainStoreBackend, @unchecked Sendable {
+			let inner = RecordingSharedBackend()
+			let hiddenAccount: String
+
+			init(hiddenAccount: String) {
+				self.hiddenAccount = hiddenAccount
+			}
+
+			func read(service: String, account: String) throws -> Data? {
+				try inner.read(service: service, account: account)
+			}
+			func write(service: String, account: String, data: Data) throws {
+				try inner.write(service: service, account: account, data: data)
+			}
+			func write(service: String, account: String, data: Data, access: VaultCliAccess) throws {
+				try inner.write(service: service, account: account, data: data, access: access)
+			}
+			func add(service: String, account: String, data: Data) throws {
+				try inner.add(service: service, account: account, data: data)
+			}
+			func add(service: String, account: String, data: Data, access: VaultCliAccess) throws {
+				try inner.add(service: service, account: account, data: data, access: access)
+			}
+			@discardableResult
+			func delete(service: String, account: String) throws -> Bool {
+				try inner.delete(service: service, account: account)
+			}
+			func accounts(service: String) throws -> [String: VaultCliAccess] {
+				var all = try inner.accounts(service: service)
+				all.removeValue(forKey: hiddenAccount)
+				return all
+			}
+			func cliAccess(service: String, account: String) throws -> VaultCliAccess {
+				try inner.cliAccess(service: service, account: account)
+			}
+			func setCliAccess(service: String, account: String, access: VaultCliAccess) throws -> VaultCliAccess {
+				try inner.setCliAccess(service: service, account: account, access: access)
+			}
+			func probe(service: String, account: String, openAccounts: [String]) -> KeychainProbeOutcome {
+				inner.probe(service: service, account: account, openAccounts: openAccounts)
+			}
+		}
+
+		let vaultId = "proj-dup-preserve"
+		let shared = MissingFromListingSharedBackend(hiddenAccount: vaultId)
+		let broker = TestBrokerKeychainBackend()
+		let keychain = KeychainService(testingService: "dev.lpm.vault.dup-preserve", backend: shared, brokerBackend: broker)
+		let coordinator = VaultPersistenceCoordinator(service: keychain)
+
+		// Pre-populate the existing payload directly so listing misses it, but add() collides with errSecDuplicateItem.
+		let existingData = Data("{\"environments\":{\"default\":{\"KEEP\":\"precious\"}}}".utf8)
+		try shared.write(service: "dev.lpm.vault.dup-preserve", account: vaultId, data: existingData)
+
+		let res = await coordinator.restoreProject(
+			.create(VaultProject(id: vaultId, name: "Dup", path: "", environments: ["default": ["NEW": "v"]]), listed: true),
+			protectedRestore: VaultProtectedRestorePayload(
+				protection: ProtectionRecord(vaultId: vaultId, generation: 1, public: [:], destinations: []),
+				brokerBindings: nil,
+				brokerCredentials: [],
+				backupRawEnvironments: ["default": ["NEW": "v"]]
+			)
+		)
+		guard case .failure(.duplicateItem) = res else {
+			Issue.record("Expected duplicateItem failure, got \(res)")
+			return
+		}
+		// Pre-existing payload MUST survive untouched, while newly staged protection is rolled back.
+		#expect(shared.inner.data(vaultId) == existingData)
+		#expect(try keychain.protectionRecordResult(vaultId: vaultId).get() == nil)
+	}
+
+	@Test("all-disabled merge over active binding clears stale mirror so ordinary writes succeed")
+	func allDisabledMergeOverExposedBindingClearsStaleMirrorAndAllowsWrites() async throws {
+		let shared = RecordingSharedBackend()
+		let broker = TestBrokerKeychainBackend()
+		let keychain = KeychainService(testingService: "dev.lpm.vault.disable-merge", backend: shared, brokerBackend: broker)
+		let coordinator = VaultPersistenceCoordinator(service: keychain)
+		let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("lpm-v1-dm-\(UUID().uuidString)", isDirectory: true)
+		try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+		defer { try? FileManager.default.removeItem(at: tempDir) }
+		let home = try #require(LPMHome.at(tempDir.appendingPathComponent(".lpm"), userHome: tempDir))
+
+		let vaultId = "proj-disable-merge"
+		guard case .success = keychain.createEnvironments(
+			vaultId: vaultId, projectName: "DisableMerge", projectPath: "",
+			environments: ["default": ["DATABASE_URL": "postgres://app:pw@db.example.com:5432/app", "PLAIN": "1"]],
+			source: VaultHistorySource(.set)
+		) else { Issue.record("create failed"); return }
+		_ = try keychain.enableProtectionResult(vaultId: vaultId, record: .empty(vaultId: vaultId), home: home).get()
+		_ = try keychain.convertToBrokeredResult(VaultBrokerConversionRequest(
+			vaultId: vaultId,
+			projectLabel: "DisableMerge",
+			bindings: [samplePostgresBinding(id: "pg-x", environment: "default", key: "DATABASE_URL")],
+			secrets: [.init(bindingId: "pg-x", secret: secret("pw"))],
+			purgeTokens: [secret("pw")],
+			home: home
+		)).get()
+
+		var disabledPg = samplePostgresBinding(id: "pg-x", environment: "default", key: "DATABASE_URL")
+		disabledPg.state = .disabled
+		let res = await coordinator.restoreProject(
+			.merge(
+				vaultId: vaultId,
+				expected: ["default": ["PLAIN": "1"]],
+				merged: ["default": ["PLAIN": "1", "ADDED": "2"]]
+			),
+			protectedRestore: VaultProtectedRestorePayload(
+				protection: ProtectionRecord(vaultId: vaultId, generation: 2, public: [:], destinations: []),
+				brokerBindings: ProjectBindingsRecord(vaultId: vaultId, generation: 2, projectLabel: "DisableMerge", bindings: [disabledPg]),
+				brokerCredentials: [],
+				backupRawEnvironments: ["default": ["ADDED": "2"]]
+			)
+		)
+		guard case .written = res else {
+			Issue.record("Expected all-disabled merge restore to succeed, got \(res)")
+			return
+		}
+		// Stale shared brokered mirror must be gone, and subsequent ordinary writes must succeed.
+		let mirrorAccount = try CompanionEngine.recordAccount(kind: "brokered", vaultId: vaultId)
+		#expect(shared.data(mirrorAccount) == nil)
+		let writeAfter = keychain.applyVaultTransaction(
+			project: .update(vaultId: vaultId, environments: ["default": ["PLAIN": "1", "ADDED": "2", "NEXT": "3"]], source: VaultHistorySource(.editKey)),
+			data: []
+		)
+		guard case .success = writeAfter else {
+			Issue.record("Expected ordinary write after all-disabled merge to succeed, got \(writeAfter)")
+			return
+		}
+	}
+
+	@Test("wrong-vault local broker credentials fail closed during restore alias detection and preservation")
+	func wrongVaultLocalCredentialsFailClosedDuringRestore() async throws {
+		let shared = RecordingSharedBackend()
+		let broker = TestBrokerKeychainBackend()
+		let keychain = KeychainService(testingService: "dev.lpm.vault.bad-creds", backend: shared, brokerBackend: broker)
+		let coordinator = VaultPersistenceCoordinator(service: keychain)
+		let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("lpm-v1-bc-\(UUID().uuidString)", isDirectory: true)
+		try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+		defer { try? FileManager.default.removeItem(at: tempDir) }
+		let home = try #require(LPMHome.at(tempDir.appendingPathComponent(".lpm"), userHome: tempDir))
+
+		let vaultId = "proj-bad-creds"
+		guard case .success = keychain.createEnvironments(
+			vaultId: vaultId, projectName: "BadCreds", projectPath: "",
+			environments: ["default": ["DATABASE_URL": "postgres://app:pw@db.example.com:5432/app", "PLAIN": "1"]],
+			source: VaultHistorySource(.set)
+		) else { Issue.record("create failed"); return }
+		_ = try keychain.enableProtectionResult(vaultId: vaultId, record: .empty(vaultId: vaultId), home: home).get()
+		_ = try keychain.convertToBrokeredResult(VaultBrokerConversionRequest(
+			vaultId: vaultId,
+			projectLabel: "BadCreds",
+			bindings: [samplePostgresBinding(id: "pg-1", environment: "default", key: "DATABASE_URL")],
+			secrets: [.init(bindingId: "pg-1", secret: secret("pw"))],
+			purgeTokens: [secret("pw")],
+			home: home
+		)).get()
+
+		// Overwrite local credentials with a record claiming a DIFFERENT vaultId.
+		let credsAccount = try BrokeredEngine.credentialsAccount(vaultId: vaultId)
+		let wrongVaultJSON = Data("""
+		{"schemaVersion":1,"vaultId":"foreign-vault-id","generation":1,"credentials":{"pg-1":"\(Data("pw".utf8).base64EncodedString())"}}
+		""".utf8)
+		try broker.write(account: credsAccount, data: wrongVaultJSON, access: .requireApproval)
+
+		let res = await coordinator.restoreProject(
+			.merge(
+				vaultId: vaultId,
+				expected: ["default": ["PLAIN": "1"]],
+				merged: ["default": ["PLAIN": "1", "EXTRA": "safe"]]
+			),
+			protectedRestore: VaultProtectedRestorePayload(
+				protection: ProtectionRecord(vaultId: vaultId, generation: 2, public: [:], destinations: []),
+				brokerBindings: nil,
+				brokerCredentials: [],
+				backupRawEnvironments: ["default": ["EXTRA": "safe"]]
+			)
+		)
+		guard case .failure = res else {
+			Issue.record("Expected restore with wrong-vault local credentials to fail closed, got \(res)")
+			return
+		}
+	}
+
+	@Test("one-shot project index read error aborts protected merge restore before staging")
+	func oneShotIndexReadErrorAbortsProtectedMergeBeforeStaging() async throws {
+		final class FailIndexOnceSharedBackend: KeychainStoreBackend, @unchecked Sendable {
+			let inner = RecordingSharedBackend()
+			private let lock = NSLock()
+			var failNextIndexRead = false
+
+			func read(service: String, account: String) throws -> Data? {
+				if account == VaultKeychainRecordContract.projectIndexMarkerAccount {
+					let shouldFail = lock.withLock { () -> Bool in
+						guard failNextIndexRead else { return false }
+						failNextIndexRead = false
+						return true
+					}
+					if shouldFail {
+						throw KeychainStoreError.status(operation: "read", code: errSecAuthFailed)
+					}
+				}
+				return try inner.read(service: service, account: account)
+			}
+			func write(service: String, account: String, data: Data) throws {
+				try inner.write(service: service, account: account, data: data)
+			}
+			func write(service: String, account: String, data: Data, access: VaultCliAccess) throws {
+				try inner.write(service: service, account: account, data: data, access: access)
+			}
+			func add(service: String, account: String, data: Data) throws {
+				try inner.add(service: service, account: account, data: data)
+			}
+			func add(service: String, account: String, data: Data, access: VaultCliAccess) throws {
+				try inner.add(service: service, account: account, data: data, access: access)
+			}
+			@discardableResult
+			func delete(service: String, account: String) throws -> Bool {
+				try inner.delete(service: service, account: account)
+			}
+			func accounts(service: String) throws -> [String: VaultCliAccess] {
+				try inner.accounts(service: service)
+			}
+			func cliAccess(service: String, account: String) throws -> VaultCliAccess {
+				try inner.cliAccess(service: service, account: account)
+			}
+			func setCliAccess(service: String, account: String, access: VaultCliAccess) throws -> VaultCliAccess {
+				try inner.setCliAccess(service: service, account: account, access: access)
+			}
+			func probe(service: String, account: String, openAccounts: [String]) -> KeychainProbeOutcome {
+				inner.probe(service: service, account: account, openAccounts: openAccounts)
+			}
+		}
+
+		let shared = FailIndexOnceSharedBackend()
+		let broker = TestBrokerKeychainBackend()
+		let keychain = KeychainService(testingService: "dev.lpm.vault.idx-fail", backend: shared, brokerBackend: broker)
+		let coordinator = VaultPersistenceCoordinator(service: keychain)
+		let vaultId = "proj-idx-fail"
+		guard case .success = keychain.createEnvironments(
+			vaultId: vaultId, projectName: "IdxFail", projectPath: "",
+			environments: ["default": ["EXISTING": "keep"]],
+			source: VaultHistorySource(.set)
+		) else { Issue.record("create failed"); return }
+
+		shared.failNextIndexRead = true
+		let res = await coordinator.restoreProject(
+			.merge(
+				vaultId: vaultId,
+				expected: ["default": ["EXISTING": "keep"]],
+				merged: ["default": ["EXISTING": "keep"], "staging": ["S": "1"]]
+			),
+			protectedRestore: VaultProtectedRestorePayload(
+				protection: ProtectionRecord(vaultId: vaultId, generation: 1, public: [:], destinations: []),
+				brokerBindings: nil,
+				brokerCredentials: [],
+				backupRawEnvironments: ["staging": ["S": "1"]]
+			)
+		)
+		guard case .failure = res else {
+			Issue.record("Expected one-shot index read failure to abort restore before staging, got \(res)")
+			return
+		}
+		#expect(try keychain.protectionRecordResult(vaultId: vaultId).get() == nil)
+	}
+
+	@Test("short token followed by Unicode combining mark U+0301 matches Rust word-boundary semantics during history purge")
+	func shortTokenFollowedByCombiningMarkMatchesWordBoundaryLikeRust() throws {
+		let shared = RecordingSharedBackend()
+		let broker = TestBrokerKeychainBackend()
+		let keychain = KeychainService(testingService: "dev.lpm.vault.u0301", backend: shared, brokerBackend: broker)
+		let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("lpm-v1-u0301-\(UUID().uuidString)", isDirectory: true)
+		try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+		defer { try? FileManager.default.removeItem(at: tempDir) }
+		let home = try #require(LPMHome.at(tempDir.appendingPathComponent(".lpm"), userHome: tempDir))
+
+		let vaultId = "proj-u0301"
+		guard case .success = keychain.createEnvironments(
+			vaultId: vaultId, projectName: "CombiningMark", projectPath: "",
+			environments: ["default": ["DATABASE_URL": "postgres://u:sec99@db.example.com/app", "NOTE": "sec99\u{0301}"]],
+			source: VaultHistorySource(.set)
+		) else { Issue.record("create failed"); return }
+		// Edit NOTE so "sec99\u{0301}" is recorded in history and cleared from active raw values.
+		guard case .success = keychain.applyVaultTransaction(
+			project: .update(vaultId: vaultId, environments: ["default": ["DATABASE_URL": "postgres://u:sec99@db.example.com/app", "NOTE": "clean"]], source: VaultHistorySource(.editKey)),
+			data: []
+		) else { Issue.record("update failed"); return }
+		_ = try keychain.enableProtectionResult(vaultId: vaultId, record: .empty(vaultId: vaultId), home: home).get()
+
+		let result = try keychain.convertToBrokeredResult(VaultBrokerConversionRequest(
+			vaultId: vaultId,
+			projectLabel: "CombiningMark",
+			bindings: [samplePostgresBinding(id: "pg-u0301", environment: "default", key: "DATABASE_URL")],
+			secrets: [.init(bindingId: "pg-u0301", secret: secret("sec99"))],
+			purgeTokens: [secret("sec99")],
+			home: home
+		)).get()
+		#expect(result.bindings.bindings.first?.state == .active)
+		// History entry holding "sec99\u{0301}" must have been purged cleanly!
+		if let timeline = try keychain.historyTimelineResult(vaultId: vaultId, filter: nil).get() {
+			let ids: [String] = timeline.rows.compactMap { row in
+				if case .entry(let e) = row { return e.id }
+				return nil
+			}
+			if !ids.isEmpty {
+				let revealed = try keychain.historyRevealResult(vaultId: vaultId, ids: ids).get()
+				let strings = revealed.blobs.items.map { $0.withUnsafeBytes { String(decoding: $0, as: UTF8.self) } }
+				#expect(!strings.contains("sec99\u{0301}"))
+			}
+		}
+	}
 }
