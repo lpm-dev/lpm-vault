@@ -7,7 +7,7 @@ enum AgentRegistrationStatus: String, Equatable, Sendable {
 	case notRegistered
 	case notFound
 
-	init(smStatus: SMAppService.Status) {
+	init(smStatus: SMAppService.Status, hasBundledHelper: Bool = false) {
 		switch smStatus {
 		case .enabled:
 			self = .enabled
@@ -16,7 +16,9 @@ enum AgentRegistrationStatus: String, Equatable, Sendable {
 		case .notRegistered:
 			self = .notRegistered
 		case .notFound:
-			self = .notFound
+			// ServiceManagement reports `.notFound` on accounts where the LaunchAgent
+			// has never been registered yet even when the plist and helper are bundled.
+			self = hasBundledHelper ? .notRegistered : .notFound
 		@unknown default:
 			self = .notFound
 		}
@@ -51,25 +53,74 @@ protocol AgentServiceControlling: Sendable {
 
 struct LiveSMAppServiceController: AgentServiceControlling {
 	static let launchAgentPlistName = "dev.lpm.vault.agent.plist"
+	static let launchAgentRelativePath = "Contents/Library/LaunchAgents/\(launchAgentPlistName)"
+	static let bundledAgentExecutableRelativePath =
+		"Contents/Library/LoginItems/LPM Vault Agent.app/Contents/MacOS/LPM Vault Agent"
 
-	private var service: SMAppService {
-		SMAppService.agent(plistName: Self.launchAgentPlistName)
+	private let bundleURL: URL
+	private let statusProvider: @Sendable () -> SMAppService.Status
+	private let registerHandler: @Sendable () throws -> Void
+	private let unregisterHandler: @Sendable () throws -> Void
+	private let openLoginItemsHandler: @Sendable () -> Void
+
+	init(
+		bundleURL: URL = Bundle.main.bundleURL,
+		statusProvider: (@Sendable () -> SMAppService.Status)? = nil,
+		registerHandler: (@Sendable () throws -> Void)? = nil,
+		unregisterHandler: (@Sendable () throws -> Void)? = nil,
+		openLoginItemsHandler: (@Sendable () -> Void)? = nil
+	) {
+		self.bundleURL = bundleURL
+		self.statusProvider = statusProvider ?? {
+			SMAppService.agent(plistName: Self.launchAgentPlistName).status
+		}
+		self.registerHandler = registerHandler ?? {
+			try SMAppService.agent(plistName: Self.launchAgentPlistName).register()
+		}
+		self.unregisterHandler = unregisterHandler ?? {
+			try SMAppService.agent(plistName: Self.launchAgentPlistName).unregister()
+		}
+		self.openLoginItemsHandler = openLoginItemsHandler ?? {
+			SMAppService.openSystemSettingsLoginItems()
+		}
+	}
+
+	static func hasBundledLaunchAgent(in bundleURL: URL) -> Bool {
+		let fileManager = FileManager.default
+		let plistURL = bundleURL.appendingPathComponent(launchAgentRelativePath)
+		let executableURL = bundleURL.appendingPathComponent(bundledAgentExecutableRelativePath)
+		var plistIsDirectory: ObjCBool = false
+		guard fileManager.fileExists(atPath: plistURL.path, isDirectory: &plistIsDirectory),
+			!plistIsDirectory.boolValue
+		else {
+			return false
+		}
+		var executableIsDirectory: ObjCBool = false
+		guard fileManager.fileExists(atPath: executableURL.path, isDirectory: &executableIsDirectory),
+			!executableIsDirectory.boolValue,
+			fileManager.isExecutableFile(atPath: executableURL.path)
+		else {
+			return false
+		}
+		return true
 	}
 
 	var status: AgentRegistrationStatus {
-		AgentRegistrationStatus(smStatus: service.status)
+		let smStatus = statusProvider()
+		let bundled = smStatus == .notFound ? Self.hasBundledLaunchAgent(in: bundleURL) : false
+		return AgentRegistrationStatus(smStatus: smStatus, hasBundledHelper: bundled)
 	}
 
 	func register() throws {
-		try service.register()
+		try registerHandler()
 	}
 
 	func unregister() throws {
-		try service.unregister()
+		try unregisterHandler()
 	}
 
 	func openLoginItemsSettings() {
-		SMAppService.openSystemSettingsLoginItems()
+		openLoginItemsHandler()
 	}
 }
 

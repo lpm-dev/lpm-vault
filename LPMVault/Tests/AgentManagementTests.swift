@@ -1,4 +1,5 @@
 import Foundation
+import ServiceManagement
 import Testing
 @testable import LPMVault
 
@@ -223,5 +224,136 @@ struct AgentManagementTests {
 		#if !DEBUG
 			#expect(req.contains("and notarized"))
 		#endif
+	}
+
+	@Test func relayMainXpcCallbackHasNoMainActorIsolationAssertion() throws {
+		let packageRoot = URL(fileURLWithPath: #filePath)
+			.deletingLastPathComponent()
+			.deletingLastPathComponent()
+		let relayDir = packageRoot.appendingPathComponent("RelaySources")
+		let headersDir = packageRoot.appendingPathComponent(
+			"Vendor/RelayCore/LPMRelayCore.xcframework/macos-arm64_x86_64/Headers"
+		)
+		let swiftFiles = try FileManager.default
+			.contentsOfDirectory(at: relayDir, includingPropertiesForKeys: nil)
+			.filter { $0.pathExtension == "swift" }
+			.map(\.path)
+			.sorted()
+		#expect(!swiftFiles.isEmpty)
+
+		let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent(
+			"relay-sil-\(UUID().uuidString)",
+			isDirectory: true
+		)
+		try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+		defer { try? FileManager.default.removeItem(at: tempDir) }
+
+		let silFile = tempDir.appendingPathComponent("relay.sil")
+		let errFile = tempDir.appendingPathComponent("stderr.txt")
+		FileManager.default.createFile(atPath: errFile.path, contents: nil)
+		let errHandle = try FileHandle(forWritingTo: errFile)
+		defer { try? errHandle.close() }
+
+		let process = Process()
+		process.executableURL = URL(fileURLWithPath: "/usr/bin/xcrun")
+		process.currentDirectoryURL = tempDir
+		process.arguments = [
+			"swiftc",
+			"-swift-version", "6",
+			"-parse-as-library",
+			"-whole-module-optimization",
+			"-emit-sil",
+			"-o", silFile.path,
+			"-I", headersDir.path,
+		] + swiftFiles
+		process.standardOutput = FileHandle.nullDevice
+		process.standardError = errHandle
+		try process.run()
+		process.waitUntilExit()
+
+		let errText = (try? String(contentsOf: errFile, encoding: .utf8)) ?? ""
+		#expect(process.terminationStatus == 0, "swiftc failed: \(errText)")
+		let sil = try String(contentsOf: silFile, encoding: .utf8)
+		let hasRelayMain = sil.contains("LPMVaultRelayMain")
+		let hasExecutorCheck = sil.contains("swift_task_isCurrentExecutor")
+		let lines = sil.components(separatedBy: .newlines)
+		var mainActorClosureFound = false
+		for idx in lines.indices where lines[idx].contains("closure #") && lines[idx].contains("LPMVaultRelayMain") {
+			if idx + 1 < lines.count && lines[idx + 1].contains("Isolation: global_actor") {
+				mainActorClosureFound = true
+			}
+		}
+		#expect(hasRelayMain)
+		#expect(!mainActorClosureFound)
+		#expect(!hasExecutorCheck)
+	}
+
+	@Test func firstTimeRegistrationTreatsNotFoundAsNotRegisteredWhenBundledHelperIsPresent() throws {
+		let tempBundle = FileManager.default.temporaryDirectory.appendingPathComponent(
+			"lpm-vault-bundle-\(UUID().uuidString).app",
+			isDirectory: true
+		)
+		defer { try? FileManager.default.removeItem(at: tempBundle) }
+
+		let plistURL = tempBundle.appendingPathComponent(LiveSMAppServiceController.launchAgentRelativePath)
+		let execURL = tempBundle.appendingPathComponent(LiveSMAppServiceController.bundledAgentExecutableRelativePath)
+		try FileManager.default.createDirectory(at: plistURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+		try FileManager.default.createDirectory(at: execURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+		try Data("<plist/>".utf8).write(to: plistURL)
+		try Data("#!/bin/sh\n".utf8).write(to: execURL)
+		try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: execURL.path)
+
+		final class Box: @unchecked Sendable {
+			let lock = NSLock()
+			var smStatus: SMAppService.Status = .notFound
+			var registerCalls = 0
+		}
+		let box = Box()
+		let controller = LiveSMAppServiceController(
+			bundleURL: tempBundle,
+			statusProvider: { box.lock.withLock { box.smStatus } },
+			registerHandler: {
+				box.lock.withLock {
+					box.registerCalls += 1
+					box.smStatus = .enabled
+				}
+			}
+		)
+		let service = AgentRegistrationService(controller: controller)
+		#expect(service.status == .notRegistered)
+
+		let updated = try service.registerIfNeeded()
+		#expect(updated == .enabled)
+		#expect(box.lock.withLock { box.registerCalls } == 1)
+	}
+
+	@Test func unbundledBuildKeepsNotFoundAndDoesNotAttemptRegistration() throws {
+		let tempBundle = FileManager.default.temporaryDirectory.appendingPathComponent(
+			"lpm-vault-unbundled-\(UUID().uuidString).app",
+			isDirectory: true
+		)
+		defer { try? FileManager.default.removeItem(at: tempBundle) }
+		try FileManager.default.createDirectory(at: tempBundle, withIntermediateDirectories: true)
+
+		final class Box: @unchecked Sendable {
+			let lock = NSLock()
+			var registerCalls = 0
+		}
+		let box = Box()
+		let controller = LiveSMAppServiceController(
+			bundleURL: tempBundle,
+			statusProvider: { .notFound },
+			registerHandler: { box.lock.withLock { box.registerCalls += 1 } }
+		)
+		let service = AgentRegistrationService(controller: controller)
+		#expect(service.status == .notFound)
+		#expect(try service.registerIfNeeded() == .notFound)
+		#expect(box.lock.withLock { box.registerCalls } == 0)
+
+		// Having only the LaunchAgent plist without the nested Agent executable still stays `.notFound`.
+		let plistURL = tempBundle.appendingPathComponent(LiveSMAppServiceController.launchAgentRelativePath)
+		try FileManager.default.createDirectory(at: plistURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+		try Data("<plist/>".utf8).write(to: plistURL)
+		#expect(service.status == .notFound)
 	}
 }

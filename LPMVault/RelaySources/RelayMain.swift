@@ -6,6 +6,10 @@ private final class RelayServiceHolder: @unchecked Sendable {
 	nonisolated(unsafe) static var shared: RelayXPCService?
 }
 
+private func handleIncomingRelayPeer(_ peer: xpc_connection_t) {
+	RelayServiceHolder.shared?.acceptPeer(peer)
+}
+
 @main
 enum LPMVaultRelayMain {
 	static func main() {
@@ -15,8 +19,10 @@ enum LPMVaultRelayMain {
 		} catch {
 			Darwin._exit(1)
 		}
-		xpc_main { peer in
-			RelayServiceHolder.shared?.acceptPeer(peer)
+		// XPC delivers peer connections on a background queue; keep the C callback
+		// nonisolated so Swift 6 does not insert a MainActor queue assertion.
+		xpc_main { @Sendable peer in
+			handleIncomingRelayPeer(peer)
 		}
 	}
 }
