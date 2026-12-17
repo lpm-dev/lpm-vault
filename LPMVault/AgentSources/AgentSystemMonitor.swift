@@ -1,3 +1,4 @@
+import CoreGraphics
 import Darwin
 import Dispatch
 import Foundation
@@ -44,10 +45,21 @@ final class AgentSystemMonitor: @unchecked Sendable {
 		}
 		guard shouldStart else { return }
 		queue.sync {
+			seedInitialScreenLockState()
 			registerPowerNotifications()
 			registerScreenAndSessionNotifications()
 			registerTerminationSignal()
 		}
+	}
+
+	private func seedInitialScreenLockState() {
+		guard let session = CGSessionCopyCurrentDictionary() as? [String: Any],
+			let locked = session["CGSSessionScreenIsLocked"] as? Bool,
+			locked
+		else {
+			return
+		}
+		onEvent(.screenLocked)
 	}
 
 	func stop() {

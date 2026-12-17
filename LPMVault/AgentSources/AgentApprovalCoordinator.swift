@@ -65,6 +65,7 @@ final class AgentApprovalCoordinator: @unchecked Sendable {
 	private var resolvedPrompts: [String: AgentApprovalOutcome] = [:]
 	private var resolvedPromptOrder: [String] = []
 	private var cancelledWaiterIds: Set<String> = []
+	private var cancelledWaiterOrder: [String] = []
 
 	init(core: AgentCoreEngine) {
 		self.core = core
@@ -143,14 +144,17 @@ final class AgentApprovalCoordinator: @unchecked Sendable {
 			dismissPrompts(dismissed, outcome: .cancelled)
 		}
 		let (cancelledWaiter, orphanedContext): (PendingWaiter?, LAContext?) = lock.withLock {
-			cancelledWaiterIds.insert(waiterId)
-			if cancelledWaiterIds.count > 512 {
-				cancelledWaiterIds.removeFirst()
-			}
 			guard let promptId = promptByWaiterId.removeValue(forKey: waiterId),
 				let prompt = activePrompts[promptId],
 				let idx = prompt.waiters.firstIndex(where: { $0.waiterId == waiterId })
 			else {
+				if cancelledWaiterIds.insert(waiterId).inserted {
+					cancelledWaiterOrder.append(waiterId)
+					while cancelledWaiterOrder.count > 512 {
+						let oldest = cancelledWaiterOrder.removeFirst()
+						cancelledWaiterIds.remove(oldest)
+					}
+				}
 				return (nil, nil)
 			}
 			let waiter = prompt.waiters.remove(at: idx)
@@ -177,8 +181,16 @@ final class AgentApprovalCoordinator: @unchecked Sendable {
 	}
 
 	private static func sanitizePromptField(_ raw: String, maxChars: Int) -> String {
-		let cleaned = raw.unicodeScalars.map { scalar -> Character in
+		let cleaned = raw.unicodeScalars.compactMap { scalar -> Character? in
 			let v = scalar.value
+			if v == 0x00AD
+				|| (v >= 0x200B && v <= 0x200F)
+				|| (v >= 0x2028 && v <= 0x202E)
+				|| (v >= 0x2060 && v <= 0x206F)
+				|| v == 0xFEFF
+			{
+				return nil
+			}
 			if v < 0x20 || (v >= 0x7F && v <= 0x9F) || scalar == "\"" {
 				return " "
 			}
@@ -238,6 +250,7 @@ final class AgentApprovalCoordinator: @unchecked Sendable {
 		currentGeneration: UInt64,
 		nowMs: UInt64,
 		waiterId: String = UUID().uuidString,
+		promptTimeoutSeconds: TimeInterval = 115,
 		onWaiterRegistered: ((String) -> Bool)? = nil,
 		evaluate: ((LAContext, String, @escaping @Sendable (Bool, Error?) -> Void) -> Void)? = nil
 	) -> AgentApprovalOutcome {
@@ -305,6 +318,8 @@ final class AgentApprovalCoordinator: @unchecked Sendable {
 					environments: environments,
 					includesWrites: includesWrites
 				),
+				promptTimeoutSeconds: promptTimeoutSeconds,
+				requestNowMs: nowMs,
 				onWaiterRegistered: onWaiterRegistered,
 				evaluate: evaluate
 			)
@@ -318,6 +333,8 @@ final class AgentApprovalCoordinator: @unchecked Sendable {
 		promptId: String,
 		waiterId: String,
 		reason: String,
+		promptTimeoutSeconds: TimeInterval,
+		requestNowMs: UInt64,
 		onWaiterRegistered: ((String) -> Bool)?,
 		evaluate: ((LAContext, String, @escaping @Sendable (Bool, Error?) -> Void) -> Void)?
 	) -> AgentApprovalOutcome {
@@ -355,20 +372,29 @@ final class AgentApprovalCoordinator: @unchecked Sendable {
 
 		switch decision {
 		case .immediate(let outcome):
-			if outcome == .cancelled {
+			switch outcome {
+			case .cancelled, .unavailable:
 				_ = try? core.cancelWaiter(waiterId: waiterId)
+			default:
+				break
 			}
 			return outcome
 		case .leader(let ctx):
+			var leaderStillRegistered = true
 			if let onWaiterRegistered, !onWaiterRegistered(waiterId) {
 				cancelWaiter(waiterId)
-				return .cancelled
+				leaderStillRegistered = false
 			}
-			// Re-verify the prompt wasn't cancelled while `onWaiterRegistered` ran.
-			let stillLeaderActive: Bool = lock.withLock {
-				activePrompts[promptId] != nil && promptByWaiterId[waiterId] == promptId
+			// Check whether the prompt still has any surviving waiters separately
+			// from whether the leader itself was cancelled, so coalesced followers
+			// are never left hanging without an evaluator.
+			let promptStillAlive: Bool = lock.withLock {
+				if promptByWaiterId[waiterId] != promptId {
+					leaderStillRegistered = false
+				}
+				return activePrompts[promptId] != nil
 			}
-			guard stillLeaderActive else {
+			guard promptStillAlive else {
 				return waiter.outcome
 			}
 
@@ -383,7 +409,7 @@ final class AgentApprovalCoordinator: @unchecked Sendable {
 					boxedCtx.raw.invalidate()
 					return
 				}
-				let nowMs = UInt64(Date().timeIntervalSince1970 * 1000)
+				let nowMs = max(requestNowMs, UInt64(Date().timeIntervalSince1970 * 1000))
 				if success {
 					if let data = try? self.core.resolvePrompt(promptId: promptId, approved: true, nowMs: nowMs),
 						let parsed = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
@@ -403,12 +429,15 @@ final class AgentApprovalCoordinator: @unchecked Sendable {
 					}
 				} else {
 					boxedCtx.raw.invalidate()
-					// Only an explicit user cancel/deny starts the 60s decline cooldown;
-					// system interruptions (systemCancel, appCancel, userFallback, etc.)
-					// dismiss without penalizing the caller with a cooldown.
-					let laCode = (error as? LAError)?.code ?? (error as NSError?).flatMap { LAError.Code(rawValue: $0.code) }
-					let isExplicitUserDecline = (laCode == .userCancel || error == nil)
-					if isExplicitUserDecline {
+					// User cancel/deny and failed authentication start the 60s decline
+					// cooldown so retry loops cannot stack prompts; system interruptions
+					// (systemCancel, appCancel, userFallback) dismiss without cooldown.
+					let laCode: LAError.Code? = (error as? LAError)?.code ?? {
+						guard let nsErr = error as NSError?, nsErr.domain == LAError.errorDomain else { return nil }
+						return LAError.Code(rawValue: nsErr.code)
+					}()
+					let startsDeclineCooldown = (laCode == .userCancel || laCode == .authenticationFailed || error == nil)
+					if startsDeclineCooldown {
 						_ = try? self.core.resolvePrompt(promptId: promptId, approved: false, nowMs: nowMs)
 						self.finishPrompt(promptId: promptId, approved: false, context: boxedCtx.raw, outcome: .declined(retryAfterSecs: 60))
 					} else {
@@ -433,14 +462,28 @@ final class AgentApprovalCoordinator: @unchecked Sendable {
 					for wid in waiterIds { _ = try? core.cancelWaiter(waiterId: wid) }
 					let msg = canEvalError?.localizedDescription ?? "Authentication unavailable"
 					finishPrompt(promptId: promptId, approved: false, context: ctx, outcome: .unavailable(msg))
-					return .unavailable(msg)
+					return leaderStillRegistered ? .unavailable(msg) : waiter.outcome
 				}
 				ctx.evaluatePolicy(policy, localizedReason: reason, reply: finishEvaluation)
 			}
 
-			let waited = waiter.semaphore.wait(timeout: .now() + .seconds(115))
+			guard leaderStillRegistered else {
+				return waiter.outcome
+			}
+
+			let timeoutNanos = max(1, Int(promptTimeoutSeconds * 1_000_000_000))
+			let waited = waiter.semaphore.wait(timeout: .now() + .nanoseconds(timeoutNanos))
 			if waited == .timedOut {
-				cancelWaiter(waiterId)
+				// Cancel every remaining waiter (leader + coalesced followers) in core
+				// so the prompt does not linger in LPMAgentCore and poison retries.
+				let remainingWaiterIds: [String] = lock.withLock {
+					var ids = activePrompts[promptId]?.waiters.map(\.waiterId) ?? []
+					if !ids.contains(waiterId) { ids.append(waiterId) }
+					return ids
+				}
+				for wid in remainingWaiterIds {
+					_ = try? core.cancelWaiter(waiterId: wid)
+				}
 				dismissPrompts([promptId], outcome: .cancelled)
 				return .cancelled
 			}
@@ -451,7 +494,8 @@ final class AgentApprovalCoordinator: @unchecked Sendable {
 				cancelWaiter(waiterId)
 				return .cancelled
 			}
-			let waited = waiter.semaphore.wait(timeout: .now() + .seconds(115))
+			let timeoutNanos = max(1, Int(promptTimeoutSeconds * 1_000_000_000))
+			let waited = waiter.semaphore.wait(timeout: .now() + .nanoseconds(timeoutNanos))
 			if waited == .timedOut {
 				cancelWaiter(waiterId)
 				return .cancelled

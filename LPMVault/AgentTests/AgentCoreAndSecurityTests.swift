@@ -592,11 +592,16 @@ struct AgentCoreAndSecurityTests {
 		#expect(projectedOverrides.projected == true)
 		#expect(projectedOverrides.crossClassTaintedKeys == [["default", "LEAKED_IN_OVERRIDE"]])
 
-		// Scoped account matching includes numbered companion parts (e.g. history parts) and rejects foreign vaults.
+		// Scoped account matching includes numbered companion parts (3-hex-digit history parts) and rejects foreign vaults and malformed kinds/parts.
 		let b64 = AgentKeychainGroup.base64UrlVaultId(vaultId)
-		#expect(AgentService.isCanonicalVaultScopedAccount("\(AgentKeychainGroup.companionRecordPrefix)history:\(b64):0", vaultId: vaultId, allowedStageAccounts: []))
+		#expect(AgentService.isCanonicalVaultScopedAccount("\(AgentKeychainGroup.companionRecordPrefix)history:\(b64):000", vaultId: vaultId, allowedStageAccounts: []))
+		#expect(AgentService.isCanonicalVaultScopedAccount("\(AgentKeychainGroup.companionRecordPrefix)history:\(b64):0a9", vaultId: vaultId, allowedStageAccounts: []))
 		#expect(AgentService.isCanonicalVaultScopedAccount("\(AgentKeychainGroup.companionRecordPrefix)history-head:\(b64)", vaultId: vaultId, allowedStageAccounts: []))
-		#expect(!AgentService.isCanonicalVaultScopedAccount("\(AgentKeychainGroup.companionRecordPrefix)history:othervault:0", vaultId: vaultId, allowedStageAccounts: []))
+		#expect(!AgentService.isCanonicalVaultScopedAccount("\(AgentKeychainGroup.companionRecordPrefix)history:\(b64):0", vaultId: vaultId, allowedStageAccounts: []))
+		#expect(!AgentService.isCanonicalVaultScopedAccount("\(AgentKeychainGroup.companionRecordPrefix)history:\(b64):00g", vaultId: vaultId, allowedStageAccounts: []))
+		#expect(!AgentService.isCanonicalVaultScopedAccount("\(AgentKeychainGroup.companionRecordPrefix)features:\(b64)", vaultId: vaultId, allowedStageAccounts: []))
+		#expect(!AgentService.isCanonicalVaultScopedAccount("\(AgentKeychainGroup.companionRecordPrefix)BAD_KIND:\(b64)", vaultId: vaultId, allowedStageAccounts: []))
+		#expect(!AgentService.isCanonicalVaultScopedAccount("\(AgentKeychainGroup.companionRecordPrefix)history:othervault:000", vaultId: vaultId, allowedStageAccounts: []))
 
 		// Keychain access classification detects contradictory metadata fail-closed.
 		let access = AgentKeychainAccess()
@@ -604,20 +609,287 @@ struct AgentCoreAndSecurityTests {
 		#expect(access.classifyAccess(attributes: [kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlock as String]) == .contradictory)
 		#expect(access.classifyAccess(attributes: [kSecAttrAccessible as String: kSecAttrAccessibleWhenUnlockedThisDeviceOnly as String]) == .automatic)
 
-		// Collision-free generation packing never repeats when bindings reset while protection advances.
+		// Collision-free 64-bit generation hashing never repeats on swaps or 32-bit wraparound.
+		#expect(AgentService.combineGenerations(protection: 0, bindings: 0) == 0)
 		#expect(AgentService.combineGenerations(protection: 1, bindings: 3) != AgentService.combineGenerations(protection: 4, bindings: 0))
+		#expect(AgentService.combineGenerations(protection: 1, bindings: 0) != AgentService.combineGenerations(protection: 4_294_967_297, bindings: 0))
+		#expect(AgentService.combineGenerations(protection: 1, bindings: 2) != AgentService.combineGenerations(protection: 2, bindings: 1))
 
-		// §6.2 prompt phrasing includes "use and update" for writes and sanitizes caller strings.
+		// Prompt phrasing includes "use and update" for writes and strips bidi/zero-width spoof characters.
 		let reason = AgentApprovalCoordinator.promptReason(
-			appLabel: "Terminal",
-			agentQualifier: "Claude Code",
-			projectLabel: "my\n\"app\"",
+			appLabel: "Terminal\u{202E}",
+			agentQualifier: "Claude\u{200B}Code",
+			projectLabel: "my\n\"app\"\u{2066}spoof",
 			environmentClass: "production",
 			environments: ["prod"],
 			includesWrites: true
 		)
-		#expect(reason.contains("let Claude Code in Terminal use and update"))
+		#expect(reason.contains("let ClaudeCode in Terminal use and update"))
 		#expect(reason.contains("PRODUCTION secrets (prod)"))
 		#expect(!reason.contains("\n"))
+		#expect(!reason.contains("\u{202E}"))
+		#expect(!reason.contains("\u{200B}"))
+		#expect(!reason.contains("\u{2066}"))
+	}
+
+	@Test func blobProjectorFlagsPercentEncodedExcludedSecretsAcrossClasses() throws {
+		let rawJSON = Data("""
+		{
+		  "environments": {
+		    "development": {
+		      "ENCODED_CONN": "https://user:sec%2Fret%2B99%3D%21@example.com/db",
+		      "SAFE_VAR": "hello"
+		    },
+		    "production": {
+		      "PROD_TOKEN": "sec/ret+99=!"
+		    }
+		  }
+		}
+		""".utf8)
+		let projected = try #require(
+			AgentBlobProjector.projectValuesBlob(
+				raw: AgentSecretBytes(copying: rawJSON),
+				sensitiveEnvironments: [],
+				allowedClasses: ["development"]
+			)
+		)
+		#expect(projected.crossClassTaintedKeys == [["development", "ENCODED_CONN"]])
+	}
+
+	@Test func cancellingLeaderBeforeEvaluateStillEvaluatesForSurvivingCoalescedFollower() throws {
+		let engine = try AgentCoreEngine()
+		let coordinator = AgentApprovalCoordinator(core: engine)
+		let homeDigest = String(repeating: "f", count: 64)
+		let vaultId = "0123456789abcdef0123456789abcdef"
+		let nowMs: UInt64 = 1_800_000_000_000
+
+		let leaderRegistered = DispatchSemaphore(value: 0)
+		let allowLeaderCancel = DispatchSemaphore(value: 0)
+		let followerStarted = DispatchSemaphore(value: 0)
+		let group = DispatchGroup()
+
+		final class Box: @unchecked Sendable {
+			let lock = NSLock()
+			var leaderOutcome: AgentApprovalOutcome?
+			var followerOutcome: AgentApprovalOutcome?
+			var evalCount = 0
+		}
+		let box = Box()
+
+		group.enter()
+		DispatchQueue.global().async {
+			let out = coordinator.acquireWindow(
+				homeDigest: homeDigest,
+				credentialScope: nil,
+				vaultId: vaultId,
+				projectLabel: "my-app",
+				desktopSessionId: "501-100001",
+				environmentClass: "development",
+				appLabel: "Terminal",
+				agentQualifier: nil,
+				currentGeneration: 1,
+				nowMs: nowMs,
+				waiterId: "leader-1",
+				onWaiterRegistered: { _ in
+					leaderRegistered.signal()
+					_ = allowLeaderCancel.wait(timeout: .now() + .seconds(5))
+					// Leader disconnects before evaluate begins, after follower coalesced.
+					return false
+				},
+				evaluate: { _, _, reply in
+					box.lock.withLock { box.evalCount += 1 }
+					DispatchQueue.global().async {
+						reply(true, nil)
+					}
+				}
+			)
+			box.lock.withLock { box.leaderOutcome = out }
+			group.leave()
+		}
+
+		#expect(leaderRegistered.wait(timeout: .now() + .seconds(5)) == .success)
+
+		group.enter()
+		DispatchQueue.global().async {
+			let out = coordinator.acquireWindow(
+				homeDigest: homeDigest,
+				credentialScope: nil,
+				vaultId: vaultId,
+				projectLabel: "my-app",
+				desktopSessionId: "501-100001",
+				environmentClass: "development",
+				appLabel: "Terminal",
+				agentQualifier: nil,
+				currentGeneration: 1,
+				nowMs: nowMs + 10,
+				waiterId: "follower-1",
+				onWaiterRegistered: { _ in
+					followerStarted.signal()
+					return true
+				},
+				evaluate: { _, _, reply in
+					reply(true, nil)
+				}
+			)
+			box.lock.withLock { box.followerOutcome = out }
+			group.leave()
+		}
+
+		#expect(followerStarted.wait(timeout: .now() + .seconds(5)) == .success)
+		allowLeaderCancel.signal()
+		#expect(group.wait(timeout: .now() + .seconds(5)) == .success)
+
+		let result = box.lock.withLock { (box.leaderOutcome, box.followerOutcome, box.evalCount) }
+		#expect(result.0 == .cancelled)
+		#expect(result.2 == 1)
+		guard case .approved = result.1 else {
+			Issue.record("Expected surviving coalesced follower to be approved, got \(String(describing: result.1))")
+			return
+		}
+	}
+
+	@Test func leaderPromptTimeoutCancelsFollowerInCoreSoNextAcquirePromptsCleanly() throws {
+		let engine = try AgentCoreEngine()
+		let coordinator = AgentApprovalCoordinator(core: engine)
+		let homeDigest = String(repeating: "1", count: 64)
+		let vaultId = "0123456789abcdef0123456789abcdef"
+		let nowMs: UInt64 = 1_800_000_000_000
+
+		let evalEntered = DispatchSemaphore(value: 0)
+		let followerJoined = DispatchSemaphore(value: 0)
+		let group = DispatchGroup()
+
+		final class Box: @unchecked Sendable {
+			let lock = NSLock()
+			var leaderOutcome: AgentApprovalOutcome?
+			var followerOutcome: AgentApprovalOutcome?
+		}
+		let box = Box()
+
+		group.enter()
+		DispatchQueue.global().async {
+			let out = coordinator.acquireWindow(
+				homeDigest: homeDigest,
+				credentialScope: nil,
+				vaultId: vaultId,
+				projectLabel: "my-app",
+				desktopSessionId: "501-100001",
+				environmentClass: "development",
+				appLabel: "Terminal",
+				agentQualifier: nil,
+				currentGeneration: 1,
+				nowMs: nowMs,
+				waiterId: "leader-timeout",
+				promptTimeoutSeconds: 0.15,
+				evaluate: { _, _, _ in
+					// Simulate stalled Touch ID prompt that never replies.
+					evalEntered.signal()
+				}
+			)
+			box.lock.withLock { box.leaderOutcome = out }
+			group.leave()
+		}
+
+		#expect(evalEntered.wait(timeout: .now() + .seconds(5)) == .success)
+
+		group.enter()
+		DispatchQueue.global().async {
+			let out = coordinator.acquireWindow(
+				homeDigest: homeDigest,
+				credentialScope: nil,
+				vaultId: vaultId,
+				projectLabel: "my-app",
+				desktopSessionId: "501-100001",
+				environmentClass: "development",
+				appLabel: "Terminal",
+				agentQualifier: nil,
+				currentGeneration: 1,
+				nowMs: nowMs + 10,
+				waiterId: "follower-timeout",
+				promptTimeoutSeconds: 5.0,
+				onWaiterRegistered: { _ in
+					followerJoined.signal()
+					return true
+				},
+				evaluate: { _, _, reply in reply(true, nil) }
+			)
+			box.lock.withLock { box.followerOutcome = out }
+			group.leave()
+		}
+
+		#expect(followerJoined.wait(timeout: .now() + .seconds(5)) == .success)
+		#expect(group.wait(timeout: .now() + .seconds(5)) == .success)
+
+		let outcomes = box.lock.withLock { (box.leaderOutcome, box.followerOutcome) }
+		#expect(outcomes.0 == .cancelled)
+		#expect(outcomes.1 == .cancelled)
+
+		// Next acquire must get a brand-new prompt (not a stale resolved prompt ID) and succeed cleanly.
+		let retryOutcome = coordinator.acquireWindow(
+			homeDigest: homeDigest,
+			credentialScope: nil,
+			vaultId: vaultId,
+			projectLabel: "my-app",
+			desktopSessionId: "501-100001",
+			environmentClass: "development",
+			appLabel: "Terminal",
+			agentQualifier: nil,
+			currentGeneration: 1,
+			nowMs: nowMs + 500,
+			waiterId: "retry-after-timeout",
+			evaluate: { _, _, reply in reply(true, nil) }
+		)
+		guard case .approved = retryOutcome else {
+			Issue.record("Expected retry after leader+follower timeout to prompt and succeed, got \(retryOutcome)")
+			return
+		}
+	}
+
+	@Test func authenticationFailedStartsDeclineCooldown() throws {
+		let engine = try AgentCoreEngine()
+		let coordinator = AgentApprovalCoordinator(core: engine)
+		let homeDigest = String(repeating: "2", count: 64)
+		let vaultId = "0123456789abcdef0123456789abcdef"
+		let nowMs: UInt64 = 1_800_000_000_000
+
+		let first = coordinator.acquireWindow(
+			homeDigest: homeDigest,
+			credentialScope: nil,
+			vaultId: vaultId,
+			projectLabel: "my-app",
+			desktopSessionId: "501-100001",
+			environmentClass: "development",
+			appLabel: "Terminal",
+			agentQualifier: nil,
+			currentGeneration: 1,
+			nowMs: nowMs,
+			evaluate: { _, _, reply in
+				reply(false, NSError(domain: LAError.errorDomain, code: LAError.authenticationFailed.rawValue))
+			}
+		)
+		guard case .declined = first else {
+			Issue.record("Expected authenticationFailed to decline with cooldown, got \(first)")
+			return
+		}
+
+		let second = coordinator.acquireWindow(
+			homeDigest: homeDigest,
+			credentialScope: nil,
+			vaultId: vaultId,
+			projectLabel: "my-app",
+			desktopSessionId: "501-100001",
+			environmentClass: "development",
+			appLabel: "Terminal",
+			agentQualifier: nil,
+			currentGeneration: 1,
+			nowMs: nowMs + 100,
+			evaluate: { _, _, reply in
+				reply(true, nil)
+			}
+		)
+		guard case .declined = second else {
+			Issue.record("Expected immediate retry after authenticationFailed to hit cooldown, got \(second)")
+			return
+		}
 	}
 }

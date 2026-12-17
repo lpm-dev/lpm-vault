@@ -82,17 +82,14 @@ final class AgentListenerManager: @unchecked Sendable {
 
 			var ownedFds = pgPorts.compactMap { newlyBoundPg[$0] }
 
+			var joinedHttpPort: UInt16?
 			if let httpPort {
-				if var shared = sharedHttpListenersByPort[httpPort] {
-					shared.sessionIds.insert(sessionId)
-					sharedHttpListenersByPort[httpPort] = shared
-					httpPortBySession[sessionId] = httpPort
+				if let shared = sharedHttpListenersByPort[httpPort] {
+					joinedHttpPort = httpPort
 					ownedFds.append(shared.fd)
 				} else {
 					let fd = try Self.createLoopbackListener(port: httpPort, allowReuse: false)
 					newlyBoundHttp = (httpPort, fd)
-					sharedHttpListenersByPort[httpPort] = SharedHttpListener(fd: fd, sessionIds: [sessionId])
-					httpPortBySession[sessionId] = httpPort
 					ownedFds.append(fd)
 				}
 			}
@@ -109,6 +106,14 @@ final class AgentListenerManager: @unchecked Sendable {
 				dupFds.append(dup)
 			}
 
+			if let joinedHttpPort, var shared = sharedHttpListenersByPort[joinedHttpPort] {
+				shared.sessionIds.insert(sessionId)
+				sharedHttpListenersByPort[joinedHttpPort] = shared
+				httpPortBySession[sessionId] = joinedHttpPort
+			} else if let newlyBoundHttp {
+				sharedHttpListenersByPort[newlyBoundHttp.port] = SharedHttpListener(fd: newlyBoundHttp.fd, sessionIds: [sessionId])
+				httpPortBySession[sessionId] = newlyBoundHttp.port
+			}
 			pgListenersBySession[sessionId] = newlyBoundPg
 			if !unixSocketBindings.isEmpty {
 				allowedUnixSocketsBySession[sessionId] = unixSocketBindings
@@ -120,8 +125,6 @@ final class AgentListenerManager: @unchecked Sendable {
 				Darwin.close(fd)
 			}
 			if let newlyBoundHttp {
-				sharedHttpListenersByPort.removeValue(forKey: newlyBoundHttp.port)
-				httpPortBySession.removeValue(forKey: sessionId)
 				Darwin.close(newlyBoundHttp.fd)
 			}
 			throw error
@@ -131,8 +134,6 @@ final class AgentListenerManager: @unchecked Sendable {
 				Darwin.close(fd)
 			}
 			if let newlyBoundHttp {
-				sharedHttpListenersByPort.removeValue(forKey: newlyBoundHttp.port)
-				httpPortBySession.removeValue(forKey: sessionId)
 				Darwin.close(newlyBoundHttp.fd)
 			}
 			throw .bindFailed(port: httpPort ?? pgPorts.first ?? 0, errno: EIO)

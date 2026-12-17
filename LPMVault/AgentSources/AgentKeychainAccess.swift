@@ -647,17 +647,32 @@ enum AgentBlobProjector {
 		return true
 	}
 
+	private static let urlUnreservedCharacters = CharacterSet(charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~")
+
 	private static func matchesAnyExcludedSecret(_ candidate: String, secrets: [String]) -> Bool {
+		let candidateDecoded = candidate.removingPercentEncoding
 		for secret in secrets {
-			if secret.utf8.count <= 8 {
-				if containsAtWordBoundary(haystack: candidate, needle: secret) {
-					return true
-				}
-			} else if candidate.contains(secret) {
+			if matchesSingleSecret(candidate, secret: secret) {
+				return true
+			}
+			if let candidateDecoded, candidateDecoded != candidate, matchesSingleSecret(candidateDecoded, secret: secret) {
+				return true
+			}
+			if let encoded = secret.addingPercentEncoding(withAllowedCharacters: urlUnreservedCharacters),
+				encoded != secret,
+				matchesSingleSecret(candidate, secret: encoded)
+			{
 				return true
 			}
 		}
 		return false
+	}
+
+	private static func matchesSingleSecret(_ candidate: String, secret: String) -> Bool {
+		if secret.unicodeScalars.count <= 8 {
+			return containsAtWordBoundary(haystack: candidate, needle: secret)
+		}
+		return candidate.contains(secret)
 	}
 
 	private static func containsAtWordBoundary(haystack: String, needle: String) -> Bool {
