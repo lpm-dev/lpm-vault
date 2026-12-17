@@ -169,7 +169,9 @@ struct VaultCLIStatusSettingsSection: View {
 
 /// Status and registration controls for `LPM Vault Agent.app`.
 struct VaultAgentHelperSettingsSection: View {
-	@State private var status = AgentRegistrationService.shared.status
+	@State private var status: AgentRegistrationStatus = .notRegistered
+	@State private var isUpdateDeferred = false
+	@State private var isBusy = false
 	@State private var errorMessage: String?
 
 	var body: some View {
@@ -181,25 +183,20 @@ struct VaultAgentHelperSettingsSection: View {
 			) {
 				HStack(spacing: 8) {
 					if status == .requiresApproval {
-						VaultBarButton(title: "Open Login Items…", filled: true, height: 28) {
+						VaultBarButton(title: "Open Login Items…", filled: true, disabled: isBusy, height: 28) {
 							AgentRegistrationService.shared.openLoginItemsSettings()
 						}
 					} else if status == .notRegistered {
-						VaultBarButton(title: "Enable Helper", filled: true, height: 28) {
-							do {
-								status = try AgentRegistrationService.shared.registerIfNeeded()
-								errorMessage = nil
-							} catch {
-								errorMessage = error.localizedDescription
-							}
+						VaultBarButton(title: isBusy ? "Enabling…" : "Enable Helper", filled: true, disabled: isBusy, height: 28) {
+							enableHelper()
 						}
 					}
-					VaultBarButton(title: "Refresh", height: 28) {
-						status = AgentRegistrationService.shared.status
+					VaultBarButton(title: "Refresh", disabled: isBusy, height: 28) {
+						Task { await refreshStatus() }
 					}
 				}
 			}
-			if AgentRegistrationService.shared.isUpdateReregistrationDeferred {
+			if isUpdateDeferred {
 				VaultHairline()
 				Text("Updating finishes when your open approvals end.")
 					.font(.system(size: 11.5))
@@ -212,7 +209,33 @@ struct VaultAgentHelperSettingsSection: View {
 					.foregroundStyle(VaultPalette.redText)
 			}
 		}
-		.onAppear { status = AgentRegistrationService.shared.status }
+		.task { await refreshStatus() }
+	}
+
+	private func refreshStatus() async {
+		let result = await BlockingWork.run {
+			(AgentRegistrationService.shared.status, AgentRegistrationService.shared.isUpdateReregistrationDeferred)
+		}
+		guard !Task.isCancelled else { return }
+		status = result.0
+		isUpdateDeferred = result.1
+	}
+
+	private func enableHelper() {
+		isBusy = true
+		errorMessage = nil
+		Task {
+			defer { isBusy = false }
+			do {
+				let updated = try await BlockingWork.run {
+					try AgentRegistrationService.shared.registerIfNeeded()
+				}
+				status = updated
+				isUpdateDeferred = AgentRegistrationService.shared.isUpdateReregistrationDeferred
+			} catch {
+				errorMessage = error.localizedDescription
+			}
+		}
 	}
 
 	private var detailText: String {

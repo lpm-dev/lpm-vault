@@ -24,6 +24,8 @@ struct VaultProjectSettingsView: View {
 	@State private var historyReadFailed = false
 	@State private var historyFailure: String?
 	@State private var confirmsHistoryOff = false
+	@State private var confirmsHidingOff = false
+	@State private var managingBindingTarget: BrokerConversionTarget?
 	@State private var changingHistory = false
 	@State private var isChoosingFolder = false
 	/// A folder being chosen, which leaving the page stops before it's taken.
@@ -67,6 +69,11 @@ struct VaultProjectSettingsView: View {
 						cliApprovalRow
 						VaultHairline()
 						secretHidingRow
+						let bindings = store.brokerBindings(for: project.id)
+						if !bindings.isEmpty {
+							VaultHairline()
+							brokeredBindingsRow(bindings)
+						}
 					}
 					section("HISTORY") { historyRow }
 					section("DANGER ZONE") { deleteRow }
@@ -91,6 +98,22 @@ struct VaultProjectSettingsView: View {
 				title: "Turn off local history for \(project.name)?",
 				message: "LPM deletes this project’s history on this Mac and stops recording changes. Values stay as they are. Deleting means LPM Vault and the LPM CLI can’t read the history any more. Copies in Time Machine, APFS snapshots or other backups of this Mac can remain. Turning history back on starts an empty history.",
 				actions: [.init(title: "Turn Off and Delete") { setHistory(enabled: false) }])
+		}
+		.vaultConfirmation(isPresented: $confirmsHidingOff) {
+			VaultConfirmation(
+				symbol: "eye.slash",
+				title: "Turn off secret hiding for \(project.name.escapingDirectionControls)?",
+				message: "AI agents and CLI commands will be able to read raw values directly again.",
+				actions: [
+					.init(title: "Turn Off Hiding") {
+						Task { _ = await store.setProjectHidingEnabled(false, for: project) }
+					}
+				]
+			)
+		}
+		.sheet(item: $managingBindingTarget) { target in
+			BrokerConversionSheet(store: store, project: project, target: target)
+				.vaultPrivacyProtected(isObscured)
 		}
 		.task(id: nameFocusRequest) {
 			// VoiceOver lands on the page's title, or follows focus to the name Rename edits.
@@ -330,13 +353,50 @@ struct VaultProjectSettingsView: View {
 			Toggle("Hide secrets from AI agents", isOn: Binding(
 				get: { isProtected },
 				set: { enabled in
-					Task { _ = await store.setProjectHidingEnabled(enabled, for: project) }
+					if enabled {
+						Task { _ = await store.setProjectHidingEnabled(true, for: project) }
+					} else {
+						confirmsHidingOff = true
+					}
 				}
 			))
 			.toggleStyle(VaultSwitchStyle())
 			.controlSize(.small)
 			.disabled(store.isUpdatingProtection || !store.canUseLocalSecrets || (isProtected && hasBindings))
 			.accessibilityIdentifier("project-settings-hide-secrets")
+		}
+	}
+
+	private func brokeredBindingsRow(_ bindings: [ProjectBindingsRecord.BindingRecord]) -> some View {
+		row("Through LPM credentials") {
+			VStack(alignment: .leading, spacing: 6) {
+				ForEach(bindings, id: \.id) { binding in
+					HStack(spacing: 8) {
+						VaultKeyProtectionBadge(kind: .throughLPM, compact: true)
+						VStack(alignment: .leading, spacing: 1) {
+							Text("\(binding.key) · \(VaultProject.displayName(for: binding.environment))")
+								.font(VaultTypography.tabular(12, .medium))
+								.foregroundStyle(VaultPalette.textPrimary)
+							Text(binding.hiddenForm.escapingDirectionControls)
+								.font(VaultTypography.tabular(11))
+								.foregroundStyle(VaultPalette.textTertiary)
+								.lineLimit(1)
+								.truncationMode(.middle)
+						}
+						Spacer(minLength: 8)
+						VaultBarButton(title: "Manage…", height: 24) {
+							managingBindingTarget = BrokerConversionTarget(
+								projectId: project.id,
+								environment: binding.environment,
+								key: binding.key,
+								existingBindingId: binding.id
+							)
+						}
+					}
+				}
+			}
+		} controls: {
+			EmptyView()
 		}
 	}
 

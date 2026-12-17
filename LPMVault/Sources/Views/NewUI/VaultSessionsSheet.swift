@@ -12,12 +12,20 @@ struct VaultSessionsSheet: View {
 	@State private var logEntries: [AgentSessionLogEntry] = []
 	@State private var logError: String?
 	@State private var isLoadingLog = false
+	@State private var isMutating = false
 
 	enum Tab: String, CaseIterable, Identifiable {
 		case active = "Windows & Sessions"
 		case alerts = "Security Alerts"
 		case log = "Activity Log"
 		var id: String { rawValue }
+	}
+
+	private struct SessionWindowGroupKey: Hashable {
+		let vaultId: String
+		let environmentClass: String
+		let appLabel: String
+		let agentQualifier: String?
 	}
 
 	private var snapshot: AgentManageSnapshot? { store.agentSnapshot }
@@ -41,7 +49,7 @@ struct VaultSessionsSheet: View {
 				VaultBarButton(
 					systemImage: "arrow.clockwise",
 					title: store.isRefreshingAgentState ? "Refreshing…" : "Refresh",
-					disabled: store.isRefreshingAgentState,
+					disabled: store.isRefreshingAgentState || isMutating,
 					height: 26
 				) {
 					Task {
@@ -77,8 +85,8 @@ struct VaultSessionsSheet: View {
 
 			VaultSheetFooter {
 				if let snapshot, snapshot.hasOpenApprovalsOrSessions {
-					VaultBarButton(title: "End All Windows & Sessions") {
-						Task {
+					VaultBarButton(title: "End All Windows & Sessions", disabled: isMutating) {
+						runMutation {
 							await store.revokeAllAgentWindows()
 							await store.revokeAllAgentSessions()
 						}
@@ -95,8 +103,10 @@ struct VaultSessionsSheet: View {
 		.task {
 			await store.refreshAgentState()
 		}
-		.onChange(of: selectedTab) { _, tab in
-			if tab == .log { Task { await loadLog() } }
+		.task(id: selectedTab) {
+			if selectedTab == .log {
+				await loadLog()
+			}
 		}
 	}
 
@@ -141,21 +151,51 @@ struct VaultSessionsSheet: View {
 				detail: "When a CLI command accesses a protected project, its window and nested database or API sessions appear here."
 			)
 		} else {
+			let groupedSessions = Dictionary(grouping: sessions) { session in
+				SessionWindowGroupKey(
+					vaultId: session.vaultId,
+					environmentClass: session.environmentClass,
+					appLabel: session.appLabel,
+					agentQualifier: session.agentQualifier
+				)
+			}
+			let windowKeys = Set(windows.map {
+				SessionWindowGroupKey(
+					vaultId: $0.vaultId,
+					environmentClass: $0.environmentClass,
+					appLabel: $0.appLabel,
+					agentQualifier: $0.agentQualifier
+				)
+			})
+			let projectNamesById = Dictionary(uniqueKeysWithValues: store.projects.map { ($0.id, $0.name) })
+
 			if !windows.isEmpty {
 				Text("APPROVAL WINDOWS").vaultSectionLabel()
 				ForEach(windows) { window in
-					windowCard(window, nestedSessions: sessions.filter {
-						$0.vaultId == window.vaultId && $0.environmentClass == window.environmentClass && $0.appLabel == window.appLabel
-					})
+					let key = SessionWindowGroupKey(
+						vaultId: window.vaultId,
+						environmentClass: window.environmentClass,
+						appLabel: window.appLabel,
+						agentQualifier: window.agentQualifier
+					)
+					windowCard(
+						window,
+						projectName: projectNamesById[window.vaultId] ?? window.vaultId,
+						nestedSessions: groupedSessions[key] ?? []
+					)
 				}
 			}
 
-			let matchedSessionIds = Set(windows.flatMap { window in
-				sessions.filter {
-					$0.vaultId == window.vaultId && $0.environmentClass == window.environmentClass && $0.appLabel == window.appLabel
-				}.map(\.sessionId)
-			})
-			let standaloneSessions = sessions.filter { !matchedSessionIds.contains($0.sessionId) }
+			let standaloneSessions = sessions.filter { session in
+				!windowKeys.contains(
+					SessionWindowGroupKey(
+						vaultId: session.vaultId,
+						environmentClass: session.environmentClass,
+						appLabel: session.appLabel,
+						agentQualifier: session.agentQualifier
+					)
+				)
+			}
 			if !standaloneSessions.isEmpty {
 				Text("BROKER SESSIONS").vaultSectionLabel()
 				ForEach(standaloneSessions) { session in
@@ -168,28 +208,32 @@ struct VaultSessionsSheet: View {
 		}
 	}
 
-	private func windowCard(_ window: AgentApprovalWindowSummary, nestedSessions: [AgentActiveSessionSummary]) -> some View {
-		let projectName = store.projects.first { $0.id == window.vaultId }?.name ?? window.vaultId
+	private func windowCard(
+		_ window: AgentApprovalWindowSummary,
+		projectName: String,
+		nestedSessions: [AgentActiveSessionSummary]
+	) -> some View {
+		let isProduction = window.environmentClass == "production"
 		return VStack(alignment: .leading, spacing: 10) {
 			HStack(alignment: .top, spacing: 10) {
 				VStack(alignment: .leading, spacing: 3) {
 					HStack(spacing: 6) {
-						Text(window.appLabel)
+						Text(window.appLabel.escapingDirectionControls)
 							.font(.system(size: 13, weight: .semibold))
 							.foregroundStyle(VaultPalette.textPrimary)
 						if let qualifier = window.agentQualifier, !qualifier.isEmpty {
-							Text("· \(qualifier)")
+							Text("· \(qualifier.escapingDirectionControls)")
 								.font(.system(size: 12))
 								.foregroundStyle(VaultPalette.textSecondary)
 						}
-						Text(window.environmentClass)
+						Text(isProduction ? "PRODUCTION" : window.environmentClass)
 							.font(.system(size: 10.5, weight: .medium))
-							.foregroundStyle(window.environmentClass == "live" ? VaultPalette.redText : VaultPalette.textSecondary)
+							.foregroundStyle(isProduction ? VaultPalette.redText : VaultPalette.textSecondary)
 							.padding(.horizontal, 6)
 							.padding(.vertical, 2)
-							.background(RoundedRectangle(cornerRadius: 4).fill(window.environmentClass == "live" ? VaultPalette.redTint : VaultPalette.neutralTint))
+							.background(RoundedRectangle(cornerRadius: 4).fill(isProduction ? VaultPalette.redTint : VaultPalette.neutralTint))
 					}
-					Text(projectName)
+					Text(projectName.escapingDirectionControls)
 						.font(.system(size: 12))
 						.foregroundStyle(VaultPalette.textSecondary)
 					Text("Approved \(formatTime(window.approvedAtMs)) · Last used \(formatTime(window.lastUsedAtMs)) · Ends by \(formatTime(min(window.idleExpiresAtMs, window.hardExpiresAtMs)))")
@@ -199,8 +243,8 @@ struct VaultSessionsSheet: View {
 
 				Spacer()
 
-				VaultBarButton(title: "End", height: 24) {
-					Task { await store.revokeAgentWindow(window.windowId) }
+				VaultBarButton(title: "End", disabled: isMutating, height: 24) {
+					runMutation { await store.revokeAgentWindow(window.windowId) }
 				}
 			}
 
@@ -223,7 +267,7 @@ struct VaultSessionsSheet: View {
 		HStack(alignment: .top, spacing: 8) {
 			VStack(alignment: .leading, spacing: 2) {
 				HStack(spacing: 6) {
-					Text(session.commandLabel ?? "Broker session")
+					Text((session.commandLabel ?? "Broker session").escapingDirectionControls)
 						.font(VaultTypography.tabular(11.5))
 						.foregroundStyle(VaultPalette.textPrimary)
 					Text("(\(VaultProject.displayName(for: session.environment)))")
@@ -231,7 +275,7 @@ struct VaultSessionsSheet: View {
 						.foregroundStyle(VaultPalette.textTertiary)
 				}
 				if let root = session.projectRoot, !root.isEmpty {
-					Text((root as NSString).abbreviatingWithTildeInPath)
+					Text((root as NSString).abbreviatingWithTildeInPath.escapingDirectionControls)
 						.font(VaultTypography.tabular(11))
 						.foregroundStyle(VaultPalette.textTertiary)
 						.lineLimit(1)
@@ -245,7 +289,7 @@ struct VaultSessionsSheet: View {
 						Text("\(session.httpBindingCount) API")
 					}
 					if !session.touchedDatabases.isEmpty {
-						Text("Databases: \(session.touchedDatabases.joined(separator: ", "))")
+						Text("Databases: \(session.touchedDatabases.map(\.escapingDirectionControls).joined(separator: ", "))")
 					}
 					let totalUses = session.bindingUseCounts.values.reduce(0, +)
 					if totalUses > 0 {
@@ -258,8 +302,8 @@ struct VaultSessionsSheet: View {
 
 			Spacer()
 
-			VaultBarButton(title: "End Session", height: 22) {
-				Task { await store.revokeAgentSession(session.sessionId) }
+			VaultBarButton(title: "End Session", disabled: isMutating, height: 22) {
+				runMutation { await store.revokeAgentSession(session.sessionId) }
 			}
 		}
 	}
@@ -280,7 +324,7 @@ struct VaultSessionsSheet: View {
 						Image(systemName: alert.acknowledged ? "checkmark.circle" : "exclamationmark.shield.fill")
 							.foregroundStyle(alert.acknowledged ? VaultPalette.textTertiary : VaultPalette.redText)
 						VStack(alignment: .leading, spacing: 3) {
-							Text(alert.summary)
+							Text(alert.summary.escapingDirectionControls)
 								.font(.system(size: 12.5, weight: alert.acknowledged ? .regular : .semibold))
 								.foregroundStyle(VaultPalette.textPrimary)
 							Text("\(alert.kind) · \(formatTime(alert.timestampMs))")
@@ -292,13 +336,13 @@ struct VaultSessionsSheet: View {
 
 					HStack(spacing: 8) {
 						if !alert.acknowledged {
-							VaultBarButton(title: "Mark Read", height: 24) {
-								Task { await store.acknowledgeAgentAlert(alert.alertId) }
+							VaultBarButton(title: "Mark Read", disabled: isMutating, height: 24) {
+								runMutation { await store.acknowledgeAgentAlert(alert.alertId) }
 							}
 						}
 						if alert.holdsBinding, let bindingId = alert.bindingId {
-							VaultBarButton(title: "Release Held Binding", filled: true, height: 24) {
-								Task { await store.releaseHeldBinding(vaultId: alert.vaultId, bindingId: bindingId) }
+							VaultBarButton(title: "Release Held Binding", filled: true, disabled: isMutating, height: 24) {
+								runMutation { await store.releaseHeldBinding(vaultId: alert.vaultId, bindingId: bindingId) }
 							}
 						}
 					}
@@ -325,39 +369,41 @@ struct VaultSessionsSheet: View {
 				detail: "Secret-free entries show binding, host, method, path prefix, status class, bytes, duration, and outcome."
 			)
 		} else {
-			ForEach(Array(logEntries.enumerated()), id: \.offset) { _, entry in
-				HStack(spacing: 8) {
-					Text(formatTime(entry.timestampMs))
-						.font(VaultTypography.tabular(10.5))
-						.foregroundStyle(VaultPalette.textTertiary)
-					Text(entry.bindingKey ?? entry.kind)
-						.font(VaultTypography.tabular(11))
-						.foregroundStyle(VaultPalette.textPrimary)
-					if let host = entry.host {
-						Text(host)
-							.font(VaultTypography.tabular(11))
-							.foregroundStyle(VaultPalette.textSecondary)
-					}
-					if let method = entry.method, let path = entry.pathPrefix {
-						Text("\(method) \(path)")
-							.font(VaultTypography.tabular(11))
-							.foregroundStyle(VaultPalette.textSecondary)
-							.lineLimit(1)
-							.truncationMode(.middle)
-					}
-					Spacer()
-					if let status = entry.statusClass {
-						Text("\(status)")
+			LazyVStack(alignment: .leading, spacing: 6) {
+				ForEach(Array(logEntries.enumerated()), id: \.offset) { _, entry in
+					HStack(spacing: 8) {
+						Text(formatTime(entry.timestampMs))
 							.font(VaultTypography.tabular(10.5))
-							.foregroundStyle(VaultPalette.textSecondary)
+							.foregroundStyle(VaultPalette.textTertiary)
+						Text((entry.bindingKey ?? entry.kind).escapingDirectionControls)
+							.font(VaultTypography.tabular(11))
+							.foregroundStyle(VaultPalette.textPrimary)
+						if let host = entry.host {
+							Text(host.escapingDirectionControls)
+								.font(VaultTypography.tabular(11))
+								.foregroundStyle(VaultPalette.textSecondary)
+						}
+						if let method = entry.method, let path = entry.pathPrefix {
+							Text("\(method) \(path)".escapingDirectionControls)
+								.font(VaultTypography.tabular(11))
+								.foregroundStyle(VaultPalette.textSecondary)
+								.lineLimit(1)
+								.truncationMode(.middle)
+						}
+						Spacer()
+						if let status = entry.statusClass {
+							Text("\(status)")
+								.font(VaultTypography.tabular(10.5))
+								.foregroundStyle(VaultPalette.textSecondary)
+						}
+						Text(entry.outcome)
+							.font(.system(size: 10.5, weight: .medium))
+							.foregroundStyle(entry.outcome == "substituted" || entry.outcome == "ok" ? VaultPalette.greenTintText : VaultPalette.orangeTintText)
 					}
-					Text(entry.outcome)
-						.font(.system(size: 10.5, weight: .medium))
-						.foregroundStyle(entry.outcome == "substituted" || entry.outcome == "ok" ? VaultPalette.greenTintText : VaultPalette.orangeTintText)
+					.padding(.vertical, 5)
+					.padding(.horizontal, 10)
+					.background(RoundedRectangle(cornerRadius: 6).fill(VaultPalette.card))
 				}
-				.padding(.vertical, 5)
-				.padding(.horizontal, 10)
-				.background(RoundedRectangle(cornerRadius: 6).fill(VaultPalette.card))
 			}
 		}
 	}
@@ -378,6 +424,14 @@ struct VaultSessionsSheet: View {
 		}
 		.frame(maxWidth: .infinity)
 		.padding(.vertical, 40)
+	}
+
+	private func runMutation(_ body: @escaping @MainActor () async -> Void) {
+		isMutating = true
+		Task {
+			defer { isMutating = false }
+			await body()
+		}
 	}
 
 	private func loadLog() async {
@@ -483,18 +537,26 @@ struct AgentOnboardingSheet: View {
 	private func enableHelper() {
 		isEnabling = true
 		registrationError = nil
+		needsSystemSettingsApproval = false
 		Task {
 			defer { isEnabling = false }
 			_ = try? await UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound])
 			do {
-				let status = try AgentRegistrationService.shared.registerIfNeeded()
-				if status == .requiresApproval {
-					needsSystemSettingsApproval = true
-					return
+				let status = try await BlockingWork.run {
+					try AgentRegistrationService.shared.registerIfNeeded()
 				}
-				store.markAgentOnboardingCompleted()
-				await store.refreshAgentState()
-				dismiss()
+				switch status {
+				case .enabled:
+					store.markAgentOnboardingCompleted()
+					await store.refreshAgentState()
+					dismiss()
+				case .requiresApproval:
+					needsSystemSettingsApproval = true
+				case .notFound:
+					registrationError = "LPM Vault Agent isn’t bundled in this development build. Install a signed release build to enable the background helper."
+				case .notRegistered:
+					registrationError = "macOS didn’t complete registration for LPM Vault Agent. Try again or enable it in System Settings → Login Items & Extensions."
+				}
 			} catch {
 				registrationError = error.localizedDescription
 			}

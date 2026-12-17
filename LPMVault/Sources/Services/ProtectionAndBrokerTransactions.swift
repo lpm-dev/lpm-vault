@@ -778,9 +778,10 @@ extension SharedKeychainStore {
 		}
 	}
 
-	/// Updates an existing brokered binding's metadata (e.g. widening hosts,
-	/// path prefixes, placements, or TLS trust preset) while keeping its stored
-	/// credential bytes intact, bumping generation and updating the shared mirror.
+	/// Updates an existing brokered binding's allow-listed mutable metadata
+	/// (for example allowed hosts, placements, path policy, or TLS trust) while
+	/// preserving immutable identity/target fields, re-validating full invariants,
+	/// and rolling back broker records if updating the shared mirror fails.
 	func updateBrokeredBinding(
 		vaultId: String,
 		binding: ProjectBindingsRecord.BindingRecord
@@ -788,7 +789,10 @@ extension SharedKeychainStore {
 		try VaultKeychainTransactionLock.withLock {
 			try ensureRecoveredUnlocked()
 			guard let brokerStore else {
-				throw KeychainStoreError.status(operation: "access broker Keychain group", code: errSecUnimplemented)
+				throw KeychainStoreError.brokered(
+					code: "brokered.store_unavailable",
+					message: "Broker Keychain group is unavailable."
+				)
 			}
 			guard let existing = try brokerStore.readBindings(vaultId: vaultId),
 				let index = existing.record.bindings.firstIndex(where: { $0.id == binding.id })
@@ -798,28 +802,77 @@ extension SharedKeychainStore {
 					message: "The brokered binding no longer exists."
 				)
 			}
-			guard let currentMarker = try markerUnlocked(vaultId) else {
+			guard let currentMarker = try markerUnlocked(vaultId),
+				let currentProtection = try effectiveProtectionUnlocked(vaultId: vaultId)
+			else {
 				throw KeychainStoreError.brokered(
 					code: "brokered.protection_required",
 					message: "Turn on secret hiding before editing brokered credentials."
 				)
 			}
 
+			let original = existing.record.bindings[index]
+			var replacement = original
+			replacement.label = binding.label
+			replacement.hiddenForm = binding.hiddenForm
+			replacement.policy = binding.policy
+
+			switch (original.spec, binding.spec) {
+			case (.postgresql(var origPg), .postgresql(let nextPg)):
+				origPg.trust = nextPg.trust
+				origPg.keptParams = nextPg.keptParams
+				origPg.routingOptions = nextPg.routingOptions
+				origPg.requireChannelBinding = nextPg.requireChannelBinding
+				origPg.requireAuth = nextPg.requireAuth
+				replacement.spec = .postgresql(origPg)
+			case (.http(var origHttp), .http(let nextHttp)):
+				origHttp.hosts = nextHttp.hosts
+				origHttp.placements = nextHttp.placements
+				origHttp.pathPolicy = nextHttp.pathPolicy
+				origHttp.upstreamTrust = nextHttp.upstreamTrust
+				origHttp.redactResponseFields = nextHttp.redactResponseFields
+				origHttp.isAdminClass = origHttp.isAdminClass || nextHttp.isAdminClass
+				replacement.spec = .http(origHttp)
+			default:
+				throw KeychainStoreError.brokered(
+					code: "brokered.kind_mismatch",
+					message: "Cannot change a brokered binding’s protocol kind."
+				)
+			}
+
 			var updated = existing.record
 			let nextGeneration = updated.generation + 1
-			var replacement = binding
 			replacement.generation = nextGeneration
 			updated.generation = nextGeneration
 			updated.bindings[index] = replacement
 
+			let rawValues = try readUnlocked(account: vaultId).map { try decodeRawEnvironments($0) } ?? [:]
+			let rawKeys = rawValues.compactMapValues { map in map.isEmpty ? nil : map.keys.sorted() }
+			let overridesAccount = try engine { try CompanionEngine.recordAccount(kind: "overrides", vaultId: vaultId) }
+			let existingOverrides = try readUnlocked(account: overridesAccount)
+			let overrideKeys = try currentOverrideKeysUnlocked(vaultId: vaultId, marker: currentMarker, record: existingOverrides)
+			let protectionData = try brokeredCall { try currentProtection.encoded() }
+			let hasCloudSync = try hasCloudSyncUnlocked(vaultId: vaultId)
+
 			let updatedBindingsData = try brokeredCall { try updated.encoded() }
 			let validated = try brokeredCall {
-				try BrokeredEngine.validateBindings(vaultId: vaultId, bindings: updatedBindingsData)
+				try BrokeredEngine.validateBindings(
+					vaultId: vaultId,
+					bindings: updatedBindingsData,
+					invariants: .init(
+						valuesItemExists: true,
+						rawKeys: rawKeys,
+						overrideKeys: overrideKeys,
+						protection: protectionData,
+						hasCloudSync: hasCloudSync
+					)
+				)
 			}
 
+			let previousCreds = try brokerStore.readCredentials(vaultId: vaultId)
 			var entries: [BrokeredEngine.CredentialEntry] = []
-			if let existingCreds = try brokerStore.readCredentials(vaultId: vaultId) {
-				let extracted = try brokeredCall { try BrokeredEngine.extractBase64Credentials(from: existingCreds) }
+			if let previousCreds {
+				let extracted = try brokeredCall { try BrokeredEngine.extractBase64Credentials(from: previousCreds) }
 				for entry in extracted {
 					let rawSecret = try brokeredCall { try BrokeredEngine.decodeBase64Secret(entry.base64) }
 					entries.append(.init(bindingId: entry.bindingId, secret: rawSecret))
@@ -834,17 +887,25 @@ extension SharedKeychainStore {
 				)
 			}
 			let access = try verifiedValuesAccessUnlocked(vaultId: vaultId)
-			_ = try brokerStore.writeBindings(updated)
-			try brokerStore.writeCredentials(vaultId: vaultId, record: encodedCreds, access: access)
-
 			let txns = try brokeredCall {
 				try BrokeredEngine.planEnable(vaultId: vaultId, marker: currentMarker, mirror: validated.mirrorBytes)
 			}
-			for tx in txns {
-				let mutations: [VaultKeychainMutation] =
-					tx.writes.map { .write(account: $0.account, data: $0.bytes) }
-					+ tx.deletes.map { .delete(account: $0) }
-				try applyVaultTransaction(mutations, history: nil)
+
+			try brokerStore.writeValidatedBindings(raw: updatedBindingsData, vaultId: vaultId)
+			do {
+				try brokerStore.writeCredentials(vaultId: vaultId, record: encodedCreds, access: access)
+				for tx in txns {
+					let mutations: [VaultKeychainMutation] =
+						tx.writes.map { .write(account: $0.account, data: $0.bytes) }
+						+ tx.deletes.map { .delete(account: $0) }
+					try applyVaultTransaction(mutations, history: nil)
+				}
+			} catch {
+				_ = try? brokerStore.writeValidatedBindings(raw: existing.raw, vaultId: vaultId)
+				if let previousCreds {
+					_ = try? brokerStore.writeCredentials(vaultId: vaultId, record: previousCreds, access: access)
+				}
+				throw error
 			}
 			return updated
 		}

@@ -1247,12 +1247,7 @@ final class VaultStore {
   /// The guard on revealing and copying values, which asks again and masks
   /// again as the Security settings say.
   @ObservationIgnored private(set) lazy var valueAccess = VaultValueAccess(
-    approval: { [weak self, settings] in
-      if let self, let id = self.selectedProjectId, self.protectionRecords[id] != nil {
-        return .never
-      }
-      return settings.valueApproval
-    },
+    approval: { [settings] in settings.valueApproval },
     rehide: { [weak self, settings] in
       if let self, let id = self.selectedProjectId, self.protectionRecords[id] != nil {
         return .thirtySeconds
@@ -1416,14 +1411,19 @@ final class VaultStore {
   // Secret hiding and Level-3 broker state
   var protectionRecords: [String: ProtectionRecord] = [:]
   var brokerBindingsByProject: [String: ProjectBindingsRecord] = [:]
-  var dismissedReviewKeysByProject: [String: Set<String>] = [:]
+  var loadedProtectionProjectIds: Set<String> = []
+  var dismissedReviewKeysByProject: [String: [String: Set<String>]] = [:]
   var agentSnapshot: AgentManageSnapshot?
   var agentManageError: String?
   var isRefreshingAgentState = false
-  var isUpdatingProtection = false
+  var protectionMutationCount = 0
+  var isUpdatingProtection: Bool { protectionMutationCount > 0 }
   var protectionActionError: String?
   @ObservationIgnored var agentManageClient: any AgentManaging = AgentManageClient.shared
   @ObservationIgnored var protectionLoadTask: Task<Void, Never>?
+  @ObservationIgnored var protectionLoadGenerations: [String: UInt64] = [:]
+  @ObservationIgnored var agentSnapshotGeneration: UInt64 = 0
+  @ObservationIgnored var agentRefreshTask: Task<Void, Never>?
 
   // Auth state
   var currentUser: LPMUser? {
@@ -1689,7 +1689,7 @@ final class VaultStore {
   private(set) var isLoadingSelectedProject = false
   private var projectMutationTask: Task<Void, Never>?
   /// Every write running, which quitting lets finish.
-  private let writes = VaultWrites()
+  let writes = VaultWrites()
   /// What sheets still open hold, which quitting would discard.
   private(set) var openSheetWork: [UUID: VaultUnsavedWork.OpenSheet] = [:]
   private var projectMutationRequestId: UUID?
@@ -1701,6 +1701,7 @@ final class VaultStore {
   private var retainedAPIServices: [URL: any LPMAPIServiceProtocol] = [:]
   private var unlockGeneration = 0
   private var vaultSessionGeneration = 0
+  var currentVaultSessionGeneration: Int { vaultSessionGeneration }
   private var activeImportIds: Set<String> = []
   private var localEnvImportRequests: [LocalEnvImportTarget: UUID] = [:]
   private var localEnvCreationRequests: [LocalEnvImportTarget: UUID] = [:]
@@ -2705,15 +2706,6 @@ final class VaultStore {
     cliAccessChangeAuthorization = authorization
     cliAccessLoadTask?.cancel()
     cliAccessLoadGeneration &+= 1
-    protectionLoadTask?.cancel()
-    protectionLoadTask = nil
-    protectionRecords.removeAll(keepingCapacity: true)
-    brokerBindingsByProject.removeAll(keepingCapacity: true)
-    dismissedReviewKeysByProject.removeAll(keepingCapacity: true)
-    agentSnapshot = nil
-    agentManageError = nil
-    protectionActionError = nil
-    isUpdatingProtection = false
     defer {
       if cliAccessChangeID == requestID {
         cliAccessChangeID = nil
@@ -6073,6 +6065,8 @@ final class VaultStore {
     Task { [weak self] in await self?.reconcilePublishingRecords() }
     companionMaintenanceTask?.cancel()
     companionMaintenanceTask = Task { [weak self] in await self?.maintainAfterUnlock() }
+    agentRefreshTask?.cancel()
+    agentRefreshTask = Task { [weak self] in await self?.refreshAgentStateOnUnlock() }
     if lpmHomeMoveRecovery == nil, LPMHome.unfinishedMove(in: preferences) != nil {
       lpmHomeMoveRecovery = Task { [weak self] in
         try? await self?.finishUnfinishedLPMHomeMove()
@@ -6601,7 +6595,8 @@ final class VaultStore {
   func exportEnvironment(
     projectId: String,
     environment: String,
-    to destination: URL
+    to destination: URL,
+    includeHiddenValues: Bool = false
   ) async throws -> [String] {
     let write = writes.begin()
     defer { writes.end(write) }
@@ -6612,9 +6607,25 @@ final class VaultStore {
       selectedEnvironment == environment,
       let project = selectedProject
     else { throw CancellationError() }
+
+    let isProtected = isProjectProtected(projectId)
+    if isProtected && includeHiddenValues {
+      let approved = await confirmSensitiveAction(reason: "export hidden secrets from \(project.name) to a .env file")
+      guard approved else { throw CancellationError() }
+    }
+
     let requestId = UUID()
     let authorization = EnvFileExportAuthorization()
-    let secrets = project.secrets(for: environment)
+    let rawSecrets = project.secrets(for: environment)
+    let secrets: [String: String]
+    if isProtected && !includeHiddenValues {
+      let allowedPublic = publicKeysInProtection(in: environment, projectId: projectId)
+      secrets = rawSecrets.filter { key, _ in
+        VaultSecretClassifier.hasPublicPrefix(key) || allowedPublic.contains(key)
+      }
+    } else {
+      secrets = rawSecrets
+    }
     let projectFolder = self.projectFolder(for: project)
     let task = Task { [envFileExportService] in
       try await envFileExportService.export(
@@ -6779,13 +6790,18 @@ final class VaultStore {
     cliAccessLoadGeneration &+= 1
     protectionLoadTask?.cancel()
     protectionLoadTask = nil
+    agentRefreshTask?.cancel()
+    agentRefreshTask = nil
+    protectionLoadGenerations.removeAll(keepingCapacity: true)
+    agentSnapshotGeneration &+= 1
     protectionRecords.removeAll(keepingCapacity: true)
     brokerBindingsByProject.removeAll(keepingCapacity: true)
+    loadedProtectionProjectIds.removeAll(keepingCapacity: true)
     dismissedReviewKeysByProject.removeAll(keepingCapacity: true)
     agentSnapshot = nil
     agentManageError = nil
     protectionActionError = nil
-    isUpdatingProtection = false
+    protectionMutationCount = 0
     selectedProjectCliAccess = nil
     selectedProjectCliAccessContradicts = false
     projectCliAccess.removeAll(keepingCapacity: true)
@@ -6891,7 +6907,8 @@ final class VaultStore {
     NewProjectDefaults(
       asksBeforeCLIReads: settings.newProjectsAskBeforeCLIReads,
       keepsHistory: settings.newProjectsKeepHistory,
-      hidesSecretsFromAgents: settings.newProjectsHideSecretsFromAgents
+      hidesSecretsFromAgents: settings.newProjectsHideSecretsFromAgents,
+      home: lpmHome
     )
   }
 

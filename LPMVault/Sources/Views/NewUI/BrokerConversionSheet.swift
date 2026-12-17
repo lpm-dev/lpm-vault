@@ -21,10 +21,11 @@ struct BrokerConversionSheet: View {
 	}
 
 	enum PlacementChoice: String, CaseIterable, Identifiable {
-		case bearer = "Authorization: Bearer"
+		case bearer = "Bearer"
 		case header = "Header"
-		case basic = "HTTP Basic"
-		case query = "Query parameter"
+		case basicUsername = "Basic (user)"
+		case basicPassword = "Basic (pass)"
+		case query = "Query param"
 		var id: String { rawValue }
 	}
 
@@ -40,22 +41,29 @@ struct BrokerConversionSheet: View {
 	@State private var pgParseError: String?
 	@State private var confirmedHost: String = ""
 	@State private var trustPreset: String = "system"
-	@State private var aliasKeys: [String] = []
+	@State private var trustEdited = false
+	@State private var aliasMatches: [PostgresCredentialAliasMatch] = []
 	// API key state
 	@State private var selectedPresetId: String = "custom"
 	@State private var detectedPreset: ApiKeyProviderPreset?
+	@State private var allowInProcessOverride = false
+	@State private var stickyAdminClass = false
 	@State private var hostsText: String = ""
 	@State private var placementChoice: PlacementChoice = .bearer
+	@State private var placementEdited = false
 	@State private var headerName: String = "x-api-key"
+	@State private var basicUsername: String = ""
 	@State private var queryParam: String = "apikey"
 	@State private var pathPrefix: String = ""
+	@State private var pathPolicyEdited = false
 	@State private var customPlaceholderPrefix: String = "lpm_"
 	// Disk cleanup preview
 	@State private var diskMatches: [EnvFileCleanupMatch] = []
 	@State private var cleanDiskCopies = true
 	@State private var undoSnapshot: EnvFileCleanupSnapshot?
-	// Submission
+	// Submission & confirmations
 	@State private var isSubmitting = false
+	@State private var confirmsRemoval = false
 	@State private var localError: String?
 	@State private var completionSummary: String?
 
@@ -68,6 +76,17 @@ struct BrokerConversionSheet: View {
 
 	private var currentRawValue: String {
 		project.value(for: target.key, in: target.environment) ?? ""
+	}
+
+	private var activePreset: ApiKeyProviderPreset? {
+		ApiKeyProviderCatalog.presets.first { $0.id == selectedPresetId }
+	}
+
+	private var effectiveIsAdminClass: Bool {
+		stickyAdminClass || (activePreset?.isAdminClass ?? false) || {
+			if case .http(let http) = existingBinding?.spec { return http.isAdminClass }
+			return false
+		}()
 	}
 
 	private var observedHosts: [String] {
@@ -128,9 +147,9 @@ struct BrokerConversionSheet: View {
 			}
 
 			VaultSheetFooter {
-				if let existing = existingBinding {
-					VaultBarButton(title: "Remove Binding", disabled: isSubmitting) {
-						removeBinding(existing)
+				if existingBinding != nil {
+					VaultBarButton(title: "Remove Binding…", disabled: isSubmitting) {
+						confirmsRemoval = true
 					}
 					.accessibilityIdentifier("broker-remove-binding")
 				}
@@ -152,23 +171,43 @@ struct BrokerConversionSheet: View {
 				}
 			}
 		}
-		.frame(width: 560, height: 580)
+		.frame(width: 580, height: 610)
 		.background(VaultPalette.content)
 		.onAppear(perform: initializeState)
+		.task(id: target.id) {
+			await scanDiskMatches()
+		}
+		.vaultConfirmation(isPresented: $confirmsRemoval) {
+			VaultConfirmation(
+				symbol: "trash",
+				title: "Remove broker binding for \(target.key.escapingDirectionControls)?",
+				message: "This permanently deletes the brokered credential stored for \(target.key.escapingDirectionControls) in \(VaultProject.displayName(for: target.environment)). You’ll need to paste a new value if your app still needs it.",
+				actions: [
+					.init(title: "Remove Binding") {
+						if let existing = existingBinding {
+							removeBinding(existing)
+						}
+					}
+				]
+			)
+		}
 	}
 
 	private var header: some View {
 		HStack(alignment: .center, spacing: 10) {
 			VStack(alignment: .leading, spacing: 3) {
-				Text(existingBinding == nil ? "Send \(target.key) through LPM" : "Broker binding for \(target.key)")
+				Text(existingBinding == nil ? "Send \(target.key.escapingDirectionControls) through LPM" : "Broker binding for \(target.key.escapingDirectionControls)")
 					.font(.system(size: 16, weight: .semibold))
 					.foregroundStyle(VaultPalette.textPrimary)
-				Text("\(project.name) · \(VaultProject.displayName(for: target.environment))")
+				Text("\(project.name.escapingDirectionControls) · \(VaultProject.displayName(for: target.environment))")
 					.font(.system(size: 12))
 					.foregroundStyle(VaultPalette.textTertiary)
 			}
 			Spacer()
-			VaultSheetCloseButton { dismiss() }
+			VaultSheetCloseButton {
+				if !isSubmitting { dismiss() }
+			}
+			.disabled(isSubmitting)
 		}
 		.padding(.horizontal, 20)
 		.padding(.vertical, 14)
@@ -219,6 +258,9 @@ struct BrokerConversionSheet: View {
 					if let endpoint = pg.neonEndpointId {
 						infoRow("Neon Endpoint", value: endpoint)
 					}
+					if pg.plaintextLoopback {
+						infoRow("TLS", value: "Local loopback plaintext (sslmode=disable)")
+					}
 				}
 				.padding(12)
 				.background(RoundedRectangle(cornerRadius: 8).fill(VaultPalette.card))
@@ -226,8 +268,8 @@ struct BrokerConversionSheet: View {
 
 				if !pg.ambiguousCharacters.isEmpty {
 					VStack(alignment: .leading, spacing: 6) {
-						VaultInlineWarning(text: "The password or URL contains raw \(pg.ambiguousCharacters.joined(separator: ", ")). Confirm the exact upstream host before converting.")
-						TextField(vaultPrompt: "Confirm upstream host", text: $confirmedHost)
+						VaultInlineWarning(text: "The password or URL contains raw \(pg.ambiguousCharacters.joined(separator: ", ")). Type the exact upstream host (\(pg.host.escapingDirectionControls)) to confirm before converting.")
+						TextField(vaultPrompt: "Type upstream host to confirm", text: $confirmedHost)
 							.textFieldStyle(.plain)
 							.font(VaultTypography.tabular(12))
 							.padding(.horizontal, 10)
@@ -237,14 +279,17 @@ struct BrokerConversionSheet: View {
 				}
 
 				if pg.isSuperuserRole {
-					VaultInlineWarning(text: "This database user (\(pg.username)) looks like a superuser or admin role. Consider using a scoped role for local development.")
+					VaultInlineWarning(text: "This database user (\(pg.username.escapingDirectionControls)) looks like a superuser or admin role. Consider using a scoped role for local development.")
 				}
 
-				if aliasKeys.count > 1 {
-					let companions = aliasKeys.filter { $0 != target.key }
+				let companions = aliasMatches.filter { !($0.environment == target.environment && $0.key == target.key) }
+				if !companions.isEmpty {
+					let labels = companions.map {
+						$0.environment == target.environment ? $0.key : "\($0.key) (\($0.environment))"
+					}
 					VStack(alignment: .leading, spacing: 4) {
 						Text("CREDENTIAL GROUP").vaultSectionLabel()
-						Text("These keys share the same database login and will convert together: \(companions.joined(separator: ", "))")
+						Text("These keys share the same database login and will convert together: \(labels.joined(separator: ", "))")
 							.font(.system(size: 12))
 							.foregroundStyle(VaultPalette.textSecondary)
 							.fixedSize(horizontal: false, vertical: true)
@@ -260,6 +305,7 @@ struct BrokerConversionSheet: View {
 					}
 					.pickerStyle(.segmented)
 					.labelsHidden()
+					.onChange(of: trustPreset) { _, _ in trustEdited = true }
 				}
 			} else if let existing = existingBinding, case .postgresql(let pgSpec) = existing.spec {
 				VStack(alignment: .leading, spacing: 6) {
@@ -272,6 +318,12 @@ struct BrokerConversionSheet: View {
 				.background(RoundedRectangle(cornerRadius: 8).fill(VaultPalette.card))
 				.overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(VaultPalette.border, lineWidth: 1))
 
+				if case .firstContactPin = pgSpec.trust {
+					VaultInlineWarning(text: "This binding uses a first-contact certificate pin. Changing TLS trust below will replace the pin.")
+				} else if case .customCa = pgSpec.trust {
+					VaultInlineWarning(text: "This binding uses a custom CA certificate. Changing TLS trust below will replace it.")
+				}
+
 				VStack(alignment: .leading, spacing: 6) {
 					Text("TLS TRUST").vaultSectionLabel()
 					Picker("TLS Trust", selection: $trustPreset) {
@@ -281,9 +333,10 @@ struct BrokerConversionSheet: View {
 					}
 					.pickerStyle(.segmented)
 					.labelsHidden()
+					.onChange(of: trustPreset) { _, _ in trustEdited = true }
 				}
 			} else {
-				VaultInlineWarning(text: pgParseError ?? "This value isn’t a recognized PostgreSQL URI, keyword/value string, or jdbc:postgresql URL.")
+				VaultInlineWarning(text: pgParseError ?? "This value isn’t a supported single-host PostgreSQL URI, keyword/value string, or jdbc:postgresql URL.")
 			}
 		}
 	}
@@ -292,31 +345,43 @@ struct BrokerConversionSheet: View {
 
 	private var apiKeySection: some View {
 		VStack(alignment: .leading, spacing: 12) {
-			if let detectedPreset, detectedPreset.recommendedInProcess, let warning = detectedPreset.warning {
-				VaultInlineWarning(text: warning)
+			if let detectedPreset, detectedPreset.recommendedInProcess {
+				if let warning = detectedPreset.warning {
+					VaultInlineWarning(text: warning)
+				}
+				Toggle("Convert anyway (not recommended for this key type)", isOn: $allowInProcessOverride)
+					.toggleStyle(.checkbox)
+					.font(.system(size: 12))
 			}
 
-			VStack(alignment: .leading, spacing: 6) {
-				Text("PROVIDER PRESET").vaultSectionLabel()
-				Picker("Provider preset", selection: $selectedPresetId) {
-					Text("Custom / Unknown site").tag("custom")
-					ForEach(ApiKeyProviderCatalog.presets) { preset in
-						Text(preset.displayName).tag(preset.id)
+			if existingBinding == nil {
+				VStack(alignment: .leading, spacing: 6) {
+					Text("PROVIDER PRESET").vaultSectionLabel()
+					Picker("Provider preset", selection: $selectedPresetId) {
+						Text("Custom / Unknown site").tag("custom")
+						ForEach(ApiKeyProviderCatalog.presets) { preset in
+							Text(preset.displayName).tag(preset.id)
+						}
+					}
+					.labelsHidden()
+					.onChange(of: selectedPresetId) { _, newId in
+						applyPreset(id: newId)
 					}
 				}
-				.labelsHidden()
-				.onChange(of: selectedPresetId) { _, newId in
-					applyPreset(id: newId)
-				}
 			}
 
-			if let preset = ApiKeyProviderCatalog.presets.first(where: { $0.id == selectedPresetId }) {
+			if let preset = activePreset {
 				if preset.isAdminClass {
-					VaultInlineWarning(text: "\(preset.displayName) is an admin-class key. LPM holds it in the broker and pins its exact host and header placement.")
+					VaultInlineWarning(text: "\(preset.displayName) is an admin-class key. Enter a specific API path prefix allow-list (never catch-all '/').")
 				}
 				if let note = preset.warning {
 					VaultInlineWarning(text: note)
 				}
+				if preset.requiresTenantHost, parsedHosts.isEmpty, let hint = preset.tenantSuffixHint {
+					VaultInlineWarning(text: "Enter your exact project hostname (for example \(hint)). Wildcards are not allowed for multi-tenant providers.")
+				}
+			} else if effectiveIsAdminClass {
+				VaultInlineWarning(text: "Admin-class key detected. An explicit path prefix allow-list (not '/') is required.")
 			}
 
 			VStack(alignment: .leading, spacing: 6) {
@@ -328,6 +393,10 @@ struct BrokerConversionSheet: View {
 					.background(RoundedRectangle(cornerRadius: 7).fill(VaultPalette.control))
 					.overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(VaultPalette.inputBorder, lineWidth: 1))
 
+				if let lookalike = ApiKeyProviderCatalog.lookalikeWarning(forHosts: parsedHosts) {
+					VaultInlineWarning(text: lookalike)
+				}
+
 				if !observedHosts.isEmpty {
 					VStack(alignment: .leading, spacing: 4) {
 						Text("Sites your app talked to")
@@ -335,7 +404,7 @@ struct BrokerConversionSheet: View {
 							.foregroundStyle(VaultPalette.textTertiary)
 						VaultFlowLayout(spacing: 6, lineSpacing: 6) {
 							ForEach(observedHosts, id: \.self) { host in
-								Button("+ \(host)") {
+								Button("+ \(host.escapingDirectionControls)") {
 									appendHost(host)
 								}
 								.buttonStyle(.plain)
@@ -360,6 +429,7 @@ struct BrokerConversionSheet: View {
 				}
 				.pickerStyle(.segmented)
 				.labelsHidden()
+				.onChange(of: placementChoice) { _, _ in placementEdited = true }
 
 				if placementChoice == .header {
 					TextField(vaultPrompt: "Header name (e.g. x-api-key)", text: $headerName)
@@ -368,6 +438,15 @@ struct BrokerConversionSheet: View {
 						.padding(.horizontal, 10)
 						.frame(height: 30)
 						.vaultInputBox()
+						.onChange(of: headerName) { _, _ in placementEdited = true }
+				} else if placementChoice == .basicPassword {
+					TextField(vaultPrompt: "Optional Basic auth username (e.g. api)", text: $basicUsername)
+						.textFieldStyle(.plain)
+						.font(VaultTypography.tabular(12))
+						.padding(.horizontal, 10)
+						.frame(height: 30)
+						.vaultInputBox()
+						.onChange(of: basicUsername) { _, _ in placementEdited = true }
 				} else if placementChoice == .query {
 					TextField(vaultPrompt: "Query parameter name", text: $queryParam)
 						.textFieldStyle(.plain)
@@ -375,15 +454,20 @@ struct BrokerConversionSheet: View {
 						.padding(.horizontal, 10)
 						.frame(height: 30)
 						.vaultInputBox()
+						.onChange(of: queryParam) { _, _ in placementEdited = true }
 					VaultInlineWarning(text: "Query-parameter credentials can appear in upstream proxy logs. Restrict the path prefix whenever possible.")
 				}
 
-				TextField(vaultPrompt: "Optional path prefix (e.g. /v1/)", text: $pathPrefix)
-					.textFieldStyle(.plain)
-					.font(VaultTypography.tabular(12))
-					.padding(.horizontal, 10)
-					.frame(height: 30)
-					.vaultInputBox()
+				TextField(
+					vaultPrompt: effectiveIsAdminClass ? "Required path prefix allow-list (e.g. /v1/organization)" : "Optional path prefix (e.g. /v1/)",
+					text: $pathPrefix
+				)
+				.textFieldStyle(.plain)
+				.font(VaultTypography.tabular(12))
+				.padding(.horizontal, 10)
+				.frame(height: 30)
+				.vaultInputBox()
+				.onChange(of: pathPrefix) { _, _ in pathPolicyEdited = true }
 			}
 		}
 	}
@@ -396,7 +480,7 @@ struct BrokerConversionSheet: View {
 				VStack(alignment: .leading, spacing: 2) {
 					Text("Comment out raw copies in \(diskMatches.count.counted(".env file"))")
 						.font(.system(size: 12.5, weight: .medium))
-					Text("Replaces each assignment with a comment instead of a fake [hidden] value so tools outside LPM never trigger failed-login lockouts.")
+					Text("Replaces matching secret assignments with a comment instead of a fake [hidden] value so tools outside LPM never trigger failed-login lockouts.")
 						.font(.system(size: 11))
 						.foregroundStyle(VaultPalette.textTertiary)
 				}
@@ -426,8 +510,14 @@ struct BrokerConversionSheet: View {
 			Spacer()
 			if let snapshot = undoSnapshot {
 				VaultBarButton(title: "Undo .env Edit", height: 24) {
-					try? EnvFileCommentCleaner.undo(snapshot)
-					undoSnapshot = nil
+					Task {
+						do {
+							try await BlockingWork.run { try EnvFileCommentCleaner.undo(snapshot) }
+							undoSnapshot = nil
+						} catch {
+							localError = error.localizedDescription
+						}
+					}
 				}
 			}
 		}
@@ -441,7 +531,7 @@ struct BrokerConversionSheet: View {
 				.font(.system(size: 11.5))
 				.foregroundStyle(VaultPalette.textTertiary)
 				.frame(width: 96, alignment: .leading)
-			Text(value)
+			Text(value.escapingDirectionControls)
 				.font(VaultTypography.tabular(11.5))
 				.foregroundStyle(VaultPalette.textPrimary)
 				.lineLimit(1)
@@ -465,18 +555,31 @@ struct BrokerConversionSheet: View {
 			if existingBinding != nil { return true }
 			guard let pg = parsedPG else { return false }
 			if !pg.ambiguousCharacters.isEmpty {
-				return !confirmedHost.trimmingCharacters(in: .whitespaces).isEmpty
+				return confirmedHost.trimmingCharacters(in: .whitespaces).lowercased() == pg.host.lowercased()
 			}
 			return true
 		case .apiKey:
+			if existingBinding == nil, detectedPreset?.recommendedInProcess == true, !allowInProcessOverride {
+				return false
+			}
 			guard !parsedHosts.isEmpty else { return false }
 			if placementChoice == .header, headerName.trimmingCharacters(in: .whitespaces).isEmpty { return false }
 			if placementChoice == .query, queryParam.trimmingCharacters(in: .whitespaces).isEmpty { return false }
+			if effectiveIsAdminClass {
+				let trimmed = pathPrefix.trimmingCharacters(in: .whitespaces)
+				if existingBinding == nil || pathPolicyEdited {
+					if trimmed.isEmpty || trimmed == "/" { return false }
+				}
+			}
 			return true
 		}
 	}
 
 	private func initializeState() {
+		trustEdited = false
+		placementEdited = false
+		pathPolicyEdited = false
+
 		if let existing = existingBinding {
 			switch existing.spec {
 			case .postgresql(let pg):
@@ -488,6 +591,7 @@ struct BrokerConversionSheet: View {
 				}
 			case .http(let http):
 				kind = .apiKey
+				stickyAdminClass = http.isAdminClass
 				hostsText = http.hosts.joined(separator: "\n")
 				if let presetId = http.presetId { selectedPresetId = presetId }
 				if let firstPlacement = http.placements.first {
@@ -497,8 +601,11 @@ struct BrokerConversionSheet: View {
 					case .header(let name):
 						placementChoice = .header
 						headerName = name
-					case .basicUsername, .basicPassword:
-						placementChoice = .basic
+					case .basicUsername:
+						placementChoice = .basicUsername
+					case .basicPassword(let user):
+						placementChoice = .basicPassword
+						basicUsername = user ?? ""
 					case .queryParam(let name, let prefix):
 						placementChoice = .query
 						queryParam = name
@@ -522,59 +629,120 @@ struct BrokerConversionSheet: View {
 		if let pg = PostgresCredentialParser.parse(raw) {
 			kind = .database
 			parsedPG = pg
-			confirmedHost = pg.host
+			// Leave confirmedHost empty when ambiguous characters appear so the user must explicitly confirm.
+			confirmedHost = pg.ambiguousCharacters.isEmpty ? pg.host : ""
 			if case .providerPreset(let preset) = pg.trustPreset {
 				trustPreset = preset.rawValue
 			} else {
 				trustPreset = "system"
 			}
-			let envValues = project.environments[target.environment] ?? [:]
-			aliasKeys = PostgresCredentialParser.findCredentialGroupAliases(
+			aliasMatches = PostgresCredentialParser.findCredentialGroupAliasesAcrossEnvironments(
+				primaryEnvironment: target.environment,
 				primaryKey: target.key,
 				primary: pg,
-				values: envValues
+				environments: project.environments
 			)
 		} else {
 			kind = .apiKey
 			if let detected = ApiKeyProviderCatalog.detect(keyName: target.key, value: raw) {
 				detectedPreset = detected
+				stickyAdminClass = detected.isAdminClass
 				if !detected.recommendedInProcess {
 					selectedPresetId = detected.id
 					applyPreset(id: detected.id)
 				}
 			}
 		}
+	}
 
+	private func scanDiskMatches() async {
+		guard existingBinding == nil else { return }
 		let folder = store.projectFolder(for: project)
-		if !folder.isEmpty {
-			var forms: [String: String] = [:]
-			let hiddenPreview = kind == .database
-				? (parsedPG?.hiddenDisplayForm ?? "[hidden]")
-				: "[\(customPlaceholderPrefix)***]"
-			let keysToScan = aliasKeys.isEmpty ? [target.key] : aliasKeys
-			for k in keysToScan {
-				forms[k] = hiddenPreview
+		guard !folder.isEmpty else { return }
+
+		let hiddenPreview: String
+		var secretValues = Set<String>()
+		if kind == .database, let pg = parsedPG {
+			hiddenPreview = pg.hiddenDisplayForm
+			secretValues.insert(pg.password)
+			secretValues.insert(currentRawValue)
+			for match in aliasMatches {
+				if let val = project.value(for: match.key, in: match.environment), !val.isEmpty {
+					secretValues.insert(val)
+				}
 			}
-			diskMatches = EnvFileCommentCleaner.scan(
-				projectFolder: URL(fileURLWithPath: folder),
-				keysAndHiddenForms: forms
+		} else {
+			let prefix = activePreset?.placeholderPreviewPrefix ?? customPlaceholderPrefix
+			hiddenPreview = "[\(prefix)***]"
+			if !currentRawValue.isEmpty {
+				secretValues.insert(currentRawValue)
+				if let extracted = ApiKeyProviderCatalog.extractPrismaAccelerateSecret(from: currentRawValue) {
+					secretValues.insert(extracted)
+				}
+			}
+		}
+
+		var forms: [String: String] = [target.key: hiddenPreview]
+		for match in aliasMatches {
+			forms[match.key] = match.parsed?.hiddenDisplayForm ?? hiddenPreview
+		}
+		let folderURL = URL(fileURLWithPath: folder)
+		let formsSnapshot = forms
+		let secretsSnapshot = secretValues
+		let matches = await BlockingWork.run {
+			EnvFileCommentCleaner.scan(
+				projectFolder: folderURL,
+				keysAndHiddenForms: formsSnapshot,
+				secretValues: secretsSnapshot
 			)
 		}
+		guard !Task.isCancelled else { return }
+		diskMatches = matches
 	}
 
 	private func applyPreset(id: String) {
 		guard let preset = ApiKeyProviderCatalog.presets.first(where: { $0.id == id }) else { return }
-		hostsText = preset.defaultHosts.joined(separator: "\n")
-		customPlaceholderPrefix = preset.placeholderPrefix
-		if id == "anthropic" || id == "anthropic-admin" {
-			placementChoice = .header
-			headerName = "x-api-key"
-		} else if id == "supabase-secret" || id == "supabase-legacy" {
-			placementChoice = .header
-			headerName = "apikey"
+		if preset.requiresTenantHost {
+			let envValues = project.environments[target.environment] ?? [:]
+			if let inferred = ApiKeyProviderCatalog.inferTenantHost(presetId: preset.id, environmentValues: envValues) {
+				hostsText = inferred
+			} else {
+				hostsText = ""
+			}
 		} else {
-			placementChoice = .bearer
+			hostsText = preset.defaultHosts.joined(separator: "\n")
 		}
+		if case .prefixed(let prefix, _, _) = preset.placeholder {
+			customPlaceholderPrefix = prefix
+		}
+		if let primaryPlacement = preset.defaultPlacements.first {
+			switch primaryPlacement {
+			case .authorizationBearer, .rawAuthorization, .authorizationScheme:
+				placementChoice = .bearer
+			case .header(let name):
+				placementChoice = .header
+				headerName = name
+			case .basicUsername:
+				placementChoice = .basicUsername
+			case .basicPassword(let user):
+				placementChoice = .basicPassword
+				basicUsername = user ?? ""
+			case .queryParam(let name, let prefix):
+				placementChoice = .query
+				queryParam = name
+				pathPrefix = prefix ?? ""
+			case .websocketJsonField(let prefix, _, _):
+				placementChoice = .header
+				pathPrefix = prefix
+			}
+		}
+		if case .allowList(let rules) = preset.defaultPathPolicy, let first = rules.first {
+			pathPrefix = first.pathPrefix
+		} else {
+			pathPrefix = ""
+		}
+		placementEdited = false
+		pathPolicyEdited = false
 	}
 
 	private func appendHost(_ host: String) {
@@ -584,32 +752,55 @@ struct BrokerConversionSheet: View {
 		hostsText = current.joined(separator: "\n")
 	}
 
-	private func resolvePgTrust() -> ProjectBindingsRecord.PgUpstreamTrust {
+	private func resolvePgTrust(existing: ProjectBindingsRecord.PgUpstreamTrust? = nil) -> ProjectBindingsRecord.PgUpstreamTrust {
+		if let existing, !trustEdited {
+			return existing
+		}
 		switch trustPreset {
-		case "supabase-root-2021": .providerPreset(preset: .supabaseRoot2021)
-		case "rds-global-bundle": .providerPreset(preset: .rdsGlobalBundle)
-		default: .bundledRoots
+		case "supabase-root-2021": return .providerPreset(preset: .supabaseRoot2021)
+		case "rds-global-bundle": return .providerPreset(preset: .rdsGlobalBundle)
+		default: return .bundledRoots
 		}
 	}
 
-	private func makeHttpPlacement() -> ProjectBindingsRecord.HttpPlacement {
+	private func makeHttpPlacements(existing: [ProjectBindingsRecord.HttpPlacement]? = nil) -> [ProjectBindingsRecord.HttpPlacement] {
+		if let existing, !placementEdited {
+			return existing
+		}
+		if !placementEdited, let preset = activePreset {
+			return preset.defaultPlacements
+		}
 		let trimmedPath = pathPrefix.trimmingCharacters(in: .whitespaces)
 		switch placementChoice {
-		case .bearer: return .authorizationBearer
-		case .basic: return .basicUsername
-		case .header: return .header(name: headerName.trimmingCharacters(in: .whitespaces))
+		case .bearer: return [.authorizationBearer]
+		case .basicUsername: return [.basicUsername]
+		case .basicPassword:
+			let user = basicUsername.trimmingCharacters(in: .whitespaces)
+			return [.basicPassword(username: user.isEmpty ? nil : user)]
+		case .header:
+			return [.header(name: headerName.trimmingCharacters(in: .whitespaces).lowercased())]
 		case .query:
-			return .queryParam(
-				name: queryParam.trimmingCharacters(in: .whitespaces),
-				pathPrefix: trimmedPath.isEmpty ? nil : trimmedPath
-			)
+			return [
+				.queryParam(
+					name: queryParam.trimmingCharacters(in: .whitespaces),
+					pathPrefix: trimmedPath.isEmpty ? nil : trimmedPath
+				)
+			]
 		}
 	}
 
-	private func makeHttpPathPolicy() -> ProjectBindingsRecord.HttpPathPolicy {
+	private func makeHttpPathPolicy(existing: ProjectBindingsRecord.HttpPathPolicy? = nil) -> ProjectBindingsRecord.HttpPathPolicy {
+		if let existing, !pathPolicyEdited {
+			return existing
+		}
 		let trimmed = pathPrefix.trimmingCharacters(in: .whitespaces)
-		guard !trimmed.isEmpty else { return .denyList(denied: []) }
-		return .allowList(allowed: [.init(pathPrefix: trimmed)])
+		if !trimmed.isEmpty {
+			return .allowList(allowed: [.init(pathPrefix: trimmed)])
+		}
+		if let preset = activePreset {
+			return preset.defaultPathPolicy
+		}
+		return .denyList(denied: [])
 	}
 
 	private func submit() {
@@ -622,12 +813,13 @@ struct BrokerConversionSheet: View {
 				var updated = existing
 				switch existing.spec {
 				case .postgresql(var pg):
-					pg.trust = resolvePgTrust()
+					pg.trust = resolvePgTrust(existing: pg.trust)
 					updated.spec = .postgresql(pg)
 				case .http(var http):
 					http.hosts = parsedHosts
-					http.placements = [makeHttpPlacement()]
-					http.pathPolicy = makeHttpPathPolicy()
+					http.placements = makeHttpPlacements(existing: http.placements)
+					http.pathPolicy = makeHttpPathPolicy(existing: http.pathPolicy)
+					http.isAdminClass = http.isAdminClass || effectiveIsAdminClass
 					updated.spec = .http(http)
 				}
 				switch await store.updateBrokeredBinding(updated, for: project) {
@@ -639,11 +831,10 @@ struct BrokerConversionSheet: View {
 				return
 			}
 
-			let bindingId = UUID().uuidString.lowercased()
-			let binding: ProjectBindingsRecord.BindingRecord
-			let secretBytes: SecretBytes
+			var bindingsToCreate: [ProjectBindingsRecord.BindingRecord] = []
+			var secretsToCreate: [BrokeredEngine.CredentialEntry] = []
+			var aliasKeysByEnv: [String: [String]] = [:]
 			var purgeValues: [SecretBytes] = []
-			let extraAliases = aliasKeys.filter { $0 != target.key }
 
 			switch kind {
 			case .database:
@@ -654,94 +845,139 @@ struct BrokerConversionSheet: View {
 				let effectiveHost = !pg.ambiguousCharacters.isEmpty
 					? confirmedHost.trimmingCharacters(in: .whitespaces)
 					: pg.host
-				let syntax: ProjectBindingsRecord.PgUrlSyntax = switch pg.rawForm {
-				case .uri: .uri
-				case .keywordValue: .keywordValue
-				case .jdbc: .jdbc
+
+				let allMatches = aliasMatches.isEmpty
+					? [PostgresCredentialAliasMatch(environment: target.environment, key: target.key, parsed: pg, createsBinding: true)]
+					: aliasMatches
+
+				for match in allMatches {
+					if let rawVal = project.value(for: match.key, in: match.environment), !rawVal.isEmpty {
+						purgeValues.append(Self.secretBytes(from: rawVal))
+					}
+					if match.createsBinding, let matchPg = match.parsed {
+						let matchId = UUID().uuidString.lowercased()
+						let isPrimary = match.environment == target.environment && match.key == target.key
+						let hostForBinding = isPrimary ? effectiveHost : matchPg.host
+						let syntax: ProjectBindingsRecord.PgUrlSyntax = switch matchPg.rawForm {
+						case .uri: .uri
+						case .keywordValue: .keywordValue
+						case .jdbc: .jdbc
+						}
+						let pgSpec = ProjectBindingsRecord.PostgresqlBinding(
+							host: hostForBinding,
+							port: matchPg.port,
+							database: matchPg.database,
+							user: matchPg.username,
+							provider: matchPg.provider,
+							mode: matchPg.connectionMode,
+							urlSyntax: syntax,
+							keptParams: matchPg.keptParameters,
+							upstreamAuth: matchPg.upstreamAuth,
+							requireChannelBinding: matchPg.requireChannelBinding,
+							requireAuth: matchPg.requireAuth,
+							plaintextLoopback: matchPg.plaintextLoopback,
+							trust: isPrimary ? resolvePgTrust() : matchPg.trustPreset,
+							routingOptions: matchPg.routingOptions
+						)
+						let rec = ProjectBindingsRecord.BindingRecord(
+							id: matchId,
+							generation: 1,
+							environment: match.environment,
+							key: match.key,
+							label: matchPg.targetLabel,
+							hiddenForm: matchPg.hiddenDisplayForm,
+							placeholderShape: "postgresql-stand-in",
+							credentialGroup: matchPg.credentialGroupKey,
+							state: .active,
+							policy: .init(),
+							spec: .postgresql(pgSpec)
+						)
+						bindingsToCreate.append(rec)
+						secretsToCreate.append(.init(bindingId: matchId, secret: Self.secretBytes(from: matchPg.password)))
+					} else {
+						aliasKeysByEnv[match.environment, default: []].append(match.key)
+					}
 				}
-				let pgSpec = ProjectBindingsRecord.PostgresqlBinding(
-					host: effectiveHost,
-					port: pg.port,
-					database: pg.database,
-					user: pg.username,
-					provider: pg.provider,
-					mode: pg.connectionMode,
-					urlSyntax: syntax,
-					keptParams: pg.keptParameters,
-					trust: resolvePgTrust(),
-					routingOptions: pg.keptParameters["options"]
-				)
-				binding = ProjectBindingsRecord.BindingRecord(
-					id: bindingId,
-					generation: 1,
-					environment: target.environment,
-					key: target.key,
-					label: pg.targetLabel,
-					hiddenForm: pg.hiddenDisplayForm,
-					placeholderShape: "postgresql-stand-in",
-					credentialGroup: pg.credentialGroupKey,
-					state: .active,
-					policy: .init(),
-					spec: .postgresql(pgSpec)
-				)
-				secretBytes = Self.secretBytes(from: pg.password)
-				purgeValues.append(Self.secretBytes(from: currentRawValue))
+				purgeValues.append(Self.secretBytes(from: pg.password))
+
 			case .apiKey:
 				guard !currentRawValue.isEmpty else {
 					localError = "The selected key has no stored value to convert."
 					return
 				}
-				let preset = ApiKeyProviderCatalog.presets.first { $0.id == selectedPresetId }
-				let placeholderPrefix = customPlaceholderPrefix.isEmpty ? "lpm_" : customPlaceholderPrefix
-				let placeholderLength = UInt16(min(512, max(48, placeholderPrefix.utf8.count + 24)))
+				let bindingId = UUID().uuidString.lowercased()
+				let preset = activePreset
+				let placeholder: ProjectBindingsRecord.HttpPlaceholderKind
+				let previewPrefix: String
+				if let preset {
+					placeholder = preset.validatedPlaceholder()
+					previewPrefix = preset.placeholderPreviewPrefix
+				} else {
+					let prefix = customPlaceholderPrefix.isEmpty ? "lpm_" : customPlaceholderPrefix
+					let length = UInt16(min(512, max(48, prefix.utf8.count + 24)))
+					placeholder = .prefixed(prefix: prefix, charset: .alphanumeric, length: length)
+					previewPrefix = prefix
+				}
 				let httpSpec = ProjectBindingsRecord.HttpBinding(
 					hosts: parsedHosts,
-					placements: [makeHttpPlacement()],
+					placements: makeHttpPlacements(),
 					pathPolicy: makeHttpPathPolicy(),
-					presetId: preset?.id,
-					placeholder: .prefixed(prefix: placeholderPrefix, charset: .alphanumeric, length: placeholderLength),
+					presetId: preset?.rustPresetId,
+					placeholder: placeholder,
 					upstreamTrust: store.settings.useMacTrustedCertificates ? .systemTrustedCerts : .bundledRoots,
-					isAdminClass: preset?.isAdminClass ?? false
+					isAdminClass: effectiveIsAdminClass
 				)
 				let label = preset?.displayName ?? parsedHosts.first ?? target.key
-				binding = ProjectBindingsRecord.BindingRecord(
+				let rec = ProjectBindingsRecord.BindingRecord(
 					id: bindingId,
 					generation: 1,
 					environment: target.environment,
 					key: target.key,
 					label: label,
-					hiddenForm: "\(placeholderPrefix)*** → \(parsedHosts.joined(separator: ", "))",
-					placeholderShape: placeholderPrefix,
+					hiddenForm: "\(previewPrefix)*** → \(parsedHosts.joined(separator: ", "))",
+					placeholderShape: previewPrefix,
 					credentialGroup: nil,
 					state: .active,
 					policy: .init(),
 					spec: .http(httpSpec)
 				)
-				secretBytes = Self.secretBytes(from: currentRawValue)
+				let effectiveSecret: String
+				if preset?.rustPresetId == "prisma-accelerate",
+					let extracted = ApiKeyProviderCatalog.extractPrismaAccelerateSecret(from: currentRawValue)
+				{
+					effectiveSecret = extracted
+					purgeValues.append(Self.secretBytes(from: currentRawValue))
+				} else {
+					effectiveSecret = currentRawValue
+				}
+				bindingsToCreate.append(rec)
+				secretsToCreate.append(.init(bindingId: bindingId, secret: Self.secretBytes(from: effectiveSecret)))
 			}
 
-			var request = VaultBrokerConversionRequest(
+			let request = VaultBrokerConversionRequest(
 				vaultId: project.id,
 				projectLabel: project.name,
-				bindings: [binding],
-				secrets: [.init(bindingId: bindingId, secret: secretBytes)],
-				aliasKeysByEnvironment: extraAliases.isEmpty ? [:] : [target.environment: extraAliases],
+				bindings: bindingsToCreate,
+				secrets: secretsToCreate,
+				aliasKeysByEnvironment: aliasKeysByEnv,
 				purgeValues: purgeValues,
 				home: store.lpmHome
 			)
-			for alias in extraAliases {
-				if let aliasVal = project.value(for: alias, in: target.environment), !aliasVal.isEmpty {
-					request.purgeValues.append(Self.secretBytes(from: aliasVal))
-				}
-			}
 
 			switch await store.convertToBrokered(request) {
 			case .success(let outcome):
 				if cleanDiskCopies, !diskMatches.isEmpty {
-					undoSnapshot = try? EnvFileCommentCleaner.apply(diskMatches)
+					let matchesToApply = diskMatches
+					do {
+						undoSnapshot = try await BlockingWork.run {
+							try EnvFileCommentCleaner.apply(matchesToApply)
+						}
+					} catch {
+						localError = "Credential converted, but couldn’t clean .env files: \(error.localizedDescription)"
+					}
 				}
-				let count = (outcome.removedRawKeys[target.environment] ?? []).count
-				completionSummary = "Converted \(count.counted("key")) to Through LPM. Local history and overrides were scrubbed."
+				let totalRemoved = outcome.removedRawKeys.values.reduce(0) { $0 + $1.count }
+				completionSummary = "Converted \(totalRemoved.counted("key")) to Through LPM. Local history and overrides were scrubbed."
 			case .failure(let err):
 				localError = err.localizedDescription
 			}

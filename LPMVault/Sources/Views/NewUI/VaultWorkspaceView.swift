@@ -276,6 +276,7 @@ struct VaultWorkspaceView: View {
 			conflictTarget = nil
 			pushTarget = nil
 			pullTarget = nil
+			brokerConversionTarget = nil
 			shownMenu = nil
 		}
 		.onChange(of: publishMenuDestinations.isEmpty) { _, empty in
@@ -971,21 +972,23 @@ struct VaultWorkspaceView: View {
 			}
 		}
 		if store.isProjectProtected(project.id) {
-			let candidates = store.reviewCandidates(for: project, environment: store.selectedEnvironment)
+			let env = store.selectedEnvironment
+			let candidates = store.reviewCandidates(for: project, environment: env)
 			if !candidates.isEmpty {
 				VaultReviewNewKeysBanner(
 					suggestions: candidates,
-					environmentName: VaultProject.displayName(for: store.selectedEnvironment),
+					environmentName: VaultProject.displayName(for: env),
 					isBusy: store.isUpdatingProtection,
 					onMakePublic: { keys in
-						Task { _ = await store.setKeysPublic(keys, in: store.selectedEnvironment, for: project) }
+						Task { _ = await store.setKeysPublic(keys, in: env, for: project) }
 					},
 					onKeepHidden: { keys in
-						store.dismissReviewBanner(for: project.id, keys: keys)
+						store.dismissReviewBanner(for: project.id, environment: env, keys: keys)
 					}
 				)
 			}
 		} else if project.hasLoadedEnvironments,
+			store.hasLoadedProtectionState(for: project.id),
 			let cliStatus = store.cliStatus,
 			!dismissedEnableHidingProjects.contains(project.id)
 		{
@@ -1676,6 +1679,7 @@ struct VaultWorkspaceView: View {
 	private func resetProjectPresentation() {
 		companionRepair = nil
 		importRequest = nil
+		brokerConversionTarget = nil
 		rawTextSaved = nil
 		mode = pendingProjectSettings != nil && pendingProjectSettings == store.selectedProjectId ? .projectSettings : .matrix
 		pendingProjectSettings = nil
@@ -1767,9 +1771,34 @@ struct VaultWorkspaceView: View {
 			onClearValueSearch: { store.valueSearch.clearResults() },
 			foundValues: store.valueSearch.foundEnvironments(in: project.id),
 			onFindValue: findStoredValue,
-			protectionBadge: { key, env in
-				store.protectionBadge(for: key, in: env, projectId: project.id)
-			},
+			protectionBadge: {
+				let record = store.protectionRecords[project.id]
+				let bindings = store.brokerBindings(for: project.id)
+				var brokeredByEnv: [String: Set<String>] = [:]
+				for binding in bindings {
+					brokeredByEnv[binding.environment, default: []].insert(binding.key)
+					if case .postgresql(let pg) = binding.spec, let discrete = pg.discreteKeys {
+						brokeredByEnv[binding.environment, default: []].formUnion(discrete.allKeys)
+					}
+				}
+				return { key, env in
+					guard let record else { return nil }
+					if brokeredByEnv[env]?.contains(key) == true { return .throughLPM }
+					if VaultSecretClassifier.hasPublicPrefix(key)
+						|| record.`public`[env]?.contains(key) == true
+					{
+						return .publicValue
+					}
+					return .hidden
+				}
+			}(),
+			brokeredHiddenFormsByEnvironment: {
+				var map: [String: [String: String]] = [:]
+				for binding in store.brokerBindings(for: project.id) {
+					map[binding.environment, default: [:]][binding.key] = binding.hiddenForm
+				}
+				return map
+			}(),
 			onSendThroughLPM: store.isProjectProtected(project.id) ? { key, env in
 				brokerConversionTarget = BrokerConversionTarget(
 					projectId: project.id,

@@ -19,8 +19,33 @@ extension VaultStore {
 		protectionRecords[projectId] != nil
 	}
 
+	func hasLoadedProtectionState(for projectId: String) -> Bool {
+		loadedProtectionProjectIds.contains(projectId)
+	}
+
+	func effectiveVaultGeneration(for projectId: String) -> UInt64 {
+		let protGen = protectionRecords[projectId]?.generation ?? 0
+		let bindingsGen = brokerBindingsByProject[projectId]?.generation ?? 0
+		return protGen <= UInt64.max - bindingsGen ? (protGen + bindingsGen) : UInt64.max
+	}
+
 	func brokerBindings(for projectId: String) -> [ProjectBindingsRecord.BindingRecord] {
 		brokerBindingsByProject[projectId]?.bindings ?? []
+	}
+
+	func brokeredKeys(in environment: String, projectId: String) -> Set<String> {
+		var keys = Set<String>()
+		for binding in brokerBindings(for: projectId) where binding.environment == environment {
+			keys.insert(binding.key)
+			if case .postgresql(let pg) = binding.spec, let discrete = pg.discreteKeys {
+				keys.formUnion(discrete.allKeys)
+			}
+		}
+		return keys
+	}
+
+	func publicKeysInProtection(in environment: String, projectId: String) -> Set<String> {
+		Set(protectionRecords[projectId]?.`public`[environment] ?? [])
 	}
 
 	func binding(for key: String, in environment: String, projectId: String) -> ProjectBindingsRecord.BindingRecord? {
@@ -36,6 +61,8 @@ extension VaultStore {
 		}
 	}
 
+	/// Resolves a key's protection badge solely from Vault's authoritative
+	/// `ProtectionRecord` and `ProjectBindingsRecord` (never from `lpm.json`).
 	func protectionBadge(
 		for key: String,
 		in environment: String,
@@ -47,7 +74,6 @@ extension VaultStore {
 		}
 		if VaultSecretClassifier.hasPublicPrefix(key)
 			|| record.`public`[environment]?.contains(key) == true
-			|| publicKeys(in: projectId).contains(key)
 		{
 			return .publicValue
 		}
@@ -58,14 +84,14 @@ extension VaultStore {
 		guard let record = protectionRecords[project.id] else { return [] }
 		let values = project.environments[environment] ?? [:]
 		let alreadyPublic = Set(record.`public`[environment] ?? [])
-		let brokeredKeys = Set(brokerBindings(for: project.id).filter { $0.environment == environment }.map(\.key))
+		let brokered = brokeredKeys(in: environment, projectId: project.id)
 		let schemaPublic = publicKeys(in: project.id)
-		let dismissed = dismissedReviewKeysByProject[project.id] ?? []
+		let dismissed = dismissedReviewKeysByProject[project.id]?[environment] ?? []
 		return VaultSecretClassifier.reviewSuggestions(
 			environment: environment,
 			values: values,
 			existingPublic: alreadyPublic,
-			brokeredKeys: brokeredKeys,
+			brokeredKeys: brokered,
 			schemaPublicHints: schemaPublic
 		).filter { !dismissed.contains($0.key) }
 	}
@@ -86,60 +112,63 @@ extension VaultStore {
 
 	func loadProtectionAndBrokerState(for projectId: String) async {
 		guard isUnlocked else { return }
+		let session = currentVaultSessionGeneration
+		let nextGen = (protectionLoadGenerations[projectId] ?? 0) &+ 1
+		protectionLoadGenerations[projectId] = nextGen
+
 		let protectionResult = await persistence.protectionRecord(vaultId: projectId)
 		let bindingsResult = await persistence.brokerBindings(vaultId: projectId)
-		guard isUnlocked else { return }
+		guard !Task.isCancelled,
+			isUnlocked,
+			session == currentVaultSessionGeneration,
+			protectionLoadGenerations[projectId] == nextGen
+		else {
+			return
+		}
 		if case .success(let record) = protectionResult {
 			protectionRecords[projectId] = record
 		}
 		if case .success(let bindings) = bindingsResult {
 			brokerBindingsByProject[projectId] = bindings
 		}
+		loadedProtectionProjectIds.insert(projectId)
 	}
 
-	/// Turns secret hiding on or off for `project`. Inside the unlocked Vault app
-	/// this asks no extra Touch ID; turning off refuses while brokered bindings exist.
+	/// Turns secret hiding on or off for `project`. Turning hiding on starts
+	/// with an empty `public` map so every non-prefix key starts hidden until
+	/// explicitly reviewed by the user in the review banner.
 	@discardableResult
 	func setProjectHidingEnabled(_ enabled: Bool, for project: VaultProject) async -> Result<Void, Error> {
 		guard isUnlocked else {
 			return .failure(VaultSyncError("Unlock LPM Vault first."))
 		}
-		isUpdatingProtection = true
+		let session = currentVaultSessionGeneration
+		let write = writes.begin()
+		protectionMutationCount += 1
 		protectionActionError = nil
-		defer { isUpdatingProtection = false }
+		defer {
+			protectionMutationCount = max(0, protectionMutationCount - 1)
+			writes.end(write)
+		}
 
 		if enabled {
 			let existing = protectionRecords[project.id]
 			let nextGen = (existing?.generation ?? 0) + 1
-			var publicMap = existing?.`public` ?? [:]
-			if existing == nil {
-				let schemaPublic = publicKeys(in: project.id)
-				for (envName, values) in project.environments {
-					var pubKeys = Set<String>()
-					for (key, value) in values {
-						if VaultSecretClassifier.hasPublicPrefix(key)
-							|| schemaPublic.contains(key)
-							|| VaultSecretClassifier.isSettingShaped(value)
-						{
-							pubKeys.insert(key)
-						}
-					}
-					if !pubKeys.isEmpty {
-						publicMap[envName] = pubKeys.sorted()
-					}
-				}
-			}
 			let record = ProtectionRecord(
 				vaultId: project.id,
 				generation: nextGen,
-				public: publicMap,
+				public: existing?.`public` ?? [:],
 				destinations: existing?.destinations ?? []
 			)
 			let result = await persistence.enableProtection(vaultId: project.id, record: record, home: lpmHome)
+			guard isUnlocked, session == currentVaultSessionGeneration else {
+				return .failure(CancellationError())
+			}
 			switch result {
 			case .success(let saved):
 				protectionRecords[project.id] = saved
-				notifyAgentVaultInvalidated(vaultId: project.id, generation: saved.generation)
+				loadedProtectionProjectIds.insert(project.id)
+				notifyAgentVaultInvalidated(vaultId: project.id, generation: effectiveVaultGeneration(for: project.id))
 				return .success(())
 			case .failure(let err):
 				protectionActionError = err.localizedDescription
@@ -151,12 +180,16 @@ extension VaultStore {
 				protectionActionError = message
 				return .failure(VaultSyncError(message))
 			}
-			let previousGen = protectionRecords[project.id]?.generation ?? 0
+			let nextGen = effectiveVaultGeneration(for: project.id) &+ 1
 			let result = await persistence.disableProtection(vaultId: project.id)
+			guard isUnlocked, session == currentVaultSessionGeneration else {
+				return .failure(CancellationError())
+			}
 			switch result {
 			case .success:
 				protectionRecords.removeValue(forKey: project.id)
-				notifyAgentVaultInvalidated(vaultId: project.id, generation: previousGen + 1)
+				loadedProtectionProjectIds.insert(project.id)
+				notifyAgentVaultInvalidated(vaultId: project.id, generation: nextGen)
 				return .success(())
 			case .failure(let err):
 				protectionActionError = err.localizedDescription
@@ -171,6 +204,15 @@ extension VaultStore {
 		guard isUnlocked, let existing = protectionRecords[project.id] else {
 			return .failure(VaultSyncError("Turn on secret hiding for this project first."))
 		}
+		let session = currentVaultSessionGeneration
+		let write = writes.begin()
+		protectionMutationCount += 1
+		protectionActionError = nil
+		defer {
+			protectionMutationCount = max(0, protectionMutationCount - 1)
+			writes.end(write)
+		}
+
 		var updated = existing
 		updated.generation += 1
 		var publicSet = Set(updated.`public`[environment] ?? [])
@@ -178,11 +220,14 @@ extension VaultStore {
 		updated.`public`[environment] = publicSet.sorted()
 
 		let result = await persistence.enableProtection(vaultId: project.id, record: updated, home: lpmHome)
+		guard isUnlocked, session == currentVaultSessionGeneration else {
+			return .failure(CancellationError())
+		}
 		switch result {
 		case .success(let saved):
 			protectionRecords[project.id] = saved
-			dismissedReviewKeysByProject[project.id, default: []].formUnion(keys)
-			notifyAgentVaultInvalidated(vaultId: project.id, generation: saved.generation)
+			dismissedReviewKeysByProject[project.id, default: [:]][environment, default: []].formUnion(keys)
+			notifyAgentVaultInvalidated(vaultId: project.id, generation: effectiveVaultGeneration(for: project.id))
 			return .success(())
 		case .failure(let err):
 			protectionActionError = err.localizedDescription
@@ -196,6 +241,15 @@ extension VaultStore {
 		guard isUnlocked, let existing = protectionRecords[project.id] else {
 			return .failure(VaultSyncError("Turn on secret hiding for this project first."))
 		}
+		let session = currentVaultSessionGeneration
+		let write = writes.begin()
+		protectionMutationCount += 1
+		protectionActionError = nil
+		defer {
+			protectionMutationCount = max(0, protectionMutationCount - 1)
+			writes.end(write)
+		}
+
 		var updated = existing
 		updated.generation += 1
 		var list = updated.`public`[environment] ?? []
@@ -207,10 +261,13 @@ extension VaultStore {
 		}
 
 		let result = await persistence.enableProtection(vaultId: project.id, record: updated, home: lpmHome)
+		guard isUnlocked, session == currentVaultSessionGeneration else {
+			return .failure(CancellationError())
+		}
 		switch result {
 		case .success(let saved):
 			protectionRecords[project.id] = saved
-			notifyAgentVaultInvalidated(vaultId: project.id, generation: saved.generation)
+			notifyAgentVaultInvalidated(vaultId: project.id, generation: effectiveVaultGeneration(for: project.id))
 			return .success(())
 		case .failure(let err):
 			protectionActionError = err.localizedDescription
@@ -218,8 +275,50 @@ extension VaultStore {
 		}
 	}
 
-	func dismissReviewBanner(for projectId: String, keys: [String]) {
-		dismissedReviewKeysByProject[projectId, default: []].formUnion(keys)
+	/// Updates approved push destinations for a protected project after requiring
+	/// fresh Touch ID confirmation because approving a destination allows secrets
+	/// to leave this Mac.
+	@discardableResult
+	func updateProtectionDestinations(
+		_ destinations: [ProtectionRecord.ApprovedDestination],
+		for project: VaultProject
+	) async -> Result<ProtectionRecord, Error> {
+		guard isUnlocked, let existing = protectionRecords[project.id] else {
+			return .failure(VaultSyncError("Turn on secret hiding for this project first."))
+		}
+		let approved = await confirmSensitiveAction(reason: "update approved destinations for \(project.name)")
+		guard approved else {
+			return .failure(VaultSyncError("Touch ID approval was cancelled."))
+		}
+		let session = currentVaultSessionGeneration
+		let write = writes.begin()
+		protectionMutationCount += 1
+		protectionActionError = nil
+		defer {
+			protectionMutationCount = max(0, protectionMutationCount - 1)
+			writes.end(write)
+		}
+
+		var updated = existing
+		updated.generation += 1
+		updated.destinations = destinations
+		let result = await persistence.enableProtection(vaultId: project.id, record: updated, home: lpmHome)
+		guard isUnlocked, session == currentVaultSessionGeneration else {
+			return .failure(CancellationError())
+		}
+		switch result {
+		case .success(let saved):
+			protectionRecords[project.id] = saved
+			notifyAgentVaultInvalidated(vaultId: project.id, generation: effectiveVaultGeneration(for: project.id))
+			return .success(saved)
+		case .failure(let err):
+			protectionActionError = err.localizedDescription
+			return .failure(err)
+		}
+	}
+
+	func dismissReviewBanner(for projectId: String, environment: String, keys: [String]) {
+		dismissedReviewKeysByProject[projectId, default: [:]][environment, default: []].formUnion(keys)
 	}
 
 	/// Executes the Level-3 conversion & purge transaction and reloads the project.
@@ -228,20 +327,30 @@ extension VaultStore {
 		guard isUnlocked else {
 			return .failure(VaultSyncError("Unlock LPM Vault first."))
 		}
-		isUpdatingProtection = true
+		let session = currentVaultSessionGeneration
+		let write = writes.begin()
+		protectionMutationCount += 1
 		protectionActionError = nil
-		defer { isUpdatingProtection = false }
+		defer {
+			protectionMutationCount = max(0, protectionMutationCount - 1)
+			writes.end(write)
+		}
 
 		let result = await persistence.convertToBrokered(request)
+		guard isUnlocked, session == currentVaultSessionGeneration else {
+			return .failure(CancellationError())
+		}
 		switch result {
 		case .success(let outcome):
 			brokerBindingsByProject[request.vaultId] = outcome.bindings
 			if case .success(let reloaded?) = await persistence.loadProject(vaultId: request.vaultId),
+				isUnlocked,
+				session == currentVaultSessionGeneration,
 				let index = projects.firstIndex(where: { $0.id == request.vaultId })
 			{
 				projects[index] = reloaded
 			}
-			notifyAgentVaultInvalidated(vaultId: request.vaultId, generation: outcome.bindings.generation)
+			notifyAgentVaultInvalidated(vaultId: request.vaultId, generation: effectiveVaultGeneration(for: request.vaultId))
 			return .success(outcome)
 		case .failure(let err):
 			protectionActionError = err.localizedDescription
@@ -249,8 +358,8 @@ extension VaultStore {
 		}
 	}
 
-	/// Widens or updates an existing brokered binding's rules without retyping
-	/// the secret or prompting for extra Touch ID inside the unlocked app.
+	/// Widens or updates an existing brokered binding's allow-listed metadata
+	/// without retyping the secret or prompting for extra Touch ID inside the unlocked app.
 	@discardableResult
 	func updateBrokeredBinding(
 		_ binding: ProjectBindingsRecord.BindingRecord,
@@ -259,15 +368,23 @@ extension VaultStore {
 		guard isUnlocked else {
 			return .failure(VaultSyncError("Unlock LPM Vault first."))
 		}
-		isUpdatingProtection = true
+		let session = currentVaultSessionGeneration
+		let write = writes.begin()
+		protectionMutationCount += 1
 		protectionActionError = nil
-		defer { isUpdatingProtection = false }
+		defer {
+			protectionMutationCount = max(0, protectionMutationCount - 1)
+			writes.end(write)
+		}
 
 		let result = await persistence.updateBrokeredBinding(vaultId: project.id, binding: binding)
+		guard isUnlocked, session == currentVaultSessionGeneration else {
+			return .failure(CancellationError())
+		}
 		switch result {
 		case .success(let updated):
 			brokerBindingsByProject[project.id] = updated
-			notifyAgentVaultInvalidated(vaultId: project.id, generation: updated.generation)
+			notifyAgentVaultInvalidated(vaultId: project.id, generation: effectiveVaultGeneration(for: project.id))
 			return .success(updated)
 		case .failure(let err):
 			protectionActionError = err.localizedDescription
@@ -281,16 +398,24 @@ extension VaultStore {
 		guard isUnlocked else {
 			return .failure(VaultSyncError("Unlock LPM Vault first."))
 		}
-		isUpdatingProtection = true
+		let session = currentVaultSessionGeneration
+		let write = writes.begin()
+		protectionMutationCount += 1
 		protectionActionError = nil
-		defer { isUpdatingProtection = false }
+		defer {
+			protectionMutationCount = max(0, protectionMutationCount - 1)
+			writes.end(write)
+		}
 
-		let previousGen = brokerBindingsByProject[vaultId]?.generation ?? 0
+		let previousGen = effectiveVaultGeneration(for: vaultId)
 		let result = await persistence.removeBrokeredBinding(vaultId: vaultId, bindingId: bindingId)
+		guard isUnlocked, session == currentVaultSessionGeneration else {
+			return .failure(CancellationError())
+		}
 		switch result {
 		case .success:
 			await loadProtectionAndBrokerState(for: vaultId)
-			let nextGen = brokerBindingsByProject[vaultId]?.generation ?? (previousGen + 1)
+			let nextGen = max(previousGen &+ 1, effectiveVaultGeneration(for: vaultId))
 			notifyAgentVaultInvalidated(vaultId: vaultId, generation: nextGen)
 			return .success(())
 		case .failure(let err):
@@ -301,8 +426,8 @@ extension VaultStore {
 
 	// MARK: - Browser pairing allowance (always asks for Touch ID)
 
-	/// Approves a 10-minute browser pairing allowance in the shared Keychain group.
-	/// Always asks for Touch ID because pairing sends credentials/access off the Mac.
+	/// Approves a browser pairing allowance (capped to 10 minutes) in the shared
+	/// Keychain group. Always asks for Touch ID because pairing authorizes off-Mac access.
 	@discardableResult
 	func authorizeAndWriteBrowserPairingAllowance(
 		code: String,
@@ -317,13 +442,20 @@ extension VaultStore {
 		guard approved else {
 			return .failure(VaultSyncError("Touch ID approval was cancelled."))
 		}
-		let expiresAt = UInt64(Date().timeIntervalSince1970) + ttlSeconds
+		let session = currentVaultSessionGeneration
+		let write = writes.begin()
+		defer { writes.end(write) }
+		let clampedTtl = min(ttlSeconds, 600)
+		let expiresAt = UInt64(Date().timeIntervalSince1970) + clampedTtl
 		let result = await persistence.writePairingAllowance(
 			code: code,
 			principal: principal,
 			origin: origin,
 			expiresAt: expiresAt
 		)
+		guard isUnlocked, session == currentVaultSessionGeneration else {
+			return .failure(CancellationError())
+		}
 		switch result {
 		case .success:
 			return .success(())
@@ -334,24 +466,57 @@ extension VaultStore {
 
 	// MARK: - LPM Vault Agent management
 
-	func refreshAgentState() async {
+	/// Silently refreshes Agent state and retries deferred update re-registration
+	/// after unlock when the background helper is enabled.
+	func refreshAgentStateOnUnlock() async {
 		guard isUnlocked else { return }
-		isRefreshingAgentState = true
-		defer { isRefreshingAgentState = false }
+		let session = currentVaultSessionGeneration
+		let status = await BlockingWork.run { AgentRegistrationService.shared.status }
+		guard !Task.isCancelled, isUnlocked, session == currentVaultSessionGeneration, status == .enabled else {
+			return
+		}
 		let client = agentManageClient
-		let task = Task.detached(priority: .userInitiated) { () -> Result<AgentManageSnapshot, AgentManageError> in
+		await BlockingWork.run {
+			_ = try? AgentRegistrationService.shared.reregisterAfterUpdateIfIdle(manageClient: client)
+		}
+		guard !Task.isCancelled, isUnlocked, session == currentVaultSessionGeneration else { return }
+		await refreshAgentState(suppressUnavailableError: true)
+	}
+
+	func refreshAgentState(suppressUnavailableError: Bool = false) async {
+		guard isUnlocked else { return }
+		let session = currentVaultSessionGeneration
+		agentSnapshotGeneration &+= 1
+		let gen = agentSnapshotGeneration
+		isRefreshingAgentState = true
+		defer {
+			if agentSnapshotGeneration == gen {
+				isRefreshingAgentState = false
+			}
+		}
+		let client = agentManageClient
+		let result: Result<AgentManageSnapshot, AgentManageError> = await BlockingWork.run {
 			do { return .success(try client.listState()) }
 			catch let err as AgentManageError { return .failure(err) }
 			catch { return .failure(.unavailable) }
 		}
-		let result = await task.value
-		guard isUnlocked else { return }
+		guard !Task.isCancelled,
+			isUnlocked,
+			session == currentVaultSessionGeneration,
+			agentSnapshotGeneration == gen
+		else {
+			return
+		}
 		switch result {
 		case .success(let snapshot):
 			agentSnapshot = snapshot
 			agentManageError = nil
 		case .failure(let err):
-			agentManageError = Self.describeAgentManageError(err)
+			if suppressUnavailableError && err == .unavailable {
+				agentSnapshot = nil
+			} else {
+				agentManageError = Self.describeAgentManageError(err)
+			}
 		}
 	}
 
@@ -384,9 +549,13 @@ extension VaultStore {
 		sessionId: String? = nil,
 		limit: UInt32 = 200
 	) async -> Result<[AgentSessionLogEntry], AgentManageError> {
+		guard isUnlocked else {
+			return .failure(.unavailable)
+		}
+		let session = currentVaultSessionGeneration
 		let client = agentManageClient
 		let homeDigest = Self.lpmHomeDigest(lpmHome)
-		let task = Task.detached(priority: .userInitiated) { () -> Result<[AgentSessionLogEntry], AgentManageError> in
+		let result: Result<[AgentSessionLogEntry], AgentManageError> = await BlockingWork.run {
 			do {
 				return .success(try client.querySessionLog(
 					homeDigest: homeDigest,
@@ -400,25 +569,31 @@ extension VaultStore {
 				return .failure(.unavailable)
 			}
 		}
-		return await task.value
+		guard isUnlocked, session == currentVaultSessionGeneration else {
+			return .failure(.unavailable)
+		}
+		return result
 	}
 
 	private func runAgentManageAction(
 		_ action: @escaping @Sendable (any AgentManaging) throws -> AgentManageResponse
 	) async {
 		guard isUnlocked else { return }
+		let session = currentVaultSessionGeneration
 		let client = agentManageClient
-		let task = Task.detached(priority: .userInitiated) { () -> Result<AgentManageResponse, AgentManageError> in
+		let result: Result<AgentManageResponse, AgentManageError> = await BlockingWork.run {
 			do { return .success(try action(client)) }
 			catch let err as AgentManageError { return .failure(err) }
 			catch { return .failure(.unavailable) }
 		}
-		let result = await task.value
-		guard isUnlocked else { return }
+		guard !Task.isCancelled, isUnlocked, session == currentVaultSessionGeneration else { return }
 		switch result {
 		case .success(let response):
 			if let state = response.state {
+				agentSnapshotGeneration &+= 1
 				agentSnapshot = state
+			} else {
+				await refreshAgentState()
 			}
 			agentManageError = nil
 		case .failure(let err):
@@ -427,15 +602,30 @@ extension VaultStore {
 	}
 
 	private func notifyAgentVaultInvalidated(vaultId: String, generation: UInt64) {
+		let session = currentVaultSessionGeneration
 		let client = agentManageClient
-		Task.detached(priority: .utility) {
-			_ = try? client.invalidateVault(vaultId: vaultId, newGeneration: generation)
+		Task { [weak self] in
+			let outcome: Result<Void, AgentManageError> = await BlockingWork.run {
+				do {
+					_ = try client.invalidateVault(vaultId: vaultId, newGeneration: generation)
+					return .success(())
+				} catch let err as AgentManageError {
+					return .failure(err)
+				} catch {
+					return .failure(.unavailable)
+				}
+			}
+			guard let self, self.isUnlocked, session == self.currentVaultSessionGeneration else { return }
+			if case .failure(let err) = outcome, err != .unavailable {
+				self.agentManageError = "Couldn’t notify LPM Vault Agent of policy change: \(Self.describeAgentManageError(err))"
+			}
 		}
 	}
 
+	/// Full 64-character lowercase SHA-256 hex digest matching Rust `HomeScope.home_digest`.
 	static func lpmHomeDigest(_ home: LPMHome) -> String {
 		let digest = SHA256.hash(data: Data(home.url.path.utf8))
-		return digest.prefix(8).map { String(format: "%02x", $0) }.joined()
+		return digest.map { String(format: "%02x", $0) }.joined()
 	}
 
 	static func describeAgentManageError(_ error: AgentManageError) -> String {

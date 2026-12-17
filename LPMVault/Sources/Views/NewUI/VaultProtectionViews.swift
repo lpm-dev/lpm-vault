@@ -60,11 +60,11 @@ struct VaultEnableHidingCard: View {
 				.accessibilityHidden(true)
 
 			VStack(alignment: .leading, spacing: 2) {
-				Text("Hide \(projectName)’s secrets from AI agents")
+				Text("Hide \(projectName.escapingDirectionControls)’s secrets from AI agents")
 					.font(.system(size: 12.5, weight: .semibold))
 					.foregroundStyle(VaultPalette.textPrimary)
 				Text(cliVersionWarning
-					?? "Masks secret output and blocks raw reads from AI agents. Needs LPM CLI \(VaultStore.minimumProtectionCLIVersion) or newer.")
+					?? "All keys start hidden by default. Needs LPM CLI \(VaultStore.minimumProtectionCLIVersion) or newer.")
 					.font(.system(size: 11.5))
 					.foregroundStyle(cliVersionWarning != nil ? VaultPalette.orangeTintText : VaultPalette.textSecondary)
 					.fixedSize(horizontal: false, vertical: true)
@@ -85,7 +85,7 @@ struct VaultEnableHidingCard: View {
 }
 
 /// Batch review banner for newly added keys that look like non-secret settings
-/// or are marked public in `lpm.json`.
+/// or are suggested by `lpm.json` (`lpm.json` hints start unchecked until reviewed).
 struct VaultReviewNewKeysBanner: View {
 	let suggestions: [VaultKeyReviewSuggestion]
 	let environmentName: String
@@ -93,11 +93,29 @@ struct VaultReviewNewKeysBanner: View {
 	let onMakePublic: (Set<String>) -> Void
 	let onKeepHidden: ([String]) -> Void
 
-	@State private var selectedKeys: Set<String> = []
+	@State private var deselectedKeys: Set<String> = []
+	@State private var initializedKeys: Set<String> = []
 	@State private var expanded = false
 
 	private var effectiveSelection: Set<String> {
-		selectedKeys.isEmpty ? Set(suggestions.map(\.key)) : selectedKeys.intersection(Set(suggestions.map(\.key)))
+		let currentKeys = Set(suggestions.map(\.key))
+		// Uninitialized `lpm.json` schema hints default to unchecked until explicitly picked.
+		var excluded = deselectedKeys
+		for item in suggestions where item.fromSchemaHint && !initializedKeys.contains(item.key) {
+			excluded.insert(item.key)
+		}
+		return currentKeys.subtracting(excluded)
+	}
+
+	private var collapsedPreview: String {
+		let selected = suggestions.filter { effectiveSelection.contains($0.key) }.map(\.key)
+		let shown = selected.prefix(3)
+		if shown.isEmpty {
+			return "Review suggested keys before marking any public. Keys from lpm.json start unchecked."
+		}
+		let extra = selected.count - shown.count
+		let list = shown.joined(separator: ", ") + (extra > 0 ? ", +\(extra) more" : "")
+		return "Selected to mark public: \(list). Expand to review or uncheck."
 	}
 
 	var body: some View {
@@ -109,20 +127,18 @@ struct VaultReviewNewKeysBanner: View {
 					.accessibilityHidden(true)
 
 				VStack(alignment: .leading, spacing: 2) {
-					Text("Review \(suggestions.count.counted("new key")) in \(environmentName)")
+					Text("Review \(suggestions.count.counted("key")) in \(environmentName)")
 						.font(.system(size: 12.5, weight: .semibold))
 						.foregroundStyle(VaultPalette.textPrimary)
-					Text("These keys look like non-secret settings. New keys start hidden until you mark them public.")
+					Text(collapsedPreview)
 						.font(.system(size: 11.5))
 						.foregroundStyle(VaultPalette.textSecondary)
+						.lineLimit(2)
 				}
 
 				Spacer(minLength: 8)
 
 				Button(expanded ? "Hide List" : "Choose…") {
-					if selectedKeys.isEmpty {
-						selectedKeys = Set(suggestions.map(\.key))
-					}
 					expanded.toggle()
 				}
 				.buttonStyle(.plain)
@@ -146,32 +162,39 @@ struct VaultReviewNewKeysBanner: View {
 			}
 
 			if expanded {
-				VStack(alignment: .leading, spacing: 4) {
-					ForEach(suggestions) { item in
-						let isSelected = effectiveSelection.contains(item.key)
-						HStack(spacing: 8) {
-							Toggle("", isOn: Binding(
-								get: { isSelected },
-								set: { checked in
-									var next = effectiveSelection
-									if checked { next.insert(item.key) } else { next.remove(item.key) }
-									selectedKeys = next
-								}
-							))
-							.labelsHidden()
-							.toggleStyle(.checkbox)
+				ScrollView {
+					VStack(alignment: .leading, spacing: 4) {
+						ForEach(suggestions) { item in
+							let isSelected = effectiveSelection.contains(item.key)
+							HStack(spacing: 8) {
+								Toggle("Mark \(item.key) public", isOn: Binding(
+									get: { isSelected },
+									set: { checked in
+										initializedKeys.insert(item.key)
+										if checked {
+											deselectedKeys.remove(item.key)
+										} else {
+											deselectedKeys.insert(item.key)
+										}
+									}
+								))
+								.labelsHidden()
+								.toggleStyle(.checkbox)
+								.accessibilityLabel("Mark \(item.key) public")
 
-							Text(item.key)
-								.font(VaultTypography.tabular(11.5, .medium))
-								.foregroundStyle(VaultPalette.textPrimary)
-							Text(item.reason)
-								.font(.system(size: 11))
-								.foregroundStyle(VaultPalette.textTertiary)
-							Spacer(minLength: 0)
+								Text(item.key)
+									.font(VaultTypography.tabular(11.5, .medium))
+									.foregroundStyle(VaultPalette.textPrimary)
+								Text(item.reason)
+									.font(.system(size: 11))
+									.foregroundStyle(VaultPalette.textTertiary)
+								Spacer(minLength: 0)
+							}
 						}
 					}
+					.padding(.top, 2)
 				}
-				.padding(.top, 2)
+				.frame(maxHeight: 160)
 			}
 		}
 		.padding(.horizontal, 16)
@@ -201,7 +224,7 @@ struct VaultProjectSecurityAlertBanner: View {
 						: "\(alerts.count) unread security alerts from LPM Vault Agent")
 						.font(.system(size: 12.5, weight: .semibold))
 						.foregroundStyle(VaultPalette.redText)
-					Text(latest.summary)
+					Text(latest.summary.escapingDirectionControls)
 						.font(.system(size: 11.5))
 						.foregroundStyle(VaultPalette.textPrimary)
 						.lineLimit(2)

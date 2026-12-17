@@ -345,19 +345,48 @@ private struct VaultKeyEditor: View {
 			}
 			.foregroundStyle(VaultPalette.textTertiary)
 
-			if let badge = store.protectionBadge(for: key, in: store.selectedEnvironment, projectId: project.id) {
-				HStack(spacing: 8) {
-					VaultKeyProtectionBadge(kind: badge)
-					if let onSendThroughLPM, badge != .publicValue {
-						Button(badge == .throughLPM ? "Manage Binding…" : "Send Through LPM…") {
-							onSendThroughLPM(key, singleEnvironment ?? store.selectedEnvironment)
+			let activeEnv = singleEnvironment ?? store.selectedEnvironment
+			if let badge = store.protectionBadge(for: key, in: activeEnv, projectId: project.id) {
+				VStack(alignment: .leading, spacing: 6) {
+					HStack(spacing: 8) {
+						VaultKeyProtectionBadge(kind: badge)
+						if let onSendThroughLPM, badge != .publicValue {
+							Button(badge == .throughLPM ? "Manage Binding…" : "Send Through LPM…") {
+								onSendThroughLPM(key, activeEnv)
+							}
+							.buttonStyle(.plain)
+							.font(.system(size: 11.5, weight: .medium))
+							.foregroundStyle(VaultPalette.accentForeground)
+							.vaultPointingHand()
 						}
-						.buttonStyle(.plain)
-						.font(.system(size: 11.5, weight: .medium))
-						.foregroundStyle(VaultPalette.accentForeground)
-						.vaultPointingHand()
+						if badge == .publicValue, !VaultSecretClassifier.hasPublicPrefix(key) {
+							Button("Make Hidden") {
+								Task { _ = await store.setKeyHidden(key, in: activeEnv, for: project) }
+							}
+							.buttonStyle(.plain)
+							.font(.system(size: 11.5, weight: .medium))
+							.foregroundStyle(VaultPalette.textSecondary)
+							.disabled(store.isUpdatingProtection)
+							.vaultPointingHand()
+						} else if badge == .hidden {
+							Button("Make Public") {
+								Task { _ = await store.setKeysPublic([key], in: activeEnv, for: project) }
+							}
+							.buttonStyle(.plain)
+							.font(.system(size: 11.5, weight: .medium))
+							.foregroundStyle(VaultPalette.textSecondary)
+							.disabled(store.isUpdatingProtection)
+							.vaultPointingHand()
+						}
+						Spacer(minLength: 0)
 					}
-					Spacer(minLength: 0)
+					if let binding = store.binding(for: key, in: activeEnv, projectId: project.id) {
+						Text("Brokered: \(binding.hiddenForm.escapingDirectionControls)")
+							.font(VaultTypography.tabular(11))
+							.foregroundStyle(VaultPalette.greenTintText)
+							.lineLimit(2)
+							.truncationMode(.middle)
+					}
 				}
 				.padding(.top, 8)
 			}

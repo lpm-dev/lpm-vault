@@ -88,6 +88,7 @@ struct NewProjectDefaults: Equatable, Sendable {
 	var asksBeforeCLIReads = VaultSettings.standard.newProjectsAskBeforeCLIReads
 	var keepsHistory = VaultSettings.standard.newProjectsKeepHistory
 	var hidesSecretsFromAgents = VaultSettings.standard.newProjectsHideSecretsFromAgents
+	var home: LPMHome = .current
 }
 
 struct ProjectCreationPersistenceCommit: Sendable {
@@ -519,12 +520,8 @@ actor VaultPersistenceCoordinator {
 		}
 		if defaults.hidesSecretsFromAgents {
 			let initialRecord = ProtectionRecord(vaultId: project.id, generation: 1)
-			if case .failure(let error) = service.enableProtectionResult(vaultId: project.id, record: initialRecord, home: .current) {
-				if case .unexpectedStatus(errSecUnimplemented) = error {
-					// Test mock without protection storage configured.
-				} else {
-					failed.append("hide secrets from AI agents")
-				}
+			if case .failure = service.enableProtectionResult(vaultId: project.id, record: initialRecord, home: defaults.home) {
+				failed.append("hide secrets from AI agents")
 			}
 		}
 		guard !failed.isEmpty else { return nil }
