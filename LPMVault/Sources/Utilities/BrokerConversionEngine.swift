@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 /// How a key is protected in a project that hides secrets from AI agents.
@@ -240,6 +241,8 @@ struct ParsedPostgresCredential: Equatable, Sendable {
 	let isSuperuserRole: Bool
 	let ambiguousCharacters: [String]
 	let neonEndpointId: String?
+	var recognitionPortSpec: String = ""
+	var recognitionHostAddr: String = ""
 
 	enum RawForm: String, Equatable, Sendable {
 		case uri
@@ -286,20 +289,37 @@ struct ParsedPostgresCredential: Equatable, Sendable {
 		requireChannelBinding ? .scramPlus : .scram
 	}
 
-	/// Identifier matching `[A-Za-z0-9._-]` (no colons) so the vendored engine's
-	/// `credentialGroup` validator accepts it, while grouping direct and pooler
-	/// URLs for the same Supabase or Neon database login together.
+	/// Bounded `[A-Za-z0-9._-]` identifier matching the vendored engine's validator,
+	/// grouping Supabase and Neon direct/pooler URLs while using a full SHA-256 digest
+	/// for generic targets so long hostnames never truncate port, hostaddr, or username.
 	var credentialGroupKey: String {
-		let raw: String
-		if provider == .supabase, let projectRef = supabaseProjectRef {
+		if provider == .supabase, recognitionHostAddr.isEmpty, recognitionPortSpec.isEmpty,
+			let projectRef = supabaseProjectRef
+		{
 			let baseRole = username.split(separator: ".").first.map(String.init) ?? username
-			raw = "supabase.\(projectRef).\(baseRole)"
-		} else if provider == .neon, let rootEndpoint = neonRootEndpointId {
-			raw = "neon.\(rootEndpoint).\(username)"
-		} else {
-			raw = "\(host.lowercased()).\(port).\(username)"
+			let raw = "supabase.\(projectRef).\(baseRole)"
+			if raw.utf8.count <= 120 {
+				return Self.sanitizeIdentifier(raw)
+			}
+			return "supabase.\(Self.shortDigest("\(projectRef)\0\(baseRole)"))"
 		}
-		return Self.sanitizeIdentifier(raw)
+		if provider == .neon, recognitionHostAddr.isEmpty, recognitionPortSpec.isEmpty,
+			let rootEndpoint = neonRootEndpointId
+		{
+			let raw = "neon.\(rootEndpoint).\(username)"
+			if raw.utf8.count <= 120 {
+				return Self.sanitizeIdentifier(raw)
+			}
+			return "neon.\(Self.shortDigest("\(rootEndpoint)\0\(username)"))"
+		}
+		let effectivePort = recognitionPortSpec.isEmpty ? String(port) : recognitionPortSpec
+		let canonical = "\(host.lowercased())\0\(effectivePort)\0\(recognitionHostAddr.lowercased())\0\(username)"
+		return "pg.\(Self.shortDigest(canonical))"
+	}
+
+	private static func shortDigest(_ input: String) -> String {
+		let digest = SHA256.hash(data: Data(input.utf8))
+		return digest.prefix(20).map { String(format: "%02x", $0) }.joined()
 	}
 
 	var supabaseProjectRef: String? {
@@ -419,7 +439,9 @@ enum PostgresCredentialParser {
 		if trimmed.hasPrefix("postgresql://") || trimmed.hasPrefix("postgres://") {
 			return parseURI(trimmed, form: .uri, enforceBrokerPolicy: enforceBrokerPolicy)
 		}
-		if trimmed.contains("host") && trimmed.contains("password") && trimmed.contains("=") {
+		if trimmed.contains("password") && trimmed.contains("=")
+			&& (trimmed.contains("host") || (!enforceBrokerPolicy && (trimmed.contains("dbname") || trimmed.contains("user") || trimmed.contains("port"))))
+		{
 			return parseKeywordValue(trimmed, enforceBrokerPolicy: enforceBrokerPolicy)
 		}
 		return nil
@@ -656,27 +678,32 @@ enum PostgresCredentialParser {
 		let queryString = querySplit.count > 1 ? String(querySplit[1]) : ""
 
 		var params: [String: String] = [:]
+		var queryHostParam: String?
+		var queryHostAddrParam: String?
+		var queryPortParam: String?
+		var queryUserParam: String?
+		var queryPasswordParam: String?
 		if !queryString.isEmpty {
 			for pair in queryString.split(separator: "&") {
 				let kv = pair.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
 				let k = percentDecode(String(kv[0]))
 				let v = kv.count > 1 ? percentDecode(String(kv[1])) : ""
-				if !k.isEmpty { params[k] = v }
+				guard !k.isEmpty else { continue }
+				params[k] = v
+				switch k.lowercased() {
+				case "host": queryHostParam = v
+				case "hostaddr": queryHostAddrParam = v
+				case "port": queryPortParam = v
+				case "user", "username": if queryUserParam == nil || k.lowercased() == "user" { queryUserParam = v }
+				case "password": queryPasswordParam = v
+				default: break
+				}
 			}
 		}
 
 		// Refuse query-level host/hostaddr overrides that could redirect traffic away from the reviewed host.
-		var queryHostOverride: String?
-		for (key, value) in params {
-			let lower = key.lowercased()
-			if lower == "host" || lower == "hostaddr" {
-				if enforceBrokerPolicy {
-					return nil
-				}
-				if !value.isEmpty {
-					queryHostOverride = value
-				}
-			}
+		if enforceBrokerPolicy && (queryHostParam != nil || queryHostAddrParam != nil) {
+			return nil
 		}
 
 		let lastAt = authorityAndPath.lastIndex(of: "@")
@@ -696,27 +723,38 @@ enum PostgresCredentialParser {
 			let userInfo = String(authority[..<atIndex])
 			hostPort = String(authority[authority.index(after: atIndex)...])
 			let userParts = userInfo.split(separator: ":", maxSplits: 1, omittingEmptySubsequences: false)
-			guard userParts.count == 2 else { return nil }
-			let rawUser = String(userParts[0])
-			let rawPassword = String(userParts[1])
-			username = percentDecode(rawUser)
-			password = percentDecode(rawPassword)
-			for ch in ambiguousSymbols {
-				if rawPassword.contains(ch) {
-					if ch == "%" {
-						if hasUnescapedPercent(rawPassword) { ambiguous.append("%") }
-					} else {
-						ambiguous.append(String(ch))
+			if userParts.count == 2 {
+				let rawUser = String(userParts[0])
+				let rawPassword = String(userParts[1])
+				username = percentDecode(rawUser)
+				password = percentDecode(rawPassword)
+				for ch in ambiguousSymbols {
+					if rawPassword.contains(ch) {
+						if ch == "%" {
+							if hasUnescapedPercent(rawPassword) { ambiguous.append("%") }
+						} else {
+							ambiguous.append(String(ch))
+						}
 					}
 				}
+			} else if !enforceBrokerPolicy, let qp = queryPasswordParam, !qp.isEmpty {
+				username = percentDecode(userInfo)
+				password = qp
+			} else {
+				return nil
 			}
-		} else if form == .jdbc,
-			let queryUser = params["user"] ?? params["username"],
-			let queryPassword = params["password"]
+		} else if (form == .jdbc || !enforceBrokerPolicy),
+			let qp = queryPasswordParam, !qp.isEmpty
 		{
 			hostPort = authority
-			username = queryUser
-			password = queryPassword
+			if let qu = queryUserParam, !qu.isEmpty {
+				username = qu
+			} else if !enforceBrokerPolicy {
+				username = "<default-user>"
+			} else {
+				return nil
+			}
+			password = qp
 			params.removeValue(forKey: "user")
 			params.removeValue(forKey: "username")
 			params.removeValue(forKey: "password")
@@ -726,21 +764,50 @@ enum PostgresCredentialParser {
 
 		guard !username.isEmpty, !password.isEmpty else { return nil }
 		let resolvedHost: String
-		let resolvedPort: UInt16
+		var resolvedPort: UInt16 = 5432
+		var recognitionPortSpec = ""
+		let recognitionHostAddr = enforceBrokerPolicy ? "" : (queryHostAddrParam ?? "")
+
 		if hostPort.isEmpty {
-			guard !enforceBrokerPolicy, let overrideHost = queryHostOverride, !overrideHost.isEmpty else {
-				return nil
+			guard !enforceBrokerPolicy else { return nil }
+			if let overrideHost = queryHostParam, !overrideHost.isEmpty {
+				resolvedHost = overrideHost
+			} else if !recognitionHostAddr.isEmpty {
+				resolvedHost = recognitionHostAddr
+			} else {
+				resolvedHost = "<unix-socket>"
 			}
-			resolvedHost = overrideHost
-			resolvedPort = params["port"].flatMap(UInt16.init) ?? 5432
+			if let rawQPort = queryPortParam, !rawQPort.isEmpty {
+				if let parsed = UInt16(rawQPort), parsed > 0 {
+					resolvedPort = parsed
+				} else {
+					recognitionPortSpec = rawQPort
+				}
+			}
 		} else if hostPort.contains(",") {
 			guard !enforceBrokerPolicy else { return nil }
-			resolvedHost = hostPort
-			resolvedPort = 5432
+			resolvedHost = queryHostParam ?? hostPort
+			if let rawQPort = queryPortParam, !rawQPort.isEmpty {
+				recognitionPortSpec = rawQPort
+			}
 		} else {
-			guard let (host, port) = parseHostPort(hostPort), !host.isEmpty else { return nil }
-			resolvedHost = queryHostOverride ?? host
-			resolvedPort = port
+			guard let (host, explicitPort) = parseHostPort(hostPort), !host.isEmpty else { return nil }
+			resolvedHost = (queryHostParam?.isEmpty == false ? queryHostParam! : host)
+			if let explicitPort {
+				resolvedPort = explicitPort
+				if let rawQPort = queryPortParam, !rawQPort.isEmpty, rawQPort != String(explicitPort) {
+					if enforceBrokerPolicy { return nil }
+					recognitionPortSpec = "\(explicitPort);query=\(rawQPort)"
+				}
+			} else if let rawQPort = queryPortParam, !rawQPort.isEmpty {
+				if let parsed = UInt16(rawQPort), parsed > 0 {
+					resolvedPort = parsed
+				} else if enforceBrokerPolicy {
+					return nil
+				} else {
+					recognitionPortSpec = rawQPort
+				}
+			}
 		}
 
 		return buildCredential(
@@ -752,7 +819,9 @@ enum PostgresCredentialParser {
 			database: database,
 			params: params,
 			ambiguous: ambiguous,
-			enforceBrokerPolicy: enforceBrokerPolicy
+			enforceBrokerPolicy: enforceBrokerPolicy,
+			recognitionPortSpec: recognitionPortSpec,
+			recognitionHostAddr: recognitionHostAddr
 		)
 	}
 
@@ -796,24 +865,45 @@ enum PostgresCredentialParser {
 			}
 			if !key.isEmpty { map[key] = value }
 		}
-		guard let host = map["host"] ?? (enforceBrokerPolicy ? nil : map["hostaddr"]),
-			!host.isEmpty,
-			(!enforceBrokerPolicy || (!host.contains(",") && map["hostaddr"] == nil)),
-			let user = map["user"], !user.isEmpty,
+		let rawHost = map["host"]
+		let rawHostAddr = map["hostaddr"]
+		let host: String
+		if let rawHost, !rawHost.isEmpty {
+			host = rawHost
+		} else if !enforceBrokerPolicy, let rawHostAddr, !rawHostAddr.isEmpty {
+			host = rawHostAddr
+		} else if !enforceBrokerPolicy {
+			host = "<unix-socket>"
+		} else {
+			return nil
+		}
+		guard (!enforceBrokerPolicy || (!host.contains(",") && rawHostAddr == nil)),
 			let password = map["password"], !password.isEmpty
 		else {
 			return nil
 		}
-		let port: UInt16
-		if let rawPort = map["port"] {
-			guard let parsedPort = UInt16(rawPort), parsedPort > 0 else { return nil }
-			port = parsedPort
+		let user: String
+		if let mapUser = map["user"], !mapUser.isEmpty {
+			user = mapUser
+		} else if !enforceBrokerPolicy {
+			user = "<default-user>"
 		} else {
-			port = 5432
+			return nil
+		}
+		var port: UInt16 = 5432
+		var recognitionPortSpec = ""
+		if let rawPort = map["port"], !rawPort.isEmpty {
+			if let parsedPort = UInt16(rawPort), parsedPort > 0 {
+				port = parsedPort
+			} else if enforceBrokerPolicy {
+				return nil
+			} else {
+				recognitionPortSpec = rawPort
+			}
 		}
 		let db = map["dbname"] ?? "postgres"
 		var params = map
-		for k in ["host", "port", "user", "password", "dbname"] { params.removeValue(forKey: k) }
+		for k in ["host", "hostaddr", "port", "user", "password", "dbname"] { params.removeValue(forKey: k) }
 		return buildCredential(
 			form: .keywordValue,
 			host: host,
@@ -823,7 +913,9 @@ enum PostgresCredentialParser {
 			database: db,
 			params: params,
 			ambiguous: [],
-			enforceBrokerPolicy: enforceBrokerPolicy
+			enforceBrokerPolicy: enforceBrokerPolicy,
+			recognitionPortSpec: recognitionPortSpec,
+			recognitionHostAddr: enforceBrokerPolicy ? "" : (rawHostAddr ?? "")
 		)
 	}
 
@@ -836,7 +928,9 @@ enum PostgresCredentialParser {
 		database: String,
 		params: [String: String],
 		ambiguous: [String],
-		enforceBrokerPolicy: Bool = true
+		enforceBrokerPolicy: Bool = true,
+		recognitionPortSpec: String = "",
+		recognitionHostAddr: String = ""
 	) -> ParsedPostgresCredential? {
 		let lowerHost = host.lowercased()
 		// Reject Unix socket paths or invalid hosts before submit so the sheet
@@ -973,7 +1067,9 @@ enum PostgresCredentialParser {
 			droppedDriverParameters: dropped.sorted(),
 			isSuperuserRole: isSuperuser,
 			ambiguousCharacters: ambiguous,
-			neonEndpointId: neonEndpoint
+			neonEndpointId: neonEndpoint,
+			recognitionPortSpec: recognitionPortSpec,
+			recognitionHostAddr: recognitionHostAddr
 		)
 	}
 
@@ -1021,13 +1117,13 @@ enum PostgresCredentialParser {
 		}
 	}
 
-	private static func parseHostPort(_ authority: String) -> (String, UInt16)? {
+	private static func parseHostPort(_ authority: String) -> (String, UInt16?)? {
 		if authority.hasPrefix("[") {
 			guard let close = authority.firstIndex(of: "]") else { return nil }
 			let host = String(authority[authority.index(after: authority.startIndex)..<close])
 			let rest = authority[authority.index(after: close)...]
 			if rest.isEmpty {
-				return (host, 5432)
+				return (host, nil)
 			}
 			guard rest.hasPrefix(":"), let port = UInt16(rest.dropFirst()), port > 0 else {
 				return nil
@@ -1043,7 +1139,7 @@ enum PostgresCredentialParser {
 			}
 			return (hostPart, port)
 		}
-		return (authority, 5432)
+		return (authority, nil)
 	}
 
 	private static func percentDecode(_ value: String) -> String {
@@ -1768,7 +1864,8 @@ enum EnvFileCommentCleaner {
 			let lines = content.components(separatedBy: "\n")
 			var idx = 0
 			while idx < lines.count {
-				let line = lines[idx]
+				let rawLine = lines[idx]
+				let line = rawLine.hasSuffix("\r") ? String(rawLine.dropLast()) : rawLine
 				let trimmed = line.trimmingCharacters(in: .whitespaces)
 				guard !trimmed.isEmpty, !trimmed.hasPrefix("#") else {
 					idx += 1
@@ -1876,10 +1973,12 @@ enum EnvFileCommentCleaner {
 		var remainder = trimmedStart.dropFirst()
 		var sawInterveningAssignment = false
 		while true {
+			let rawCurrentLine = lines[lineIdx]
+			let currentLine = rawCurrentLine.hasSuffix("\r") ? String(rawCurrentLine.dropLast()) : rawCurrentLine
 			let lineIsComment = lineIdx > startLineIndex
-				&& lines[lineIdx].trimmingCharacters(in: .whitespaces).hasPrefix("#")
+				&& currentLine.trimmingCharacters(in: .whitespaces).hasPrefix("#")
 			let lineIsAssignment = lineIdx > startLineIndex
-				&& isLikelyEnvAssignmentLine(lines[lineIdx])
+				&& isLikelyEnvAssignmentLine(currentLine)
 			var escaped = false
 			var prevWasWhitespace = false
 			var inAssignmentInlineComment = false
@@ -1914,11 +2013,12 @@ enum EnvFileCommentCleaner {
 					inAssignmentInlineComment = true
 				}
 				if ch == quote {
-					let trailing = remainder[nextIdx...].trimmingCharacters(in: .whitespaces)
+					let trailing = remainder[nextIdx...].trimmingCharacters(in: .whitespacesAndNewlines)
+					let validClosingTail = trailing.isEmpty || (trailing.hasPrefix("#") && !trailing.contains(quote))
 					if (sawInterveningAssignment && lineIsComment)
-						|| (inAssignmentInlineComment && !trailing.isEmpty)
+						|| (inAssignmentInlineComment && !validClosingTail)
 					{
-						return (String(trimmedStart.dropFirst()).trimmingCharacters(in: .whitespaces), startLineIndex)
+						return (String(trimmedStart.dropFirst()).trimmingCharacters(in: .whitespacesAndNewlines), startLineIndex)
 					}
 					return (collected, lineIdx)
 				}
@@ -1926,15 +2026,18 @@ enum EnvFileCommentCleaner {
 				prevWasWhitespace = (ch == " " || ch == "\t")
 				idxInRemainder = nextIdx
 			}
-			if lineIdx + 1 >= lines.count || isSelfContainedQuotedEnvAssignmentLine(lines[lineIdx + 1], quote: quote) {
-				return (String(trimmedStart.dropFirst()).trimmingCharacters(in: .whitespaces), startLineIndex)
+			let nextCleanLine: String? = (lineIdx + 1 < lines.count)
+				? (lines[lineIdx + 1].hasSuffix("\r") ? String(lines[lineIdx + 1].dropLast()) : lines[lineIdx + 1])
+				: nil
+			if nextCleanLine == nil || isSelfContainedQuotedEnvAssignmentLine(nextCleanLine!, quote: quote) {
+				return (String(trimmedStart.dropFirst()).trimmingCharacters(in: .whitespacesAndNewlines), startLineIndex)
 			}
-			if isLikelyEnvAssignmentLine(lines[lineIdx + 1]) {
+			if isLikelyEnvAssignmentLine(nextCleanLine!) {
 				sawInterveningAssignment = true
 			}
 			collected.append("\n")
 			lineIdx += 1
-			remainder = lines[lineIdx][...]
+			remainder = nextCleanLine![...]
 		}
 	}
 

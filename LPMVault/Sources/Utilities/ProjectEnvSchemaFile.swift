@@ -149,26 +149,41 @@ enum ProjectEnvSchemaFile {
 	static func load(inFolder folder: String, vaultID: String) -> Loaded {
 		let folderURL: URL
 		do { folderURL = try existingFolder(folder) } catch { return Loaded(rules: .failure(error), schema: .noFolder) }
-		guard let beforeIdentity = ProjectConfigFile.directoryIdentity(of: folderURL) else {
+		let dirFD = folderURL.withUnsafeFileSystemRepresentation { path in
+			guard let path else { return Int32(-1) }
+			return Darwin.open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+		}
+		guard dirFD >= 0 else { return Loaded(rules: .failure(.noFolder), schema: .noFolder) }
+		defer { _ = Darwin.close(dirFD) }
+		var dirStat = stat()
+		guard Darwin.fstat(dirFD, &dirStat) == 0,
+			(dirStat.st_mode & mode_t(S_IFMT)) == mode_t(S_IFDIR),
+			dirStat.st_nlink > 0
+		else {
 			return Loaded(rules: .failure(.noFolder), schema: .noFolder)
 		}
+		let folderIdentity = ProjectConfigFile.DirectoryIdentity(device: UInt64(dirStat.st_dev), inode: UInt64(dirStat.st_ino))
 		let file = folderURL.appendingPathComponent("lpm.json")
 		var schema: LPMConfigJSON?
 		do throws(FileError) {
-			guard let data = try read(file) else {
-				guard let afterIdentity = ProjectConfigFile.directoryIdentity(of: folderURL), afterIdentity == beforeIdentity else {
+			guard let data = try read(inDirectoryDescriptor: dirFD, name: "lpm.json") else {
+				var afterStat = stat()
+				guard Darwin.fstat(dirFD, &afterStat) == 0,
+					afterStat.st_nlink > 0,
+					ProjectConfigFile.directoryIdentity(of: folderURL) == folderIdentity
+				else {
 					return Loaded(rules: .failure(.noFolder), schema: .noFolder)
 				}
-				return Loaded(rules: .success(Rules()), schema: .loaded(.empty, file: nil), folderIdentity: afterIdentity)
+				return Loaded(rules: .success(Rules()), schema: .loaded(.empty, file: nil), folderIdentity: folderIdentity)
 			}
 			let document = try parse(data)
 			try checkVault(of: document, is: vaultID)
 			schema = document["envSchema"]
 			let resolved = try RustSchemaEngine.resolve(schema ?? .object([]), inFolder: folder)
-			guard try read(file) == data else { throw .changed }
+			guard try read(inDirectoryDescriptor: dirFD, name: "lpm.json") == data else { throw .changed }
 			try resolved.verify()
 			return Loaded(rules: .success(rules(fromEffective: resolved.effective)), schema: .loaded(ProjectEnvSchemaOverview(resolution: resolved), file: file),
-				rootSchema: schema == .null ? nil : schema, folderIdentity: ProjectConfigFile.directoryIdentity(of: folderURL),
+				rootSchema: schema == .null ? nil : schema, folderIdentity: folderIdentity,
 				dependencies: resolved.dependencies)
 		} catch .invalidSchema {
 			let diagnostic = schema.flatMap { RustSchemaEngine.diagnostic(for: $0, inFolder: folder) }
@@ -634,6 +649,20 @@ enum ProjectEnvSchemaFile {
 		guard !folder.isEmpty, FileManager.default.fileExists(atPath: folder, isDirectory: &isDirectory), isDirectory.boolValue
 		else { throw .noFolder }
 		return URL(fileURLWithPath: folder, isDirectory: true)
+	}
+
+	private static func read(inDirectoryDescriptor dirFD: Int32, name: String) throws(FileError) -> Data? {
+		do {
+			return try ProjectConfigFile.readRegularFile(inDirectoryDescriptor: dirFD, name: name)
+		} catch ProjectConfigFile.FileError.notFound {
+			return nil
+		} catch ProjectConfigFile.FileError.unsafeFile {
+			throw .unsafeFile
+		} catch ProjectConfigFile.FileError.tooLarge {
+			throw .tooLarge
+		} catch {
+			throw .readFailed
+		}
 	}
 
 	private static func read(_ url: URL) throws(FileError) -> Data? {

@@ -384,7 +384,11 @@ enum ProjectConfigFile {
 	}
 
 	private static func readRegularFile(in directory: DirectorySnapshot, name: String) throws -> Data {
-		try readRegularFile(descriptor: openat(directory.descriptor, name, O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOFOLLOW))
+		try readRegularFile(inDirectoryDescriptor: directory.descriptor, name: name)
+	}
+
+	static func readRegularFile(inDirectoryDescriptor directoryDescriptor: Int32, name: String) throws -> Data {
+		try readRegularFile(descriptor: openat(directoryDescriptor, name, O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOFOLLOW))
 	}
 
 	static func readRegularFile(at url: URL) throws -> Data {

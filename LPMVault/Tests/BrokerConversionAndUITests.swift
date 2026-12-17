@@ -1409,11 +1409,16 @@ struct BrokerConversionAndUITests {
 		#expect(!updatedEdge.contains("SCOPE=read # only\""))
 		#expect(!updatedEdge.contains("exact-api-secret"))
 
-		// Sibling PG URLs on a different port OR broker-ineligible `?sslmode=disable` must NOT be commented out in PG mode.
+		// Sibling PG URLs on a different port (including `?port=5433`), broker-ineligible `?sslmode=disable`,
+		// default Unix socket, query-credential URLs, and multi-host/per-host-port keyword strings must NOT match in PG mode.
 		let siblingFile = dir.appendingPathComponent(".env.siblings")
 		let siblingContent = """
 		DIFF_PORT_DB=postgresql://app:\(longSharedPw)@primary.example.com:5433/app
+		QUERY_PORT_DB=postgresql://app:\(longSharedPw)@primary.example.com/app?port=5433
 		INELIGIBLE_SSL_DB=postgresql://app:\(longSharedPw)@other.internal:5432/app?sslmode=disable
+		UNIX_SOCK_DB=postgresql://app:\(longSharedPw)@/app
+		QUERY_CREDS_DB=postgresql://other.internal:5432/app?user=app&password=\(longSharedPw)
+		MULTI_KW_DB="host=h1,h2 port=5432,5433 user=app password=\(longSharedPw)"
 		SAME_PORT_DB=postgresql://app:\(longSharedPw)@primary.example.com:5432/app
 		"""
 		try siblingContent.write(to: siblingFile, atomically: true, encoding: .utf8)
@@ -1424,6 +1429,23 @@ struct BrokerConversionAndUITests {
 			pgCredentialGroupKey: primary.credentialGroupKey
 		).filter { $0.fileURL.lastPathComponent == ".env.siblings" }
 		#expect(siblingMatches.map(\.key) == ["SAME_PORT_DB"])
+
+		// Multiline secret with CRLF endings and trailing `# note` comment after closing quote MUST match all 3 lines.
+		let crlfFile = dir.appendingPathComponent(".env.crlf")
+		let crlfContent = "CRLF_MULTI=\"header\r\n\(longSharedPw)\r\nSCOPE=read # only\" # note\r\nKEEP_AFTER=ok\r\n"
+		try crlfContent.write(to: crlfFile, atomically: true, encoding: .utf8)
+		let crlfMatches = EnvFileCommentCleaner.scan(
+			projectFolder: dir,
+			keysAndHiddenForms: ["CRLF_MULTI": "[hidden]"],
+			secretValues: [longSharedPw],
+			pgCredentialGroupKey: nil
+		).filter { $0.fileURL.lastPathComponent == ".env.crlf" }
+		let crlfMatch = try #require(crlfMatches.first(where: { $0.key == "CRLF_MULTI" }))
+		#expect(crlfMatch.lineNumber == 1 && crlfMatch.endLineNumber == 3)
+		_ = try EnvFileCommentCleaner.apply(crlfMatches)
+		let updatedCrlf = try String(contentsOf: crlfFile, encoding: .utf8)
+		#expect(!updatedCrlf.contains(longSharedPw))
+		#expect(updatedCrlf.contains("KEEP_AFTER=ok"))
 	}
 
 	@Test("standalone bare PostgreSQL password detection skips conflicting user companions, case-colliding hosts, and sibling environments with different PG URLs")
@@ -1455,6 +1477,22 @@ struct BrokerConversionAndUITests {
 					"DATABASE_URL": "postgresql://app:sharedpw@primary.example.com:5433/app",
 					"POSTGRES_PASSWORD": "sharedpw",
 				],
+				"query-port-same-host": [
+					"DATABASE_URL": "postgresql://app:sharedpw@primary.example.com/app?port=5433",
+					"POSTGRES_PASSWORD": "sharedpw",
+				],
+				"unix-socket-sibling": [
+					"DATABASE_URL": "postgresql://app:sharedpw@/app",
+					"POSTGRES_PASSWORD": "sharedpw",
+				],
+				"query-creds-sibling": [
+					"DATABASE_URL": "postgresql://other.internal:5432/app?user=app&password=sharedpw",
+					"POSTGRES_PASSWORD": "sharedpw",
+				],
+				"multi-kw-sibling": [
+					"DATABASE_URL": "host=h1,h2 port=5432,5433 user=app password=sharedpw",
+					"POSTGRES_PASSWORD": "sharedpw",
+				],
 				"ineligible-ssl-disable": [
 					"DATABASE_URL": "postgresql://app:sharedpw@docker-pg:5432/app?sslmode=disable",
 					"POSTGRES_PASSWORD": "sharedpw",
@@ -1468,9 +1506,32 @@ struct BrokerConversionAndUITests {
 		#expect(!aliases.contains { $0.environment == "case-colliding-host" })
 		#expect(!aliases.contains { $0.environment == "test-other-db" })
 		#expect(!aliases.contains { $0.environment == "diff-port-same-host" })
+		#expect(!aliases.contains { $0.environment == "query-port-same-host" })
+		#expect(!aliases.contains { $0.environment == "unix-socket-sibling" })
+		#expect(!aliases.contains { $0.environment == "query-creds-sibling" })
+		#expect(!aliases.contains { $0.environment == "multi-kw-sibling" })
 		#expect(!aliases.contains { $0.environment == "ineligible-ssl-disable" })
 		let dockerMatch = try #require(aliases.first { $0.environment == "docker-standalone" && $0.key == "POSTGRES_PASSWORD" })
 		#expect(dockerMatch.createsBinding == false)
+
+		// Long DNS hostnames (> 120 bytes) MUST NOT truncate port or username in credentialGroupKey.
+		let longHost = String(repeating: "a", count: 60) + "." + String(repeating: "b", count: 60) + ".example.com"
+		let long5432 = try #require(PostgresCredentialParser.parse("postgresql://app:sharedpw@\(longHost):5432/app"))
+		let long5433 = try #require(PostgresCredentialParser.parse("postgresql://app:sharedpw@\(longHost):5433/app"))
+		#expect(long5432.credentialGroupKey.utf8.count <= 120)
+		#expect(long5432.credentialGroupKey != long5433.credentialGroupKey)
+
+		// Deterministic host + hostaddr recognition (both URI and keyword-value) differs from clean host-only target.
+		let withHostAddrURI = try #require(PostgresCredentialParser.parse(
+			"postgresql://app:sharedpw@primary.example.com:5432/app?host=primary.example.com&hostaddr=10.0.0.9",
+			enforceBrokerPolicy: false
+		))
+		let withHostAddrKW = try #require(PostgresCredentialParser.parse(
+			"host=primary.example.com hostaddr=10.0.0.9 port=5432 user=app password=sharedpw",
+			enforceBrokerPolicy: false
+		))
+		#expect(withHostAddrURI.credentialGroupKey != primary.credentialGroupKey)
+		#expect(withHostAddrKW.credentialGroupKey == withHostAddrURI.credentialGroupKey)
 
 		// Supabase direct (5432) and pooler (6543) STILL group together via provider-specific project ref.
 		let supaDirect = try #require(PostgresCredentialParser.parse("postgresql://postgres:sharedpw@db.abc123def.supabase.co:5432/postgres"))
