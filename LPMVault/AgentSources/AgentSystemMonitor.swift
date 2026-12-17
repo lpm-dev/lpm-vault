@@ -25,6 +25,7 @@ final class AgentSystemMonitor: @unchecked Sendable {
 	private var termSource: DispatchSourceSignal?
 
 	private let lock = NSLock()
+	private var started = false
 	private var stopped = false
 
 	init(onEvent: @escaping @Sendable (AgentSystemLifecycleEvent) -> Void) {
@@ -36,6 +37,12 @@ final class AgentSystemMonitor: @unchecked Sendable {
 	}
 
 	func start() {
+		let shouldStart = lock.withLock { () -> Bool in
+			guard !started && !stopped else { return false }
+			started = true
+			return true
+		}
+		guard shouldStart else { return }
 		queue.sync {
 			registerPowerNotifications()
 			registerScreenAndSessionNotifications()

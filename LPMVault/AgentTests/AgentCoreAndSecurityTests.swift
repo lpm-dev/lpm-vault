@@ -1,5 +1,7 @@
 import Darwin
 import Foundation
+import LocalAuthentication
+import Security
 import Testing
 @testable import LPMVaultAgent
 
@@ -112,7 +114,7 @@ struct AgentCoreAndSecurityTests {
 		#expect(reason.contains("Claude Code in T3 Code"))
 		#expect(reason.contains("PRODUCTION"))
 		#expect(reason.contains("my-app"))
-		#expect(reason.contains("up to 8 hours (ends after 30 minutes idle)"))
+		#expect(reason.contains("up to 8 hours (until unused for 30 minutes)"))
 	}
 
 	@Test func blobProjectorStripsUnapprovedEnvironmentClassesAndComputesCrossClassTaint() throws {
@@ -154,16 +156,22 @@ struct AgentCoreAndSecurityTests {
 		}
 
 		let fds = try manager.bindForSession(sessionId: "sess-ok", pgPorts: [23614], httpPort: 23615)
+		defer { for fd in fds { Darwin.close(fd) } }
 		#expect(fds.count == 2)
-		#expect(manager.listenerFds(forSession: "sess-ok") == fds)
+		let reFds = manager.listenerFds(forSession: "sess-ok")
+		defer { for fd in reFds { Darwin.close(fd) } }
+		#expect(reFds.count == 2)
 
 		// Second session shares the HTTP port cleanly without EADDRINUSE.
 		let fds2 = try manager.bindForSession(sessionId: "sess-ok-2", pgPorts: [], httpPort: 23615)
-		#expect(fds2 == [fds[1]])
+		defer { for fd in fds2 { Darwin.close(fd) } }
+		#expect(fds2.count == 1)
 
 		manager.releaseSession("sess-ok")
 		// Shared HTTP listener stays alive for sess-ok-2.
-		#expect(manager.listenerFds(forSession: "sess-ok-2") == [fds[1]])
+		let afterRelease = manager.listenerFds(forSession: "sess-ok-2")
+		defer { for fd in afterRelease { Darwin.close(fd) } }
+		#expect(afterRelease.count == 1)
 		manager.releaseSession("sess-ok-2")
 		#expect(manager.listenerFds(forSession: "sess-ok-2").isEmpty)
 
@@ -299,15 +307,28 @@ struct AgentCoreAndSecurityTests {
 		#expect(decodedCreds["unrelated-binding"] == nil)
 		#expect(decodedCreds.count == 2)
 
-		let built = AgentService.buildCanonicalOpenSessionBindings(
+		let built = try AgentService.buildCanonicalOpenSessionBindings(
 			bindingsList: canonicalBindings,
 			environment: "default",
 			requestedBindingIds: nil,
 			credSecrets: decodedCreds
-		)
+		).get()
 		#expect(built.pgInputs.count == 1)
 		#expect(built.httpInputs.count == 1)
 		#expect(built.blobs.count == 2)
+
+		// Missing active credential must fail closed instead of opening a partial session.
+		let partialCreds = decodedCreds.filter { $0.key == "pg-primary" }
+		let missingResult = AgentService.buildCanonicalOpenSessionBindings(
+			bindingsList: canonicalBindings,
+			environment: "default",
+			requestedBindingIds: nil,
+			credSecrets: partialCreds
+		)
+		guard case .failure = missingResult else {
+			Issue.record("Expected missing active credential to fail closed")
+			return
+		}
 
 		let openInputJSON = try JSONSerialization.data(withJSONObject: [
 			"request": [
@@ -468,5 +489,135 @@ struct AgentCoreAndSecurityTests {
 		#expect(statusErr["active"] as? Bool == false)
 		let cancelErr = AgentService.makeErrorResponse(type: "cancel_session_queries", code: "relay_unavailable", message: "down")
 		#expect(cancelErr["cancelledConnections"] as? Int == 0)
+	}
+
+	@Test func disconnectedWaiterNeverEvaluatesTouchIDAndSystemCancelDoesNotStartCooldown() throws {
+		let engine = try AgentCoreEngine()
+		let coordinator = AgentApprovalCoordinator(core: engine)
+		let homeDigest = String(repeating: "e", count: 64)
+		let vaultId = "0123456789abcdef0123456789abcdef"
+		let nowMs: UInt64 = 1_800_000_000_000
+
+		final class Flag: @unchecked Sendable {
+			let lock = NSLock()
+			var evaluated = false
+		}
+		let disconnectedFlag = Flag()
+		let outcomeDisconnected = coordinator.acquireWindow(
+			homeDigest: homeDigest,
+			credentialScope: nil,
+			vaultId: vaultId,
+			projectLabel: "my-app",
+			desktopSessionId: "501-100001",
+			environmentClass: "development",
+			appLabel: "Terminal",
+			agentQualifier: nil,
+			currentGeneration: 1,
+			nowMs: nowMs,
+			onWaiterRegistered: { _ in false },
+			evaluate: { _, _, reply in
+				disconnectedFlag.lock.withLock { disconnectedFlag.evaluated = true }
+				reply(true, nil)
+			}
+		)
+		#expect(outcomeDisconnected == .cancelled)
+		#expect(disconnectedFlag.lock.withLock { disconnectedFlag.evaluated } == false)
+
+		// System cancel must return .cancelled without triggering the 60s decline cooldown.
+		let sysCancelOutcome = coordinator.acquireWindow(
+			homeDigest: homeDigest,
+			credentialScope: nil,
+			vaultId: vaultId,
+			projectLabel: "my-app",
+			desktopSessionId: "501-100001",
+			environmentClass: "development",
+			appLabel: "Terminal",
+			agentQualifier: nil,
+			currentGeneration: 1,
+			nowMs: nowMs + 100,
+			evaluate: { _, _, reply in
+				reply(false, NSError(domain: LAErrorDomain, code: LAError.systemCancel.rawValue))
+			}
+		)
+		#expect(sysCancelOutcome == .cancelled)
+
+		// A subsequent attempt immediately after systemCancel must NOT be blocked by cooldown.
+		let retryOutcome = coordinator.acquireWindow(
+			homeDigest: homeDigest,
+			credentialScope: nil,
+			vaultId: vaultId,
+			projectLabel: "my-app",
+			desktopSessionId: "501-100001",
+			environmentClass: "development",
+			appLabel: "Terminal",
+			agentQualifier: nil,
+			currentGeneration: 1,
+			nowMs: nowMs + 200,
+			evaluate: { _, _, reply in
+				reply(true, nil)
+			}
+		)
+		guard case .approved = retryOutcome else {
+			Issue.record("Expected retry after systemCancel to succeed without cooldown, got \(retryOutcome)")
+			return
+		}
+	}
+
+	@Test func overridesProjectionComputesCrossClassTaintAndScopedAccountMatcherIncludesNumberedHistoryParts() throws {
+		let vaultId = "0123456789abcdef0123456789abcdef"
+		let valuesJSON = try JSONSerialization.data(withJSONObject: [
+			"environments": [
+				"production": ["PROD_SECRET": "very-secret-prod-token-9999"],
+				"default": ["DEV_KEY": "plain"],
+			]
+		])
+		let overridesJSON = try JSONSerialization.data(withJSONObject: [
+			"schemaVersion": 2,
+			"vaultId": vaultId,
+			"environments": [
+				"default": ["set": ["LEAKED_IN_OVERRIDE": "prefix-very-secret-prod-token-9999"], "unset": []],
+				"production": ["set": ["PROD_OVERRIDE": "another-prod-secret-8888"], "unset": []],
+			],
+		])
+		let projectedOverrides = try #require(
+			AgentBlobProjector.projectOverridesRecord(
+				expectedVaultId: vaultId,
+				raw: AgentSecretBytes(copying: overridesJSON),
+				companionValuesRaw: AgentSecretBytes(copying: valuesJSON),
+				publicKeysByEnvironment: [:],
+				sensitiveEnvironments: [],
+				allowedClasses: ["development"]
+			)
+		)
+		#expect(projectedOverrides.projected == true)
+		#expect(projectedOverrides.crossClassTaintedKeys == [["default", "LEAKED_IN_OVERRIDE"]])
+
+		// Scoped account matching includes numbered companion parts (e.g. history parts) and rejects foreign vaults.
+		let b64 = AgentKeychainGroup.base64UrlVaultId(vaultId)
+		#expect(AgentService.isCanonicalVaultScopedAccount("\(AgentKeychainGroup.companionRecordPrefix)history:\(b64):0", vaultId: vaultId, allowedStageAccounts: []))
+		#expect(AgentService.isCanonicalVaultScopedAccount("\(AgentKeychainGroup.companionRecordPrefix)history-head:\(b64)", vaultId: vaultId, allowedStageAccounts: []))
+		#expect(!AgentService.isCanonicalVaultScopedAccount("\(AgentKeychainGroup.companionRecordPrefix)history:othervault:0", vaultId: vaultId, allowedStageAccounts: []))
+
+		// Keychain access classification detects contradictory metadata fail-closed.
+		let access = AgentKeychainAccess()
+		#expect(access.classifyAccess(attributes: [kSecAttrGeneric as String: AgentKeychainGroup.approvalMarker]) == .contradictory)
+		#expect(access.classifyAccess(attributes: [kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlock as String]) == .contradictory)
+		#expect(access.classifyAccess(attributes: [kSecAttrAccessible as String: kSecAttrAccessibleWhenUnlockedThisDeviceOnly as String]) == .automatic)
+
+		// Collision-free generation packing never repeats when bindings reset while protection advances.
+		#expect(AgentService.combineGenerations(protection: 1, bindings: 3) != AgentService.combineGenerations(protection: 4, bindings: 0))
+
+		// §6.2 prompt phrasing includes "use and update" for writes and sanitizes caller strings.
+		let reason = AgentApprovalCoordinator.promptReason(
+			appLabel: "Terminal",
+			agentQualifier: "Claude Code",
+			projectLabel: "my\n\"app\"",
+			environmentClass: "production",
+			environments: ["prod"],
+			includesWrites: true
+		)
+		#expect(reason.contains("let Claude Code in Terminal use and update"))
+		#expect(reason.contains("PRODUCTION secrets (prod)"))
+		#expect(!reason.contains("\n"))
 	}
 }

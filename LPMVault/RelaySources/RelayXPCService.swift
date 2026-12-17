@@ -120,7 +120,7 @@ final class RelayXPCService: @unchecked Sendable {
 		}
 		if shouldRevokeAll {
 			_ = try? engine.revokeAll()
-			updateTransactionAndTimers(startDrainIfPending: true)
+			updateTransactionAndTimers()
 		}
 	}
 
@@ -130,7 +130,7 @@ final class RelayXPCService: @unchecked Sendable {
 			sendErrorReply(to: event, on: connection, status: 2, code: "missing_frame")
 			return
 		}
-		let frame = Data(bytes: framePtr, count: frameLength)
+		let frameBuffer = UnsafeRawBufferPointer(start: framePtr, count: frameLength)
 
 		var duplicatedFds: [Int32] = []
 		defer {
@@ -155,7 +155,7 @@ final class RelayXPCService: @unchecked Sendable {
 		cancelIdleTimer()
 
 		do {
-			let response = try engine.applyGrant(frame: frame, listenerFds: duplicatedFds)
+			let response = try engine.applyGrant(frameBytes: frameBuffer, listenerFds: duplicatedFds)
 			sendSuccessReply(to: event, on: connection, payload: response)
 		} catch {
 			sendCoreErrorReply(to: event, on: connection, error: error)
@@ -174,7 +174,7 @@ final class RelayXPCService: @unchecked Sendable {
 		} catch {
 			sendCoreErrorReply(to: event, on: connection, error: error)
 		}
-		updateTransactionAndTimers(startDrainIfPending: true)
+		updateTransactionAndTimers()
 	}
 
 	private func handleRevokeAll(_ event: xpc_object_t, on connection: xpc_connection_t) {
@@ -184,7 +184,7 @@ final class RelayXPCService: @unchecked Sendable {
 		} catch {
 			sendCoreErrorReply(to: event, on: connection, error: error)
 		}
-		updateTransactionAndTimers(startDrainIfPending: true)
+		updateTransactionAndTimers()
 	}
 
 	private func handleCancelQueries(_ event: xpc_object_t, on connection: xpc_connection_t) {
@@ -330,12 +330,18 @@ final class RelayXPCService: @unchecked Sendable {
 				finishLeaseReply(lease.replyObject, on: lease.connection, status: leaseStatus)
 			}
 			updateTransactionAndTimers()
+		} else if status.activeSessions > 0 {
+			stateLock.withLock {
+				drainTimer?.cancel()
+				drainTimer = nil
+			}
 		}
 	}
 
-	private func updateTransactionAndTimers(startDrainIfPending: Bool = false) {
-		let drained = (try? engine.checkDrained(leaseId: "check").drained) ?? true
-		if drained {
+	private func updateTransactionAndTimers() {
+		let status = (try? engine.checkDrained(leaseId: "check"))
+			?? RelayDrainedStatus(leaseId: "check", drained: true, activeSessions: 0)
+		if status.drained {
 			let leasesToComplete = stateLock.withLock { () -> [PendingLease] in
 				let items = pendingLeases
 				pendingLeases.removeAll()
@@ -352,8 +358,16 @@ final class RelayXPCService: @unchecked Sendable {
 		} else {
 			beginTransactionIfNeeded()
 			cancelIdleTimer()
-			if startDrainIfPending, stateLock.withLock({ !pendingLeases.isEmpty }) {
+			// Poll for drain completion ONLY when zero active sessions remain
+			// and detached teardown tasks are still finishing; never spin while
+			// sessions are active, and never skip polling when pendingLeases is empty.
+			if status.activeSessions == 0 {
 				startDrainPollingIfNeeded()
+			} else {
+				stateLock.withLock {
+					drainTimer?.cancel()
+					drainTimer = nil
+				}
 			}
 		}
 	}

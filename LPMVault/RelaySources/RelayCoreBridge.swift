@@ -91,6 +91,14 @@ final class RelayCoreEngine: @unchecked Sendable {
 		return try consumeResult(result)
 	}
 
+	func applyGrant(frameBytes: UnsafeRawBufferPointer, listenerFds: [Int32]) throws(RelayCoreError) -> Data {
+		let framePtr = frameBytes.bindMemory(to: UInt8.self).baseAddress
+		let result: LPMRelayResult = listenerFds.withUnsafeBufferPointer { fdBuf in
+			lpm_relay_apply_grant(handle, framePtr, frameBytes.count, fdBuf.baseAddress, fdBuf.count)
+		}
+		return try consumeResult(result)
+	}
+
 	func revokeSession(requestJSON: Data) throws(RelayCoreError) -> Data {
 		let result: LPMRelayResult = requestJSON.withUnsafeBytes { bytes in
 			lpm_relay_revoke_session(handle, bytes.bindMemory(to: UInt8.self).baseAddress, bytes.count)

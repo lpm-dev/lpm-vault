@@ -137,10 +137,10 @@ final class AgentKeychainAccess: @unchecked Sendable {
 	func readAttributes(
 		group: String,
 		service: String,
-		account: String
+		account: String,
+		authContext: LAContext? = nil
 	) throws(AgentKeychainError) -> AgentKeychainAttributes? {
-		let ctx = LAContext()
-		ctx.interactionNotAllowed = true
+		let ctx = authContext ?? Self.nonInteractiveContext()
 		let query: [String: Any] = [
 			kSecClass as String: kSecClassGenericPassword,
 			kSecAttrAccessGroup as String: group,
@@ -171,7 +171,8 @@ final class AgentKeychainAccess: @unchecked Sendable {
 	func listAccounts(
 		group: String,
 		service: String,
-		matchingAccounts: Set<String>? = nil
+		matchingAccounts: Set<String>? = nil,
+		authContext: LAContext? = nil
 	) throws(AgentKeychainError) -> [(String, AgentKeychainAccessClass)] {
 		let query: [String: Any] = [
 			kSecClass as String: kSecClassGenericPassword,
@@ -179,6 +180,7 @@ final class AgentKeychainAccess: @unchecked Sendable {
 			kSecAttrService as String: service,
 			kSecAttrSynchronizable as String: kCFBooleanFalse!,
 			kSecUseDataProtectionKeychain as String: true,
+			kSecUseAuthenticationContext as String: authContext ?? Self.nonInteractiveContext(),
 			kSecReturnAttributes as String: true,
 			kSecMatchLimit as String: kSecMatchLimitAll,
 		]
@@ -211,11 +213,21 @@ final class AgentKeychainAccess: @unchecked Sendable {
 		secret: AgentSecretBytes,
 		accessIntent: AgentWriteAccessIntent,
 		authContext: LAContext?,
-		addOnly: Bool
+		addOnly: Bool,
+		updateOnly: Bool = false,
+		defaultRequireApproval: Bool = true
 	) throws(AgentKeychainError) -> Bool {
-		let existingAttrs = try readAttributes(group: group, service: service, account: account)
+		let existingAttrs = try readAttributes(
+			group: group,
+			service: service,
+			account: account,
+			authContext: authContext
+		)
 		if addOnly && existingAttrs != nil {
 			return false
+		}
+		if updateOnly && existingAttrs == nil {
+			throw .itemNotFound
 		}
 		if existingAttrs?.access == .contradictory {
 			throw .accessDenied
@@ -224,7 +236,11 @@ final class AgentKeychainAccess: @unchecked Sendable {
 		let desiredRequireApproval: Bool
 		switch accessIntent {
 		case .keepExisting:
-			desiredRequireApproval = (existingAttrs?.access == .requireApproval)
+			if let existingAttrs {
+				desiredRequireApproval = (existingAttrs.access == .requireApproval)
+			} else {
+				desiredRequireApproval = defaultRequireApproval
+			}
 		case .automatic:
 			desiredRequireApproval = false
 		case .requireApproval:
@@ -411,10 +427,13 @@ enum AgentBlobProjector {
 
 	static func projectValuesBlob(
 		raw: AgentSecretBytes,
+		companionOverridesRaw: AgentSecretBytes? = nil,
+		publicKeysByEnvironment: [String: Set<String>] = [:],
 		sensitiveEnvironments: Set<String>,
 		allowedClasses: Set<String>
 	) -> ProjectedResult? {
-		let rawData = raw.copiedData()
+		var rawData = raw.copiedData()
+		defer { if !rawData.isEmpty { rawData.resetBytes(in: 0..<rawData.count) } }
 		guard let root = try? JSONSerialization.jsonObject(with: rawData) as? [String: Any],
 			let environments = root["environments"] as? [String: Any]
 		else {
@@ -431,23 +450,36 @@ enum AgentBlobProjector {
 			} else {
 				omittedAny = true
 				if let map = envValue as? [String: String] {
-					for (_, val) in map where isTaintingSecret(val) {
+					let pubKeys = publicKeysByEnvironment[envName] ?? []
+					for (k, val) in map where !pubKeys.contains(k) && isTaintingSecret(val) {
 						excludedSecrets.append(val)
 					}
 				}
 			}
 		}
 
-		if !omittedAny {
+		if let companionOverridesRaw {
+			let extra = extractExcludedOverrideSecrets(
+				raw: companionOverridesRaw,
+				publicKeysByEnvironment: publicKeysByEnvironment,
+				sensitiveEnvironments: sensitiveEnvironments,
+				allowedClasses: allowedClasses
+			)
+			excludedSecrets.append(contentsOf: extra)
+		}
+
+		if !omittedAny && excludedSecrets.isEmpty {
 			return ProjectedResult(data: raw, projected: false, crossClassTaintedKeys: [])
 		}
 
+		var taintedSet = Set<String>()
 		var tainted: [[String]] = []
 		if !excludedSecrets.isEmpty {
 			for (envName, envValue) in kept {
 				guard let map = envValue as? [String: String] else { continue }
-				for (key, val) in map {
-					if matchesAnyExcludedSecret(val, secrets: excludedSecrets) {
+				for (key, val) in map where matchesAnyExcludedSecret(val, secrets: excludedSecrets) {
+					let id = "\(envName)\0\(key)"
+					if taintedSet.insert(id).inserted {
 						tainted.append([envName, key])
 					}
 				}
@@ -455,10 +487,15 @@ enum AgentBlobProjector {
 			tainted.sort { ($0[0], $0[1]) < ($1[0], $1[1]) }
 		}
 
+		if !omittedAny {
+			return ProjectedResult(data: raw, projected: false, crossClassTaintedKeys: tainted)
+		}
+
 		let projectedRoot: [String: Any] = ["environments": kept]
-		guard let encoded = try? JSONSerialization.data(withJSONObject: projectedRoot, options: [.sortedKeys]) else {
+		guard var encoded = try? JSONSerialization.data(withJSONObject: projectedRoot, options: [.sortedKeys]) else {
 			return nil
 		}
+		defer { if !encoded.isEmpty { encoded.resetBytes(in: 0..<encoded.count) } }
 		return ProjectedResult(
 			data: AgentSecretBytes(copying: encoded),
 			projected: true,
@@ -469,10 +506,13 @@ enum AgentBlobProjector {
 	static func projectOverridesRecord(
 		expectedVaultId: String,
 		raw: AgentSecretBytes,
+		companionValuesRaw: AgentSecretBytes? = nil,
+		publicKeysByEnvironment: [String: Set<String>] = [:],
 		sensitiveEnvironments: Set<String>,
 		allowedClasses: Set<String>
 	) -> ProjectedResult? {
-		let rawData = raw.copiedData()
+		var rawData = raw.copiedData()
+		defer { if !rawData.isEmpty { rawData.resetBytes(in: 0..<rawData.count) } }
 		guard let root = try? JSONSerialization.jsonObject(with: rawData) as? [String: Any],
 			let schemaVersion = root["schemaVersion"] as? Int,
 			(schemaVersion == 1 || schemaVersion == 2),
@@ -483,6 +523,7 @@ enum AgentBlobProjector {
 			return nil
 		}
 		var kept: [String: Any] = [:]
+		var excludedSecrets: [String] = []
 		var omittedAny = false
 		for (envName, envValue) in environments {
 			let envClass = classifyEnvironment(envName, sensitiveEnvironments: sensitiveEnvironments)
@@ -490,24 +531,110 @@ enum AgentBlobProjector {
 				kept[envName] = envValue
 			} else {
 				omittedAny = true
+				if let envObj = envValue as? [String: Any],
+					let setMap = envObj["set"] as? [String: String]
+				{
+					let pubKeys = publicKeysByEnvironment[envName] ?? []
+					for (k, val) in setMap where !pubKeys.contains(k) && isTaintingSecret(val) {
+						excludedSecrets.append(val)
+					}
+				}
 			}
 		}
+
+		if let companionValuesRaw {
+			let extra = extractExcludedValueSecrets(
+				raw: companionValuesRaw,
+				publicKeysByEnvironment: publicKeysByEnvironment,
+				sensitiveEnvironments: sensitiveEnvironments,
+				allowedClasses: allowedClasses
+			)
+			excludedSecrets.append(contentsOf: extra)
+		}
+
+		var taintedSet = Set<String>()
+		var tainted: [[String]] = []
+		if !excludedSecrets.isEmpty {
+			for (envName, envValue) in kept {
+				guard let envObj = envValue as? [String: Any],
+					let setMap = envObj["set"] as? [String: String]
+				else { continue }
+				for (key, val) in setMap where matchesAnyExcludedSecret(val, secrets: excludedSecrets) {
+					let id = "\(envName)\0\(key)"
+					if taintedSet.insert(id).inserted {
+						tainted.append([envName, key])
+					}
+				}
+			}
+			tainted.sort { ($0[0], $0[1]) < ($1[0], $1[1]) }
+		}
+
 		if !omittedAny {
-			return ProjectedResult(data: raw, projected: false, crossClassTaintedKeys: [])
+			return ProjectedResult(data: raw, projected: false, crossClassTaintedKeys: tainted)
 		}
 		let projectedRoot: [String: Any] = [
 			"schemaVersion": schemaVersion,
 			"vaultId": vaultId,
 			"environments": kept,
 		]
-		guard let encoded = try? JSONSerialization.data(withJSONObject: projectedRoot, options: [.sortedKeys]) else {
+		guard var encoded = try? JSONSerialization.data(withJSONObject: projectedRoot, options: [.sortedKeys]) else {
 			return nil
 		}
+		defer { if !encoded.isEmpty { encoded.resetBytes(in: 0..<encoded.count) } }
 		return ProjectedResult(
 			data: AgentSecretBytes(copying: encoded),
 			projected: true,
-			crossClassTaintedKeys: []
+			crossClassTaintedKeys: tainted
 		)
+	}
+
+	private static func extractExcludedValueSecrets(
+		raw: AgentSecretBytes,
+		publicKeysByEnvironment: [String: Set<String>],
+		sensitiveEnvironments: Set<String>,
+		allowedClasses: Set<String>
+	) -> [String] {
+		var rawData = raw.copiedData()
+		defer { if !rawData.isEmpty { rawData.resetBytes(in: 0..<rawData.count) } }
+		guard let root = try? JSONSerialization.jsonObject(with: rawData) as? [String: Any],
+			let environments = root["environments"] as? [String: Any]
+		else { return [] }
+		var secrets: [String] = []
+		for (envName, envValue) in environments {
+			let envClass = classifyEnvironment(envName, sensitiveEnvironments: sensitiveEnvironments)
+			guard !allowedClasses.contains(envClass), let map = envValue as? [String: String] else { continue }
+			let pubKeys = publicKeysByEnvironment[envName] ?? []
+			for (k, val) in map where !pubKeys.contains(k) && isTaintingSecret(val) {
+				secrets.append(val)
+			}
+		}
+		return secrets
+	}
+
+	private static func extractExcludedOverrideSecrets(
+		raw: AgentSecretBytes,
+		publicKeysByEnvironment: [String: Set<String>],
+		sensitiveEnvironments: Set<String>,
+		allowedClasses: Set<String>
+	) -> [String] {
+		var rawData = raw.copiedData()
+		defer { if !rawData.isEmpty { rawData.resetBytes(in: 0..<rawData.count) } }
+		guard let root = try? JSONSerialization.jsonObject(with: rawData) as? [String: Any],
+			let environments = root["environments"] as? [String: Any]
+		else { return [] }
+		var secrets: [String] = []
+		for (envName, envValue) in environments {
+			let envClass = classifyEnvironment(envName, sensitiveEnvironments: sensitiveEnvironments)
+			guard !allowedClasses.contains(envClass),
+				let envObj = envValue as? [String: Any],
+				let setMap = envObj["set"] as? [String: String]
+			else { continue }
+			let pubKeys = publicKeysByEnvironment[envName] ?? []
+			for (k, val) in setMap where !pubKeys.contains(k) && isTaintingSecret(val) {
+				secrets.append(val)
+			}
+		}
+		return secrets
 	}
 
 	private static func isTaintingSecret(_ value: String) -> Bool {

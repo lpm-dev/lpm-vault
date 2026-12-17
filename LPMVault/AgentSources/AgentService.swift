@@ -75,7 +75,7 @@ final class AgentService: @unchecked Sendable {
 	static let idleExitTimeoutSeconds: TimeInterval = 10 * 60
 	private static let tickInterval: DispatchTimeInterval = .seconds(5)
 	private static let payloadKey = "payload"
-	private static let maxWirePayloadBytes = 2 * 1024 * 1024
+	private static let maxWirePayloadBytes = 4 * 1024 * 1024
 	private static let maxConcurrentWorkers = 16
 
 	let core: AgentCoreEngine
@@ -86,8 +86,14 @@ final class AgentService: @unchecked Sendable {
 	private var systemMonitor: AgentSystemMonitor?
 
 	private let cliEventQueue = DispatchQueue(label: "dev.lpm.vault.agent.cli.events", qos: .userInitiated)
-	private let workerQueue = DispatchQueue(label: "dev.lpm.vault.agent.cli.workers", qos: .userInitiated, attributes: .concurrent)
-	private let workerLimit = DispatchSemaphore(value: AgentService.maxConcurrentWorkers)
+	private let fastQueue = DispatchQueue(label: "dev.lpm.vault.agent.cli.fast", qos: .userInitiated, attributes: .concurrent)
+	private let blockingWorkerOps: OperationQueue = {
+		let q = OperationQueue()
+		q.name = "dev.lpm.vault.agent.cli.workers"
+		q.qualityOfService = .userInitiated
+		q.maxConcurrentOperationCount = AgentService.maxConcurrentWorkers
+		return q
+	}()
 	private let manageQueue = DispatchQueue(label: "dev.lpm.vault.agent.manage", qos: .userInitiated)
 	private let maintenanceQueue = DispatchQueue(label: "dev.lpm.vault.agent.maintenance", qos: .utility)
 	private let persistQueue = DispatchQueue(label: "dev.lpm.vault.agent.persist", qos: .utility)
@@ -96,12 +102,20 @@ final class AgentService: @unchecked Sendable {
 	private var manageListener: xpc_connection_t?
 	private var tickTimer: DispatchSourceTimer?
 
+	private struct CachedProjectState {
+		var metadata: ProjectMetadata
+		var valuesRequireApproval: Bool
+		var accessByAccount: [String: AgentKeychainAccessClass]
+		var scopedAccounts: [(String, AgentKeychainAccessClass)]?
+	}
+
 	private let stateLock = NSLock()
 	private var activeConnectionCount = 0
 	private var lastActivityAt = Date()
 	private var transactionHeld = false
 	private var seenAlertIds: Set<String> = []
 	private var lastPersistedState: Data?
+	private var cachedProjects: [String: CachedProjectState] = [:]
 
 	let agentVersion: String
 
@@ -223,17 +237,38 @@ final class AgentService: @unchecked Sendable {
 			if isManage {
 				self.handlePeerMessage(event, on: boxedPeer.raw, state: peerState)
 			} else {
-				// Dispatch blocking CLI work off the peer's event queue so disconnect
-				// errors arrive immediately and cancel any active Touch ID prompt.
+				// Route potentially-prompting requests (`keychain_batch`, `open_session`)
+				// to a bounded OperationQueue (preventing GCD thread explosion) and fast
+				// control RPCs (`hello`, `renew_session`, `close_session`, `session_status`,
+				// `cancel_session_queries`, `session_log`, `notice`) to `fastQueue` so
+				// they are never starved behind 115s Touch ID prompts.
 				let boxedEvent = SendableXPCObject(raw: event)
-				self.workerQueue.async {
-					self.workerLimit.wait()
-					defer { self.workerLimit.signal() }
-					self.handlePeerMessage(boxedEvent.raw, on: boxedPeer.raw, state: peerState)
+				if self.isPotentiallyBlockingCLIMessage(event) {
+					self.blockingWorkerOps.addOperation {
+						self.handlePeerMessage(boxedEvent.raw, on: boxedPeer.raw, state: peerState)
+					}
+				} else {
+					self.fastQueue.async {
+						self.handlePeerMessage(boxedEvent.raw, on: boxedPeer.raw, state: peerState)
+					}
 				}
 			}
 		}
 		xpc_connection_resume(peer)
+	}
+
+	private func isPotentiallyBlockingCLIMessage(_ message: xpc_object_t) -> Bool {
+		var length = 0
+		guard let ptr = xpc_dictionary_get_data(message, Self.payloadKey, &length),
+			length > 0,
+			length <= Self.maxWirePayloadBytes
+		else {
+			return false
+		}
+		// Inspect the first 256 bytes for the request `"type"` without full JSON parsing.
+		let probeLen = min(length, 256)
+		let prefix = String(decoding: UnsafeBufferPointer(start: ptr.assumingMemoryBound(to: UInt8.self), count: probeLen), as: UTF8.self)
+		return prefix.contains("\"keychain_batch\"") || prefix.contains("\"open_session\"")
 	}
 
 	private func handlePeerMessage(
@@ -246,24 +281,24 @@ final class AgentService: @unchecked Sendable {
 			length > 0,
 			length <= Self.maxWirePayloadBytes
 		else {
-			sendReply(to: message, on: peer, json: Self.makeErrorResponse(type: "hello", code: "helper_incompatible", message: "Empty or oversized broker payload."))
+			sendReply(to: message, on: peer, json: makeHelloErrorResponse(code: "helper_incompatible", message: "Empty or oversized broker payload."))
 			return
 		}
 		let payload = Data(bytes: ptr, count: length)
 		guard let root = try? JSONSerialization.jsonObject(with: payload) as? [String: Any] else {
-			sendReply(to: message, on: peer, json: Self.makeErrorResponse(type: "hello", code: "helper_incompatible", message: "Malformed JSON payload."))
+			sendReply(to: message, on: peer, json: makeHelloErrorResponse(code: "helper_incompatible", message: "Malformed JSON payload."))
+			return
+		}
+
+		if state.isManageChannel {
+			handleManageChannelMessage(root, rawPayload: payload, message: message, on: peer, state: state)
 			return
 		}
 
 		let identity = state.resolveIdentity(for: peer)
 
-		if state.isManageChannel {
-			handleManageChannelMessage(root, rawPayload: payload, message: message, on: peer, state: state, identity: identity)
-			return
-		}
-
 		guard let requestType = root["type"] as? String else {
-			sendReply(to: message, on: peer, json: Self.makeErrorResponse(type: "hello", code: "helper_incompatible", message: "Missing request type."))
+			sendReply(to: message, on: peer, json: makeHelloErrorResponse(code: "helper_incompatible", message: "Missing request type."))
 			return
 		}
 
@@ -289,9 +324,9 @@ final class AgentService: @unchecked Sendable {
 			sendReply(to: message, on: peer, json: reply)
 		case "notice":
 			handleNotice(root, identity: identity)
-			if xpc_dictionary_create_reply(message) != nil {
-				sendReply(to: message, on: peer, json: ["type": "notice_ack"])
-			}
+			// sendReply creates the XPC reply dictionary once and safely no-ops
+			// if the message has no reply context.
+			sendReply(to: message, on: peer, json: ["type": "notice_ack"])
 		case "open_session":
 			let reply = handleOpenSession(root, state: state, identity: identity)
 			sendReply(to: message, on: peer, json: reply)
@@ -315,8 +350,25 @@ final class AgentService: @unchecked Sendable {
 		}
 	}
 
-	private func handleHello(_ root: [String: Any], state: PeerConnectionState, identity: AgentPeerIdentity) -> [String: Any] {
-		if !state.isManageChannel && !identity.isGraphicalDesktopSession {
+	private func makeHelloErrorResponse(code: String, message: String) -> [String: Any] {
+		[
+			"type": "hello",
+			"ok": false,
+			"protocolVersion": Int(AgentPeerRequirements.protocolVersion),
+			"agentVersion": agentVersion,
+			"minCliProtocol": Int(AgentPeerRequirements.minSupportedCliProtocol),
+			"capabilities": [
+				"keychainProxy": true,
+				"lockedScreenCache": true,
+				"level3Sessions": true,
+			],
+			"error": code,
+			"detail": message,
+		]
+	}
+
+	private func handleHello(_ root: [String: Any], state: PeerConnectionState, identity: AgentPeerIdentity?) -> [String: Any] {
+		if !state.isManageChannel, let identity, !identity.isGraphicalDesktopSession {
 			return [
 				"type": "hello",
 				"ok": false,
@@ -361,7 +413,7 @@ final class AgentService: @unchecked Sendable {
 			]
 		}
 
-		if !state.isManageChannel {
+		if !state.isManageChannel, let identity {
 			let check = AgentPeerInspector.validateCliVersion(
 				claimedVersion: clientVersion,
 				signedVersion: identity.signedClientVersion
@@ -401,12 +453,11 @@ final class AgentService: @unchecked Sendable {
 		rawPayload: Data,
 		message: xpc_object_t,
 		on peer: xpc_connection_t,
-		state: PeerConnectionState,
-		identity: AgentPeerIdentity
+		state: PeerConnectionState
 	) {
 		if let type = root["type"] as? String {
 			if type == "hello" {
-				sendReply(to: message, on: peer, json: handleHello(root, state: state, identity: identity))
+				sendReply(to: message, on: peer, json: handleHello(root, state: state, identity: nil))
 				return
 			}
 			guard state.helloVerified else {
@@ -422,6 +473,13 @@ final class AgentService: @unchecked Sendable {
 		guard state.helloVerified else {
 			sendReply(to: message, on: peer, json: ["ok": false, "error": ["code": "helper_incompatible", "message": "hello required first"]])
 			return
+		}
+
+		if let action = root["action"] as? String,
+			(action == "invalidate_vault" || action == "clear_locked_screen_cache"),
+			let vaultId = (root["vault_id"] as? String) ?? (root["vaultId"] as? String)
+		{
+			invalidateCachedProject(vaultId: vaultId)
 		}
 
 		let nowMs = Self.nowMs()
@@ -461,18 +519,42 @@ final class AgentService: @unchecked Sendable {
 		}
 		let credentialScope = homeObj["credentialScope"] as? String
 		let mode = (root["mode"] as? String) ?? "normal"
-
 		let sharedService = AgentKeychainGroup.sharedService(credentialScope: credentialScope)
 		let brokerService = AgentKeychainGroup.brokerService(credentialScope: credentialScope)
+		let cacheKey = Self.projectCacheKey(sharedService: sharedService, vaultId: vaultId)
 
-		// Determine approval requirement directly from the values item's attributes (never trusting client claims).
-		let valuesAttrs: AgentKeychainAttributes?
+		// Locked-screen cache-only mode MUST dispatch BEFORE touching the live
+		// Keychain, because a locked keybag returns -25308 on all item reads.
+		if mode == "locked_screen_cache_only" {
+			return executeLockedScreenBatch(
+				root: root,
+				homeObj: homeObj,
+				homeDigest: homeDigest,
+				sharedService: sharedService,
+				vaultId: vaultId,
+				operations: operations,
+				identity: identity,
+				nowMs: Self.nowMs()
+			)
+		}
+
+		// Probe approval requirement from the values item's attributes without
+		// raising a system prompt. On macOS, a Data Protection item protected by
+		// `.userPresence` returns errSecInteractionNotAllowed (.macLocked) when
+		// queried with an unevaluated non-interactive LAContext; treat that as
+		// "needs an approval window" and re-verify attributes using the evaluated
+		// window context once approval completes.
+		var valuesAttrs: AgentKeychainAttributes?
+		var probedNeedsApproval = false
 		do {
 			valuesAttrs = try keychain.readAttributes(
 				group: AgentKeychainGroup.shared,
 				service: sharedService,
-				account: vaultId
+				account: vaultId,
+				authContext: nil
 			)
+		} catch .macLocked {
+			probedNeedsApproval = true
 		} catch {
 			return mapKeychainError(type: "keychain_batch", error: error)
 		}
@@ -483,7 +565,7 @@ final class AgentService: @unchecked Sendable {
 				message: "Values item has contradictory approval metadata; repair in LPM Vault."
 			)
 		}
-		let valuesRequireApproval = (valuesAttrs?.access == .requireApproval)
+		var valuesRequireApproval = probedNeedsApproval || (valuesAttrs?.access == .requireApproval)
 
 		// Derive allowed stage accounts authoritatively from the stored transaction journal.
 		let allowedStageAccounts: [String]
@@ -504,7 +586,7 @@ final class AgentService: @unchecked Sendable {
 		var batchWithoutType = root
 		batchWithoutType.removeValue(forKey: "type")
 
-		let nowMs = Self.nowMs()
+		var nowMs = Self.nowMs()
 		guard let valResp = validateBatchWithCore(
 			batchWithoutType: batchWithoutType,
 			vaultId: vaultId,
@@ -547,22 +629,6 @@ final class AgentService: @unchecked Sendable {
 			requiredClasses.insert("development")
 		}
 
-		// Locked-screen cache-only serving: never prompts, fails fast on writes.
-		if mode == "locked_screen_cache_only" {
-			return executeLockedScreenBatch(
-				homeObj: homeObj,
-				homeDigest: homeDigest,
-				vaultId: vaultId,
-				operations: operations,
-				sensitiveEnvs: sensitiveEnvs,
-				requiredClasses: requiredClasses,
-				valuesRequireApproval: valuesRequireApproval,
-				generation: generation,
-				identity: identity,
-				nowMs: nowMs
-			)
-		}
-
 		// Acquire approval windows for each required class when approval is On.
 		var windowIdsByClass: [String: String] = [:]
 		var promptedForApproval = false
@@ -581,18 +647,19 @@ final class AgentService: @unchecked Sendable {
 					desktopSessionId: identity.desktopSessionId,
 					environmentClass: envClass,
 					environments: envList,
+					includesWrites: hasMutatingOp,
 					appLabel: identity.appLabel,
 					agentQualifier: identity.agentQualifier,
 					currentGeneration: generation,
-					nowMs: nowMs,
+					nowMs: Self.nowMs(),
 					waiterId: waiterId,
 					onWaiterRegistered: { id in
 						promptedForApproval = true
 						if state.registerWaiter(id) {
 							registeredWaiter = true
-						} else {
-							self.approvals.cancelWaiter(id)
+							return true
 						}
+						return false
 					}
 				)
 				if registeredWaiter {
@@ -621,14 +688,22 @@ final class AgentService: @unchecked Sendable {
 				}
 			}
 
-			// Re-verify marker and values approval policy if we blocked on a prompt before mutating.
-			if promptedForApproval && hasMutatingOp {
+			// Refresh clock after potentially blocking up to 115s on Touch ID.
+			nowMs = Self.nowMs()
+
+			let postPrimaryWindowId = windowIdsByClass["production"] ?? windowIdsByClass["development"]
+			let postAuthContext = postPrimaryWindowId.flatMap { approvals.context(forWindowId: $0) }
+
+			// Re-verify values attributes with the evaluated window context whenever
+			// pre-flight hit -25308 or a mutating batch waited on Touch ID.
+			if probedNeedsApproval || (promptedForApproval && hasMutatingOp) {
 				let refreshedAttrs: AgentKeychainAttributes?
 				do {
 					refreshedAttrs = try keychain.readAttributes(
 						group: AgentKeychainGroup.shared,
 						service: sharedService,
-						account: vaultId
+						account: vaultId,
+						authContext: postAuthContext
 					)
 				} catch {
 					return mapKeychainError(type: "keychain_batch", error: error)
@@ -640,34 +715,46 @@ final class AgentService: @unchecked Sendable {
 						message: "Values item has contradictory approval metadata; repair in LPM Vault."
 					)
 				}
-				let refreshedMarker = loadExistingMarkerContext(sharedService: sharedService, vaultId: vaultId)
-				let refreshedStageAccounts: [String]
-				switch deriveAllowedStageAccounts(sharedService: sharedService, vaultId: vaultId, operations: operations) {
-				case .allowed(let accounts):
-					refreshedStageAccounts = accounts
-				case .error(let errResponse):
-					return errResponse
-				}
-				guard let reval = validateBatchWithCore(
-					batchWithoutType: batchWithoutType,
-					vaultId: vaultId,
-					valuesRequireApproval: refreshedAttrs?.access == .requireApproval,
-					allowedStageAccounts: refreshedStageAccounts,
-					existingMarker: refreshedMarker,
-					nowMs: Self.nowMs()
-				), (reval["valid"] as? Bool) == true else {
-					return Self.makeErrorResponse(
-						type: "keychain_batch",
-						code: "operation_forbidden",
-						message: "Project protection state changed while awaiting approval."
-					)
+				valuesAttrs = refreshedAttrs
+				valuesRequireApproval = (refreshedAttrs?.access == .requireApproval)
+				if promptedForApproval && hasMutatingOp {
+					let refreshedMarker = loadExistingMarkerContext(sharedService: sharedService, vaultId: vaultId)
+					let refreshedStageAccounts: [String]
+					switch deriveAllowedStageAccounts(sharedService: sharedService, vaultId: vaultId, operations: operations) {
+					case .allowed(let accounts):
+						refreshedStageAccounts = accounts
+					case .error(let errResponse):
+						return errResponse
+					}
+					guard let reval = validateBatchWithCore(
+						batchWithoutType: batchWithoutType,
+						vaultId: vaultId,
+						valuesRequireApproval: valuesRequireApproval,
+						allowedStageAccounts: refreshedStageAccounts,
+						existingMarker: refreshedMarker,
+						nowMs: nowMs
+					), (reval["valid"] as? Bool) == true else {
+						return Self.makeErrorResponse(
+							type: "keychain_batch",
+							code: "operation_forbidden",
+							message: "Project protection state changed while awaiting approval."
+						)
+					}
 				}
 			}
 		}
 
 		let primaryWindowId = windowIdsByClass["production"] ?? windowIdsByClass["development"]
 		let authContext = primaryWindowId.flatMap { approvals.context(forWindowId: $0) }
-		let projectScopedAccounts = buildProjectScopedAccountSet(vaultId: vaultId, allowedStageAccounts: allowedStageAccounts)
+		let overridesAccount = AgentKeychainGroup.sharedRecordAccount(kind: "overrides", vaultId: vaultId)
+
+		var observedAccessByAccount: [String: AgentKeychainAccessClass] = [:]
+		if let valuesAccess = valuesAttrs?.access {
+			observedAccessByAccount[vaultId] = valuesAccess
+		}
+		var observedScopedAccounts: [(String, AgentKeychainAccessClass)]?
+		var loadedValuesBlobForTaint: AgentSecretBytes?
+		var loadedOverridesBlobForTaint: AgentSecretBytes?
 
 		var results: [[String: Any]] = []
 		results.reserveCapacity(operations.count)
@@ -699,7 +786,12 @@ final class AgentService: @unchecked Sendable {
 						if account == vaultId {
 							attrs = valuesAttrs
 						} else {
-							attrs = try keychain.readAttributes(group: AgentKeychainGroup.shared, service: sharedService, account: account)
+							attrs = try keychain.readAttributes(
+								group: AgentKeychainGroup.shared,
+								service: sharedService,
+								account: account,
+								authContext: authContext
+							)
 						}
 						if let attrs {
 							itemAccess = attrs.access
@@ -762,15 +854,50 @@ final class AgentService: @unchecked Sendable {
 						}
 					}
 
+					if let itemAccess {
+						observedAccessByAccount[account] = itemAccess
+					}
+					if account == vaultId {
+						loadedValuesBlobForTaint = itemSecret
+					} else if account == overridesAccount {
+						loadedOverridesBlobForTaint = itemSecret
+					}
+
 					var resultEntry: [String: Any] = ["kind": "data"]
 					if includeAccess, let access = itemAccess {
 						resultEntry["access"] = access.rawValue
 					}
 					if let secret = itemSecret {
+						var companionValues: AgentSecretBytes? = loadedValuesBlobForTaint
+						var companionOverrides: AgentSecretBytes? = loadedOverridesBlobForTaint
+						if opAllowedClasses.count < 2 {
+							if account == vaultId && companionOverrides == nil {
+								companionOverrides = (try? keychain.readItem(
+									group: AgentKeychainGroup.shared,
+									service: sharedService,
+									account: overridesAccount,
+									authContext: authContext,
+									nonInteractive: !valuesRequireApproval || authContext == nil
+								))?.data
+								loadedOverridesBlobForTaint = companionOverrides
+							} else if account == overridesAccount && companionValues == nil {
+								companionValues = (try? keychain.readItem(
+									group: AgentKeychainGroup.shared,
+									service: sharedService,
+									account: vaultId,
+									authContext: authContext,
+									nonInteractive: !valuesRequireApproval || authContext == nil
+								))?.data
+								loadedValuesBlobForTaint = companionValues
+							}
+						}
 						guard let projectedResult = Self.projectReadDataIfNeeded(
 							account: account,
 							vaultId: vaultId,
 							secret: secret,
+							companionValuesRaw: companionValues,
+							companionOverridesRaw: companionOverrides,
+							publicKeysByEnvironment: projectMeta.publicKeysByEnvironment,
 							sensitiveEnvs: sensitiveEnvs,
 							opAllowedClasses: opAllowedClasses
 						) else {
@@ -796,19 +923,33 @@ final class AgentService: @unchecked Sendable {
 					guard let account = op["account"] as? String else {
 						return Self.makeErrorResponse(type: "keychain_batch", code: "scope_denied", message: "Missing account.")
 					}
-					let attrs = try keychain.readAttributes(group: AgentKeychainGroup.shared, service: sharedService, account: account)
+					let attrs = try keychain.readAttributes(
+						group: AgentKeychainGroup.shared,
+						service: sharedService,
+						account: account,
+						authContext: authContext
+					)
 					var entry: [String: Any] = ["kind": "attributes"]
 					if let access = attrs?.access {
+						observedAccessByAccount[account] = access
 						entry["access"] = access.rawValue
 					}
 					results.append(entry)
 
 				case "scoped_list":
-					let listed = try keychain.listAccounts(
+					let allListed = try keychain.listAccounts(
 						group: AgentKeychainGroup.shared,
 						service: sharedService,
-						matchingAccounts: projectScopedAccounts
+						matchingAccounts: nil,
+						authContext: authContext
 					)
+					let listed = allListed.filter { account, _ in
+						Self.isCanonicalVaultScopedAccount(account, vaultId: vaultId, allowedStageAccounts: allowedStageAccounts)
+					}
+					observedScopedAccounts = listed
+					for (acct, access) in listed {
+						observedAccessByAccount[acct] = access
+					}
 					let pairs: [[String]] = listed.map { [$0.0, $0.1.rawValue] }
 					results.append(["kind": "accounts", "accounts": pairs])
 
@@ -831,7 +972,9 @@ final class AgentService: @unchecked Sendable {
 						secret: secret,
 						accessIntent: accessIntent,
 						authContext: authContext,
-						addOnly: opKind == "add"
+						addOnly: opKind == "add",
+						updateOnly: opKind == "update",
+						defaultRequireApproval: valuesRequireApproval
 					)
 					let entry: [String: Any] = ["kind": "written", "applied": applied]
 					recordReplayOutcome(homeDigest: homeDigest, vaultId: vaultId, operationId: operationId, result: entry, nowMs: nowMs)
@@ -861,6 +1004,16 @@ final class AgentService: @unchecked Sendable {
 			}
 		}
 
+		if projectMeta.isProtected {
+			updateCachedProject(
+				key: cacheKey,
+				metadata: projectMeta,
+				valuesRequireApproval: valuesRequireApproval,
+				accessByAccount: observedAccessByAccount,
+				scopedAccounts: observedScopedAccounts
+			)
+		}
+
 		updateIdleTransaction(nowMs: nowMs)
 		return [
 			"type": "keychain_batch",
@@ -870,82 +1023,215 @@ final class AgentService: @unchecked Sendable {
 	}
 
 	private func executeLockedScreenBatch(
+		root: [String: Any],
 		homeObj: [String: Any],
 		homeDigest: String,
+		sharedService: String,
 		vaultId: String,
 		operations: [[String: Any]],
-		sensitiveEnvs: Set<String>,
-		requiredClasses: Set<String>,
-		valuesRequireApproval: Bool,
-		generation: UInt64,
 		identity: AgentPeerIdentity,
 		nowMs: UInt64
 	) -> [String: Any] {
+		let cacheKey = Self.projectCacheKey(sharedService: sharedService, vaultId: vaultId)
+		guard let cached = stateLock.withLock({ cachedProjects[cacheKey] }),
+			cached.metadata.isProtected
+		else {
+			return Self.makeErrorResponse(type: "keychain_batch", code: "mac_locked", message: "Your Mac is locked; unlock it to continue.")
+		}
+
+		let sensitiveEnvs = cached.metadata.sensitiveEnvironments
+		let generation = cached.metadata.effectiveGeneration
+		let valuesRequireApproval = cached.valuesRequireApproval
+
+		// Validate policy with LPMAgentCore before serving (blocks all mutating ops & invalid scopes).
+		var batchWithoutType = root
+		batchWithoutType.removeValue(forKey: "type")
+		guard let valResp = validateBatchWithCore(
+			batchWithoutType: batchWithoutType,
+			vaultId: vaultId,
+			valuesRequireApproval: valuesRequireApproval,
+			allowedStageAccounts: [],
+			existingMarker: ["state": "unknown"],
+			nowMs: nowMs
+		), (valResp["valid"] as? Bool) == true else {
+			return Self.makeErrorResponse(type: "keychain_batch", code: "mac_locked", message: "Your Mac is locked; unlock it to continue.")
+		}
+
+		// Compute every environment class touched by the batch and require a live
+		// matching window for EACH required class when approval is On so cached
+		// reads never cross into an unapproved environment class.
+		var requiredClasses = Set<String>()
+		for op in operations {
+			if let envsObj = op["environments"] as? [String: Any],
+				let kind = envsObj["kind"] as? String
+			{
+				if kind == "all_project_environments" {
+					requiredClasses.insert("development")
+					requiredClasses.insert("production")
+				} else if kind == "named", let names = envsObj["names"] as? [String] {
+					for name in names {
+						requiredClasses.insert(AgentBlobProjector.classifyEnvironment(name, sensitiveEnvironments: sensitiveEnvs))
+					}
+				}
+			}
+		}
+		if requiredClasses.isEmpty {
+			requiredClasses.insert("development")
+		}
+
+		var liveWindowByClass: [String: String] = [:]
+		if valuesRequireApproval {
+			for cls in requiredClasses.sorted() {
+				guard let wid = findMatchingLiveWindowId(
+					homeDigest: homeDigest,
+					vaultId: vaultId,
+					envClass: cls,
+					identity: identity,
+					nowMs: nowMs
+				) else {
+					return Self.makeErrorResponse(type: "keychain_batch", code: "mac_locked", message: "Your Mac is locked; unlock it to continue.")
+				}
+				liveWindowByClass[cls] = wid
+			}
+		}
+
+		let lookupClass = requiredClasses.contains("production") ? "production" : "development"
+		let lookupWindowId = liveWindowByClass[lookupClass]
+		let overridesAccount = AgentKeychainGroup.sharedRecordAccount(kind: "overrides", vaultId: vaultId)
 		var results: [[String: Any]] = []
 		results.reserveCapacity(operations.count)
-		let envClass = requiredClasses.contains("production") ? "production" : "development"
-
-		var liveWindowId: String?
-		if valuesRequireApproval {
-			liveWindowId = findMatchingLiveWindowId(
-				vaultId: vaultId,
-				envClass: envClass,
-				identity: identity,
-				nowMs: nowMs
-			)
-			guard liveWindowId != nil else {
-				return Self.makeErrorResponse(type: "keychain_batch", code: "mac_locked", message: "Your Mac is locked; unlock it to continue.")
-			}
-		}
 
 		for op in operations {
-			guard let opKind = op["op"] as? String,
-				opKind == "read_data",
-				let account = op["account"] as? String
-			else {
+			guard let opKind = op["op"] as? String else {
 				return Self.makeErrorResponse(type: "keychain_batch", code: "mac_locked", message: "Your Mac is locked; unlock it to continue.")
 			}
-			guard let cached = tryLockedCacheGet(
-				homeObj: homeObj,
-				vaultId: vaultId,
-				envClass: envClass,
-				generation: generation,
-				account: account,
-				windowId: liveWindowId,
-				identity: identity,
-				nowMs: nowMs
-			) else {
+
+			switch opKind {
+			case "read_data":
+				guard let account = op["account"] as? String else {
+					return Self.makeErrorResponse(type: "keychain_batch", code: "scope_denied", message: "Missing account.")
+				}
+				let includeAccess = (op["include_access"] as? Bool) ?? (op["includeAccess"] as? Bool) ?? false
+				let opAllowedClasses = allowedClassesForOperation(op, sensitiveEnvs: sensitiveEnvs, approvedClasses: requiredClasses)
+				// Ensure every class allowed for this operation has a valid cache/window entry.
+				let opLookupClass = opAllowedClasses.contains("production") ? "production" : (opAllowedClasses.first ?? lookupClass)
+				let opWindowId = valuesRequireApproval ? liveWindowByClass[opLookupClass] : nil
+				if valuesRequireApproval && opWindowId == nil {
+					return Self.makeErrorResponse(type: "keychain_batch", code: "mac_locked", message: "Your Mac is locked; unlock it to continue.")
+				}
+				guard let cachedBlob = tryLockedCacheGet(
+					homeObj: homeObj,
+					vaultId: vaultId,
+					envClass: opLookupClass,
+					generation: generation,
+					account: account,
+					windowId: opWindowId,
+					identity: identity,
+					nowMs: nowMs
+				) else {
+					return Self.makeErrorResponse(type: "keychain_batch", code: "mac_locked", message: "Your Mac is locked; unlock it to continue.")
+				}
+				var companionValues: AgentSecretBytes?
+				var companionOverrides: AgentSecretBytes?
+				if opAllowedClasses.count < 2 {
+					if account == vaultId {
+						companionOverrides = tryLockedCacheGet(
+							homeObj: homeObj, vaultId: vaultId, envClass: opLookupClass,
+							generation: generation, account: overridesAccount,
+							windowId: opWindowId, identity: identity, nowMs: nowMs
+						)
+					} else if account == overridesAccount {
+						companionValues = tryLockedCacheGet(
+							homeObj: homeObj, vaultId: vaultId, envClass: opLookupClass,
+							generation: generation, account: vaultId,
+							windowId: opWindowId, identity: identity, nowMs: nowMs
+						)
+					}
+				}
+				guard let projectedResult = Self.projectReadDataIfNeeded(
+					account: account,
+					vaultId: vaultId,
+					secret: cachedBlob,
+					companionValuesRaw: companionValues,
+					companionOverridesRaw: companionOverrides,
+					publicKeysByEnvironment: cached.metadata.publicKeysByEnvironment,
+					sensitiveEnvs: sensitiveEnvs,
+					opAllowedClasses: opAllowedClasses
+				) else {
+					return Self.makeErrorResponse(
+						type: "keychain_batch",
+						code: "operation_forbidden",
+						message: "Failed to project cross-environment secrets."
+					)
+				}
+				var copied = projectedResult.payload.copiedData()
+				defer { Self.wipeData(&copied) }
+				var entry: [String: Any] = [
+					"kind": "data",
+					"data": copied.base64EncodedString(),
+				]
+				if includeAccess {
+					if let access = cached.accessByAccount[account] {
+						entry["access"] = access.rawValue
+					} else if account == vaultId {
+						entry["access"] = (valuesRequireApproval ? AgentKeychainAccessClass.requireApproval : .automatic).rawValue
+					}
+				}
+				if projectedResult.projected {
+					entry["projected"] = true
+				}
+				if !projectedResult.tainted.isEmpty {
+					entry["cross_class_tainted_keys"] = projectedResult.tainted
+				}
+				results.append(entry)
+
+			case "read_attributes":
+				guard let account = op["account"] as? String else {
+					return Self.makeErrorResponse(type: "keychain_batch", code: "scope_denied", message: "Missing account.")
+				}
+				// Verify locked-screen cache is still valid for this vault/window before answering.
+				guard tryLockedCacheGet(
+					homeObj: homeObj,
+					vaultId: vaultId,
+					envClass: lookupClass,
+					generation: generation,
+					account: vaultId,
+					windowId: lookupWindowId,
+					identity: identity,
+					nowMs: nowMs
+				) != nil else {
+					return Self.makeErrorResponse(type: "keychain_batch", code: "mac_locked", message: "Your Mac is locked; unlock it to continue.")
+				}
+				var entry: [String: Any] = ["kind": "attributes"]
+				if let access = cached.accessByAccount[account] {
+					entry["access"] = access.rawValue
+				} else if account == vaultId {
+					entry["access"] = (valuesRequireApproval ? AgentKeychainAccessClass.requireApproval : .automatic).rawValue
+				}
+				results.append(entry)
+
+			case "scoped_list":
+				guard let scoped = cached.scopedAccounts,
+					tryLockedCacheGet(
+						homeObj: homeObj,
+						vaultId: vaultId,
+						envClass: lookupClass,
+						generation: generation,
+						account: vaultId,
+						windowId: lookupWindowId,
+						identity: identity,
+						nowMs: nowMs
+					) != nil
+				else {
+					return Self.makeErrorResponse(type: "keychain_batch", code: "mac_locked", message: "Your Mac is locked; unlock it to continue.")
+				}
+				let pairs: [[String]] = scoped.map { [$0.0, $0.1.rawValue] }
+				results.append(["kind": "accounts", "accounts": pairs])
+
+			default:
 				return Self.makeErrorResponse(type: "keychain_batch", code: "mac_locked", message: "Your Mac is locked; unlock it to continue.")
 			}
-			let opAllowedClasses = allowedClassesForOperation(op, sensitiveEnvs: sensitiveEnvs, approvedClasses: requiredClasses)
-			guard let projectedResult = Self.projectReadDataIfNeeded(
-				account: account,
-				vaultId: vaultId,
-				secret: cached,
-				sensitiveEnvs: sensitiveEnvs,
-				opAllowedClasses: opAllowedClasses
-			) else {
-				return Self.makeErrorResponse(
-					type: "keychain_batch",
-					code: "operation_forbidden",
-					message: "Failed to project cross-environment secrets."
-				)
-			}
-			var copied = projectedResult.payload.copiedData()
-			defer { Self.wipeData(&copied) }
-			var entry: [String: Any] = [
-				"kind": "data",
-				"data": copied.base64EncodedString(),
-			]
-			if projectedResult.projected {
-				entry["projected"] = true
-			}
-			if !projectedResult.tainted.isEmpty {
-				entry["cross_class_tainted_keys"] = projectedResult.tainted
-			}
-			results.append(entry)
 		}
-		_ = homeDigest
 		return ["type": "keychain_batch", "ok": true, "results": results]
 	}
 
@@ -961,9 +1247,11 @@ final class AgentService: @unchecked Sendable {
 		let credentialScope = homeObj["credentialScope"] as? String
 		let sharedService = AgentKeychainGroup.sharedService(credentialScope: credentialScope)
 		let brokerService = AgentKeychainGroup.brokerService(credentialScope: credentialScope)
+		let cacheKey = Self.projectCacheKey(sharedService: sharedService, vaultId: vaultId)
 		let nowMs = Self.nowMs()
 
 		if noticeKind == "project_changed" {
+			invalidateCachedProject(vaultId: vaultId)
 			let clearReq: [String: Any] = ["action": "clear_locked_screen_cache", "vault_id": vaultId]
 			if let data = try? JSONSerialization.data(withJSONObject: clearReq) {
 				_ = try? core.handleManage(json: data, nowMs: nowMs)
@@ -975,8 +1263,14 @@ final class AgentService: @unchecked Sendable {
 			let projectMeta = loadProjectMetadata(brokerService: brokerService, sharedService: sharedService, vaultId: vaultId)
 			guard projectMeta.isProtected else { return }
 			// Only warm approval-Off items passively (approval-On items require a live window).
-			let valuesAttrs = try? keychain.readAttributes(group: AgentKeychainGroup.shared, service: sharedService, account: vaultId)
+			let valuesAttrs = try? keychain.readAttributes(
+				group: AgentKeychainGroup.shared,
+				service: sharedService,
+				account: vaultId,
+				authContext: nil
+			)
 			guard valuesAttrs?.access == .automatic else { return }
+			var accessMap: [String: AgentKeychainAccessClass] = [vaultId: .automatic]
 			for account in [
 				vaultId,
 				AgentKeychainGroup.sharedMarkerAccount(vaultId: vaultId),
@@ -991,6 +1285,7 @@ final class AgentService: @unchecked Sendable {
 					authContext: nil,
 					nonInteractive: true
 				) {
+					accessMap[account] = read.access
 					for envClass in ["development", "production"] {
 						putLockedCache(
 							homeObj: homeObj,
@@ -1007,6 +1302,46 @@ final class AgentService: @unchecked Sendable {
 					}
 				}
 			}
+			let credentialsAccount = AgentKeychainGroup.credentialsAccount(vaultId: vaultId)
+			if projectMeta.bindingsDocument != nil,
+				let credRead = try? keychain.readItem(
+					group: AgentKeychainGroup.broker,
+					service: brokerService,
+					account: credentialsAccount,
+					authContext: nil,
+					nonInteractive: true
+				)
+			{
+				for envClass in ["development", "production"] {
+					putLockedCache(
+						homeObj: homeObj,
+						vaultId: vaultId,
+						envClass: envClass,
+						generation: projectMeta.effectiveGeneration,
+						account: credentialsAccount,
+						windowId: nil,
+						approvalMode: "approval_off",
+						payload: credRead.data,
+						identity: identity,
+						nowMs: nowMs
+					)
+				}
+			}
+			let scoped = (try? keychain.listAccounts(
+				group: AgentKeychainGroup.shared,
+				service: sharedService,
+				matchingAccounts: nil,
+				authContext: nil
+			))?.filter { acct, _ in
+				Self.isCanonicalVaultScopedAccount(acct, vaultId: vaultId, allowedStageAccounts: [])
+			}
+			updateCachedProject(
+				key: cacheKey,
+				metadata: projectMeta,
+				valuesRequireApproval: false,
+				accessByAccount: accessMap,
+				scopedAccounts: scoped
+			)
 			updateIdleTransaction(nowMs: nowMs)
 		}
 	}
@@ -1026,13 +1361,208 @@ final class AgentService: @unchecked Sendable {
 			return Self.makeErrorResponse(type: "open_session", code: "scope_denied", message: "Malformed OpenSessionRequest.")
 		}
 		let credentialScope = homeObj["credentialScope"] as? String
+		let mode = (root["mode"] as? String) ?? "normal"
 		let sharedService = AgentKeychainGroup.sharedService(credentialScope: credentialScope)
 		let brokerService = AgentKeychainGroup.brokerService(credentialScope: credentialScope)
+		let cacheKey = Self.projectCacheKey(sharedService: sharedService, vaultId: vaultId)
+		let credentialsAccount = AgentKeychainGroup.credentialsAccount(vaultId: vaultId)
+		let requestedBindingIds: Set<String>? = (root["bindingIds"] as? [String]).map(Set.init)
 
-		// Read authoritative protection & bindings metadata up front (non-interactive)
-		// so both approval window and session open use the exact same effective generation.
-		let projectMeta = loadProjectMetadata(brokerService: brokerService, sharedService: sharedService, vaultId: vaultId)
-		let envClass = AgentBlobProjector.classifyEnvironment(environment, sensitiveEnvironments: projectMeta.sensitiveEnvironments)
+		let projectMeta: ProjectMetadata
+		let valuesRequireApproval: Bool
+		var windowId: String?
+		let credentialsSecret: AgentSecretBytes
+		var nowMs = Self.nowMs()
+
+		if mode == "locked_screen_cache_only" {
+			guard let cached = stateLock.withLock({ cachedProjects[cacheKey] }),
+				cached.metadata.isProtected,
+				cached.metadata.bindingsDocument != nil
+			else {
+				return Self.makeErrorResponse(type: "open_session", code: "mac_locked", message: "Your Mac is locked; unlock it to continue.")
+			}
+			projectMeta = cached.metadata
+			valuesRequireApproval = cached.valuesRequireApproval
+			let envClass = AgentBlobProjector.classifyEnvironment(environment, sensitiveEnvironments: projectMeta.sensitiveEnvironments)
+			if valuesRequireApproval {
+				guard let liveWin = findMatchingLiveWindowId(
+					homeDigest: homeDigest,
+					vaultId: vaultId,
+					envClass: envClass,
+					identity: identity,
+					nowMs: nowMs
+				) else {
+					return Self.makeErrorResponse(type: "open_session", code: "mac_locked", message: "Your Mac is locked; unlock it to continue.")
+				}
+				windowId = liveWin
+			}
+			guard let cachedCreds = tryLockedCacheGet(
+				homeObj: homeObj,
+				vaultId: vaultId,
+				envClass: envClass,
+				generation: projectMeta.effectiveGeneration,
+				account: credentialsAccount,
+				windowId: windowId,
+				identity: identity,
+				nowMs: nowMs
+			) else {
+				return Self.makeErrorResponse(type: "open_session", code: "mac_locked", message: "Your Mac is locked; unlock it to continue.")
+			}
+			credentialsSecret = cachedCreds
+		} else {
+			// Read authoritative protection & bindings metadata up front (non-interactive)
+			// so both approval window and session open use the exact same effective generation.
+			projectMeta = loadProjectMetadata(brokerService: brokerService, sharedService: sharedService, vaultId: vaultId)
+			let envClass = AgentBlobProjector.classifyEnvironment(environment, sensitiveEnvironments: projectMeta.sensitiveEnvironments)
+
+			guard projectMeta.bindingsDocument?["bindings"] is [[String: Any]] else {
+				return Self.makeErrorResponse(type: "open_session", code: "credential_held", message: "No brokered bindings found for this project.")
+			}
+
+			// Probe approval requirement from the values item's attributes.
+			// -25308 (.macLocked) on an unevaluated non-interactive context means
+			// the item requires user presence -> open an approval window and re-verify.
+			var valuesAttrs: AgentKeychainAttributes?
+			var probedNeedsApproval = false
+			do {
+				valuesAttrs = try keychain.readAttributes(
+					group: AgentKeychainGroup.shared,
+					service: sharedService,
+					account: vaultId,
+					authContext: nil
+				)
+			} catch .macLocked {
+				probedNeedsApproval = true
+			} catch {
+				return mapKeychainError(type: "open_session", error: error)
+			}
+			if valuesAttrs?.access == .contradictory {
+				return Self.makeErrorResponse(
+					type: "open_session",
+					code: "operation_forbidden",
+					message: "Values item has contradictory approval metadata; repair in LPM Vault."
+				)
+			}
+			var requireApproval = probedNeedsApproval || (valuesAttrs?.access == .requireApproval)
+
+			if requireApproval {
+				let waiterId = UUID().uuidString
+				var registeredWaiter = false
+				let outcome = approvals.acquireWindow(
+					homeDigest: homeDigest,
+					credentialScope: credentialScope,
+					vaultId: vaultId,
+					projectLabel: projectMeta.projectLabel,
+					desktopSessionId: identity.desktopSessionId,
+					environmentClass: envClass,
+					environments: [environment],
+					includesWrites: false,
+					appLabel: identity.appLabel,
+					agentQualifier: identity.agentQualifier,
+					currentGeneration: projectMeta.effectiveGeneration,
+					nowMs: nowMs,
+					waiterId: waiterId,
+					onWaiterRegistered: { id in
+						if state.registerWaiter(id) {
+							registeredWaiter = true
+							return true
+						}
+						return false
+					}
+				)
+				if registeredWaiter {
+					state.unregisterWaiter(waiterId)
+				}
+				switch outcome {
+				case .approved(let wid):
+					windowId = wid
+				case .declined(let retrySecs):
+					return [
+						"type": "open_session",
+						"ok": false,
+						"error": [
+							"code": "approval_declined",
+							"message": "Env access approval was declined; wait before retrying or approve in LPM Vault.",
+							"retryAfterSecs": retrySecs,
+						],
+					]
+				case .cancelled:
+					return Self.makeErrorResponse(type: "open_session", code: "approval_cancelled", message: "Env access approval was cancelled; no secrets were released.")
+				case .macLocked:
+					return Self.makeErrorResponse(type: "open_session", code: "mac_locked", message: "Your Mac is locked; unlock it to continue.")
+				case .unavailable(let detail):
+					return Self.makeErrorResponse(type: "open_session", code: "approval_unavailable", message: detail)
+				}
+				// Refresh clock after potentially blocking on Touch ID so session lease TTL is full.
+				nowMs = Self.nowMs()
+			}
+
+			let authContext = windowId.flatMap { approvals.context(forWindowId: $0) }
+			if probedNeedsApproval {
+				let verifiedAttrs: AgentKeychainAttributes?
+				do {
+					verifiedAttrs = try keychain.readAttributes(
+						group: AgentKeychainGroup.shared,
+						service: sharedService,
+						account: vaultId,
+						authContext: authContext
+					)
+				} catch {
+					return mapKeychainError(type: "open_session", error: error)
+				}
+				if verifiedAttrs?.access == .contradictory {
+					return Self.makeErrorResponse(
+						type: "open_session",
+						code: "operation_forbidden",
+						message: "Values item has contradictory approval metadata; repair in LPM Vault."
+					)
+				}
+				valuesAttrs = verifiedAttrs
+				requireApproval = (verifiedAttrs?.access == .requireApproval)
+			}
+			valuesRequireApproval = requireApproval
+
+			let credentialsRead: (data: AgentSecretBytes, access: AgentKeychainAccessClass, mdat: String)?
+			do {
+				credentialsRead = try keychain.readItem(
+					group: AgentKeychainGroup.broker,
+					service: brokerService,
+					account: credentialsAccount,
+					authContext: authContext,
+					nonInteractive: !valuesRequireApproval || authContext == nil
+				)
+			} catch {
+				return mapKeychainError(type: "open_session", error: error)
+			}
+			guard let credentialsRead else {
+				return Self.makeErrorResponse(type: "open_session", code: "credential_held", message: "Brokered credentials for this project are missing or unreadable.")
+			}
+			credentialsSecret = credentialsRead.data
+
+			if projectMeta.isProtected {
+				putLockedCache(
+					homeObj: homeObj,
+					vaultId: vaultId,
+					envClass: envClass,
+					generation: projectMeta.effectiveGeneration,
+					account: credentialsAccount,
+					windowId: windowId,
+					approvalMode: valuesRequireApproval ? "require_window" : "approval_off",
+					payload: credentialsSecret,
+					identity: identity,
+					nowMs: nowMs
+				)
+				var accessMap: [String: AgentKeychainAccessClass] = [:]
+				if let va = valuesAttrs?.access { accessMap[vaultId] = va }
+				updateCachedProject(
+					key: cacheKey,
+					metadata: projectMeta,
+					valuesRequireApproval: valuesRequireApproval,
+					accessByAccount: accessMap,
+					scopedAccounts: nil
+				)
+			}
+		}
 
 		guard let bindingsDoc = projectMeta.bindingsDocument,
 			let bindingsList = bindingsDoc["bindings"] as? [[String: Any]]
@@ -1041,110 +1571,31 @@ final class AgentService: @unchecked Sendable {
 		}
 		let preloadEnabled = (bindingsDoc["preloadEnabled"] as? Bool) ?? true
 
-		// Decide approval requirement from the values item's attributes (never trusting credentials ACL alone).
-		let valuesAttrs: AgentKeychainAttributes?
-		do {
-			valuesAttrs = try keychain.readAttributes(group: AgentKeychainGroup.shared, service: sharedService, account: vaultId)
-		} catch {
-			return mapKeychainError(type: "open_session", error: error)
-		}
-		if valuesAttrs?.access == .contradictory {
-			return Self.makeErrorResponse(
-				type: "open_session",
-				code: "operation_forbidden",
-				message: "Values item has contradictory approval metadata; repair in LPM Vault."
-			)
-		}
-		let valuesRequireApproval = (valuesAttrs?.access == .requireApproval)
-
-		let nowMs = Self.nowMs()
-		var windowId: String?
-		if valuesRequireApproval {
-			let waiterId = UUID().uuidString
-			var registeredWaiter = false
-			let outcome = approvals.acquireWindow(
-				homeDigest: homeDigest,
-				credentialScope: credentialScope,
-				vaultId: vaultId,
-				projectLabel: projectMeta.projectLabel,
-				desktopSessionId: identity.desktopSessionId,
-				environmentClass: envClass,
-				environments: [environment],
-				appLabel: identity.appLabel,
-				agentQualifier: identity.agentQualifier,
-				currentGeneration: projectMeta.effectiveGeneration,
-				nowMs: nowMs,
-				waiterId: waiterId,
-				onWaiterRegistered: { id in
-					if state.registerWaiter(id) {
-						registeredWaiter = true
-					} else {
-						self.approvals.cancelWaiter(id)
-					}
-				}
-			)
-			if registeredWaiter {
-				state.unregisterWaiter(waiterId)
-			}
-			switch outcome {
-			case .approved(let wid):
-				windowId = wid
-			case .declined(let retrySecs):
-				return [
-					"type": "open_session",
-					"ok": false,
-					"error": [
-						"code": "approval_declined",
-						"message": "Env access approval was declined; wait before retrying or approve in LPM Vault.",
-						"retryAfterSecs": retrySecs,
-					],
-				]
-			case .cancelled:
-				return Self.makeErrorResponse(type: "open_session", code: "approval_cancelled", message: "Env access approval was cancelled; no secrets were released.")
-			case .macLocked:
-				return Self.makeErrorResponse(type: "open_session", code: "mac_locked", message: "Your Mac is locked; unlock it to continue.")
-			case .unavailable(let detail):
-				return Self.makeErrorResponse(type: "open_session", code: "approval_unavailable", message: detail)
-			}
-		}
-
-		let authContext = windowId.flatMap { approvals.context(forWindowId: $0) }
-		let requestedBindingIds: Set<String>? = (root["bindingIds"] as? [String]).map(Set.init)
 		let neededBindingIds = Self.activeBindingIds(
 			in: bindingsList,
 			environment: environment,
 			requestedBindingIds: requestedBindingIds
 		)
-
-		let credentialsAccount = AgentKeychainGroup.credentialsAccount(vaultId: vaultId)
-		let credentialsRead: (data: AgentSecretBytes, access: AgentKeychainAccessClass, mdat: String)?
-		do {
-			credentialsRead = try keychain.readItem(
-				group: AgentKeychainGroup.broker,
-				service: brokerService,
-				account: credentialsAccount,
-				authContext: authContext,
-				nonInteractive: !valuesRequireApproval || authContext == nil
-			)
-		} catch {
-			return mapKeychainError(type: "open_session", error: error)
-		}
-		guard let credentialsRead,
-			let credSecrets = Self.decodeBrokerCredentialsMap(
-				credentialsRead.data,
-				expectedVaultId: vaultId,
-				onlyBindingIds: neededBindingIds
-			)
-		else {
+		guard let credSecrets = Self.decodeBrokerCredentialsMap(
+			credentialsSecret,
+			expectedVaultId: vaultId,
+			onlyBindingIds: neededBindingIds
+		) else {
 			return Self.makeErrorResponse(type: "open_session", code: "credential_held", message: "Brokered credentials for this project are missing or unreadable.")
 		}
 
-		let built = Self.buildCanonicalOpenSessionBindings(
+		let built: CanonicalSessionBindings
+		switch Self.buildCanonicalOpenSessionBindings(
 			bindingsList: bindingsList,
 			environment: environment,
 			requestedBindingIds: requestedBindingIds,
 			credSecrets: credSecrets
-		)
+		) {
+		case .success(let canonical):
+			built = canonical
+		case .failure(let err):
+			return Self.makeErrorResponse(type: "open_session", code: "credential_held", message: err.message)
+		}
 
 		var requestWithoutType = root
 		requestWithoutType.removeValue(forKey: "type")
@@ -1219,8 +1670,13 @@ final class AgentService: @unchecked Sendable {
 			_ = try? core.abortFailedOpen(sessionId: sessionId)
 			return Self.makeErrorResponse(type: "open_session", code: "ports_exhausted", message: "Failed to bind local broker listener port.")
 		}
+		defer {
+			for fd in listenerFds where fd >= 0 {
+				Darwin.close(fd)
+			}
+		}
 
-		// Push verbatim LPMF grant + Agent-owned listener FDs to the sandboxed Relay.
+		// Push verbatim LPMF grant + duplicated listener FDs to the sandboxed Relay.
 		do {
 			_ = try relayClient.applyGrant(frame: relayGrantFrame, listenerFds: listenerFds)
 		} catch .refused(let errData) {
@@ -1364,10 +1820,17 @@ final class AgentService: @unchecked Sendable {
 		if let effData = try? core.handleSystemEvent(event: event.rawValue, nowMs: nowMs),
 			let effObj = try? JSONSerialization.jsonObject(with: effData) as? [String: Any]
 		{
-			applyCoreEffects(effObj)
+			if event == .sessionLoggingOut {
+				if let dismissed = effObj["dismissedPromptIds"] as? [String], !dismissed.isEmpty {
+					approvals.dismissPrompts(dismissed, outcome: .cancelled)
+				}
+			} else {
+				applyCoreEffects(effObj)
+			}
 		}
 		if event == .systemWillSleep || event == .fastUserSwitchedOut || event == .sessionLoggingOut {
 			approvals.invalidateAllWindows()
+			stateLock.withLock { cachedProjects.removeAll() }
 		} else {
 			pruneStaleApprovalContexts(nowMs: nowMs)
 		}
@@ -1398,6 +1861,11 @@ final class AgentService: @unchecked Sendable {
 				continue
 			}
 			let fds = listeners.listenerFds(forSession: sessionId)
+			defer {
+				for fd in fds where fd >= 0 {
+					Darwin.close(fd)
+				}
+			}
 			_ = try? relayClient.applyGrant(frame: frame, listenerFds: fds)
 		}
 	}
@@ -1496,6 +1964,7 @@ final class AgentService: @unchecked Sendable {
 	}
 
 	private func findMatchingLiveWindowId(
+		homeDigest: String,
 		vaultId: String,
 		envClass: String,
 		identity: AgentPeerIdentity,
@@ -1507,6 +1976,12 @@ final class AgentService: @unchecked Sendable {
 			return nil
 		}
 		for win in windows {
+			if let winHome = win["homeDigest"] as? String, winHome != homeDigest {
+				continue
+			}
+			if let winDesktop = win["desktopSessionId"] as? String, winDesktop != identity.desktopSessionId {
+				continue
+			}
 			guard (win["vaultId"] as? String) == vaultId,
 				(win["environmentClass"] as? String) == envClass,
 				(win["appLabel"] as? String) == identity.appLabel,
@@ -1619,7 +2094,52 @@ final class AgentService: @unchecked Sendable {
 		let effectiveGeneration: UInt64
 		let projectLabel: String
 		let sensitiveEnvironments: Set<String>
+		let publicKeysByEnvironment: [String: Set<String>]
 		let bindingsDocument: [String: Any]?
+	}
+
+	/// Packs protection and bindings generations into a collision-free 64-bit
+	/// generation token so deleting bindings while protection increments can
+	/// never reproduce an earlier generation value.
+	static func combineGenerations(protection: UInt64, bindings: UInt64) -> UInt64 {
+		((protection & 0xFFFF_FFFF) << 32) | (bindings & 0xFFFF_FFFF)
+	}
+
+	private static func projectCacheKey(sharedService: String, vaultId: String) -> String {
+		"\(sharedService)\0\(vaultId)"
+	}
+
+	private func updateCachedProject(
+		key: String,
+		metadata: ProjectMetadata,
+		valuesRequireApproval: Bool,
+		accessByAccount: [String: AgentKeychainAccessClass],
+		scopedAccounts: [(String, AgentKeychainAccessClass)]?
+	) {
+		stateLock.withLock {
+			var existing = cachedProjects[key] ?? CachedProjectState(
+				metadata: metadata,
+				valuesRequireApproval: valuesRequireApproval,
+				accessByAccount: [:],
+				scopedAccounts: nil
+			)
+			existing.metadata = metadata
+			existing.valuesRequireApproval = valuesRequireApproval
+			for (acct, access) in accessByAccount {
+				existing.accessByAccount[acct] = access
+			}
+			if let scopedAccounts {
+				existing.scopedAccounts = scopedAccounts
+			}
+			cachedProjects[key] = existing
+		}
+	}
+
+	private func invalidateCachedProject(vaultId: String) {
+		let suffix = "\0\(vaultId)"
+		stateLock.withLock {
+			cachedProjects = cachedProjects.filter { !$0.key.hasSuffix(suffix) }
+		}
 	}
 
 	private func loadProjectMetadata(
@@ -1644,12 +2164,18 @@ final class AgentService: @unchecked Sendable {
 		var isProtected = false
 		var protGen: UInt64 = 0
 		var sensitive = Set<String>()
+		var publicByEnv: [String: Set<String>] = [:]
 		if let data = protRead?.data.copiedData(),
 			let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
 		{
 			isProtected = true
 			protGen = Self.jsonUInt64(obj["generation"]) ?? 0
 			sensitive = Set((obj["sensitiveEnvironments"] as? [String]) ?? [])
+			if let pubMap = obj["public"] as? [String: [String]] {
+				for (env, keys) in pubMap {
+					publicByEnv[env] = Set(keys)
+				}
+			}
 		}
 
 		var bindingsDoc: [String: Any]?
@@ -1671,7 +2197,7 @@ final class AgentService: @unchecked Sendable {
 			}
 		}
 
-		let effective = protGen <= UInt64.max - bindingsGen ? (protGen + bindingsGen) : UInt64.max
+		let effective = Self.combineGenerations(protection: protGen, bindings: bindingsGen)
 		return ProjectMetadata(
 			isProtected: isProtected,
 			protectionGeneration: protGen,
@@ -1679,6 +2205,7 @@ final class AgentService: @unchecked Sendable {
 			effectiveGeneration: effective,
 			projectLabel: projectLabel,
 			sensitiveEnvironments: sensitive,
+			publicKeysByEnvironment: publicByEnv,
 			bindingsDocument: bindingsDoc
 		)
 	}
@@ -1858,12 +2385,17 @@ final class AgentService: @unchecked Sendable {
 		account: String,
 		vaultId: String,
 		secret: AgentSecretBytes,
+		companionValuesRaw: AgentSecretBytes? = nil,
+		companionOverridesRaw: AgentSecretBytes? = nil,
+		publicKeysByEnvironment: [String: Set<String>] = [:],
 		sensitiveEnvs: Set<String>,
 		opAllowedClasses: Set<String>
 	) -> ProjectedReadData? {
 		if account == vaultId, opAllowedClasses.count < 2 {
 			guard let proj = AgentBlobProjector.projectValuesBlob(
 				raw: secret,
+				companionOverridesRaw: companionOverridesRaw,
+				publicKeysByEnvironment: publicKeysByEnvironment,
 				sensitiveEnvironments: sensitiveEnvs,
 				allowedClasses: opAllowedClasses
 			) else {
@@ -1877,12 +2409,14 @@ final class AgentService: @unchecked Sendable {
 			guard let proj = AgentBlobProjector.projectOverridesRecord(
 				expectedVaultId: vaultId,
 				raw: secret,
+				companionValuesRaw: companionValuesRaw,
+				publicKeysByEnvironment: publicKeysByEnvironment,
 				sensitiveEnvironments: sensitiveEnvs,
 				allowedClasses: opAllowedClasses
 			) else {
 				return nil
 			}
-			return ProjectedReadData(payload: proj.data, projected: proj.projected, tainted: [])
+			return ProjectedReadData(payload: proj.data, projected: proj.projected, tainted: proj.crossClassTaintedKeys)
 		}
 		return ProjectedReadData(payload: secret, projected: false, tainted: [])
 	}
@@ -1907,19 +2441,35 @@ final class AgentService: @unchecked Sendable {
 		return approvedClasses
 	}
 
-	private func buildProjectScopedAccountSet(vaultId: String, allowedStageAccounts: [String]) -> Set<String> {
-		var set: Set<String> = [
-			vaultId,
-			AgentKeychainGroup.transactionMarkerAccount,
-			AgentKeychainGroup.sharedMarkerAccount(vaultId: vaultId),
-			AgentKeychainGroup.sharedRecordAccount(kind: "protection", vaultId: vaultId),
-			AgentKeychainGroup.sharedRecordAccount(kind: "brokered", vaultId: vaultId),
-			AgentKeychainGroup.sharedRecordAccount(kind: "overrides", vaultId: vaultId),
-		]
-		for stage in allowedStageAccounts {
-			set.insert(stage)
+	/// Matches every canonical shared-group account belonging to `vaultId`,
+	/// including the values item, feature marker, ALL companion record kinds
+	/// (and numbered parts such as local history), transaction marker, and
+	/// journal-authorized stage accounts.
+	static func isCanonicalVaultScopedAccount(
+		_ account: String,
+		vaultId: String,
+		allowedStageAccounts: [String]
+	) -> Bool {
+		if account == vaultId
+			|| account == AgentKeychainGroup.transactionMarkerAccount
+			|| account == AgentKeychainGroup.sharedMarkerAccount(vaultId: vaultId)
+			|| allowedStageAccounts.contains(account)
+		{
+			return true
 		}
-		return set
+		if account.hasPrefix(AgentKeychainGroup.companionRecordPrefix) {
+			let b64Vault = AgentKeychainGroup.base64UrlVaultId(vaultId)
+			let rest = account.dropFirst(AgentKeychainGroup.companionRecordPrefix.count)
+			let parts = rest.split(separator: ":", omittingEmptySubsequences: false)
+			// Canonical companion formats: `<kind>:<b64url>` or `<kind>:<b64url>:<part>`
+			if (parts.count == 2 || parts.count == 3), !parts[0].isEmpty, String(parts[1]) == b64Vault {
+				if parts.count == 3 {
+					return !parts[2].isEmpty
+				}
+				return true
+			}
+		}
+		return false
 	}
 
 	static func activeBindingIds(
@@ -1952,16 +2502,21 @@ final class AgentService: @unchecked Sendable {
 		let unixSocketBindings: [String: String]
 	}
 
+	struct CanonicalSessionBuildError: Error, Equatable {
+		let message: String
+	}
+
 	/// Maps canonical `ProjectBindingsRecord.bindings` entries (`id`, `key`,
 	/// `state: {status: "active"}`, `policy: {maxConnections, maxLifetimeSecs}`,
 	/// `spec: {kind: "postgresql"|"http", ...}`) into the `OpenSessionFrameInput`
-	/// arrays expected by `LPMAgentCore`.
+	/// arrays expected by `LPMAgentCore`. Fails closed if ANY selected active
+	/// binding is missing its credential or carries an unsupported kind.
 	static func buildCanonicalOpenSessionBindings(
 		bindingsList: [[String: Any]],
 		environment: String,
 		requestedBindingIds: Set<String>?,
 		credSecrets: [String: AgentSecretBytes]
-	) -> CanonicalSessionBindings {
+	) -> Result<CanonicalSessionBindings, CanonicalSessionBuildError> {
 		var blobs: [AgentSecretBytes] = []
 		var pgInputs: [[String: Any]] = []
 		var httpInputs: [[String: Any]] = []
@@ -1972,17 +2527,26 @@ final class AgentService: @unchecked Sendable {
 				envName == environment,
 				let stateObj = entry["state"] as? [String: Any],
 				(stateObj["status"] as? String) == "active",
-				let bindingId = entry["id"] as? String,
-				let envKey = entry["key"] as? String,
-				var spec = entry["spec"] as? [String: Any],
-				let kind = spec.removeValue(forKey: "kind") as? String,
-				let secret = credSecrets[bindingId]
+				let bindingId = entry["id"] as? String
 			else {
 				continue
 			}
 			if let requestedBindingIds, !requestedBindingIds.contains(bindingId) {
 				continue
 			}
+			guard let envKey = entry["key"] as? String,
+				var spec = entry["spec"] as? [String: Any],
+				let kind = spec.removeValue(forKey: "kind") as? String
+			else {
+				return .failure(CanonicalSessionBuildError(message: "Active broker binding \(bindingId) is malformed."))
+			}
+			guard let secret = credSecrets[bindingId] else {
+				return .failure(CanonicalSessionBuildError(message: "Broker credential for active binding \(bindingId) is missing."))
+			}
+			guard kind == "postgresql" || kind == "http" else {
+				return .failure(CanonicalSessionBuildError(message: "Active broker binding \(bindingId) has unsupported kind \(kind)."))
+			}
+
 			blobs.append(secret)
 			let blobIdx = blobs.count
 			let policy = entry["policy"] as? [String: Any]
@@ -2000,7 +2564,7 @@ final class AgentService: @unchecked Sendable {
 				if let maxConn = policy?["maxConnections"] { item["maxConnections"] = maxConn }
 				if let lifetime = policy?["maxLifetimeSecs"] { item["lifetimeSecs"] = lifetime }
 				pgInputs.append(item)
-			} else if kind == "http" {
+			} else {
 				var item: [String: Any] = [
 					"bindingId": bindingId,
 					"envKey": envKey,
@@ -2012,12 +2576,12 @@ final class AgentService: @unchecked Sendable {
 			}
 		}
 
-		return CanonicalSessionBindings(
+		return .success(CanonicalSessionBindings(
 			blobs: blobs,
 			pgInputs: pgInputs,
 			httpInputs: httpInputs,
 			unixSocketBindings: unixSocketBindings
-		)
+		))
 	}
 
 	static func decodeBrokerCredentialsMap(

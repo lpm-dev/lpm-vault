@@ -134,6 +134,8 @@ final class AgentRegistrationService: @unchecked Sendable {
 			}
 		} catch .unavailable {
 			// Agent is not running, so it holds no live approval windows or sessions.
+		} catch .incompatible {
+			// Running Agent speaks an older protocol version; re-register to upgrade.
 		} catch {
 			// Fail closed when Agent state is uncertain (timeout, refusal, mismatch).
 			lock.withLock { pendingUpdateReregistration = true }

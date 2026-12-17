@@ -36,8 +36,10 @@ final class AgentListenerManager: @unchecked Sendable {
 	}
 
 	/// Ensures all listening sockets for `sessionId` are bound and owned by the
-	/// Agent, returning their raw descriptors (owned by this manager) ready to
-	/// wrap with `xpc_fd_create`.
+	/// Agent, returning caller-owned `F_DUPFD_CLOEXEC` duplicate descriptors
+	/// created under the lock so concurrent `releaseSession`/`closeAll` cannot
+	/// cause an FD use-after-close or reuse race before `xpc_fd_create`.
+	/// Callers MUST close every returned descriptor after wrapping it.
 	func bindForSession(
 		sessionId: String,
 		pgPorts: [UInt16],
@@ -52,6 +54,15 @@ final class AgentListenerManager: @unchecked Sendable {
 			throw .portOutOfRange(httpPort)
 		}
 
+		// Probe resume-reuse ports outside the lock so live Unix-socket dialing
+		// never waits behind a loopback connect/poll timeout.
+		for port in pgPorts where allowResumeReusePorts.contains(port) {
+			let alreadyOwned: Bool = lock.withLock { pgListenersBySession[sessionId]?[port] != nil }
+			if !alreadyOwned && Self.isLoopbackPortListening(port: port) {
+				throw .portAlreadyInUse(port)
+			}
+		}
+
 		lock.lock()
 		defer { lock.unlock() }
 
@@ -64,34 +75,46 @@ final class AgentListenerManager: @unchecked Sendable {
 					newlyBoundPg[port] = existing
 				} else {
 					let allowReuse = allowResumeReusePorts.contains(port)
-					let fd = try Self.createLoopbackListener(port: port, allowReuseAfterProbe: allowReuse)
+					let fd = try Self.createLoopbackListener(port: port, allowReuse: allowReuse)
 					newlyBoundPg[port] = fd
 				}
 			}
 
-			var resultFds = pgPorts.compactMap { newlyBoundPg[$0] }
+			var ownedFds = pgPorts.compactMap { newlyBoundPg[$0] }
 
 			if let httpPort {
 				if var shared = sharedHttpListenersByPort[httpPort] {
 					shared.sessionIds.insert(sessionId)
 					sharedHttpListenersByPort[httpPort] = shared
 					httpPortBySession[sessionId] = httpPort
-					resultFds.append(shared.fd)
+					ownedFds.append(shared.fd)
 				} else {
-					let fd = try Self.createLoopbackListener(port: httpPort, allowReuseAfterProbe: false)
+					let fd = try Self.createLoopbackListener(port: httpPort, allowReuse: false)
 					newlyBoundHttp = (httpPort, fd)
 					sharedHttpListenersByPort[httpPort] = SharedHttpListener(fd: fd, sessionIds: [sessionId])
 					httpPortBySession[sessionId] = httpPort
-					resultFds.append(fd)
+					ownedFds.append(fd)
 				}
+			}
+
+			var dupFds: [Int32] = []
+			dupFds.reserveCapacity(ownedFds.count)
+			for fd in ownedFds {
+				let dup = fcntl(fd, F_DUPFD_CLOEXEC, 0)
+				guard dup >= 0 else {
+					let err = errno
+					for d in dupFds { Darwin.close(d) }
+					throw AgentListenerError.bindFailed(port: httpPort ?? pgPorts.first ?? 0, errno: err)
+				}
+				dupFds.append(dup)
 			}
 
 			pgListenersBySession[sessionId] = newlyBoundPg
 			if !unixSocketBindings.isEmpty {
 				allowedUnixSocketsBySession[sessionId] = unixSocketBindings
 			}
-			return resultFds
-		} catch {
+			return dupFds
+		} catch let error as AgentListenerError {
 			let priorPg = pgListenersBySession[sessionId] ?? [:]
 			for (port, fd) in newlyBoundPg where priorPg[port] != fd {
 				Darwin.close(fd)
@@ -102,27 +125,50 @@ final class AgentListenerManager: @unchecked Sendable {
 				Darwin.close(newlyBoundHttp.fd)
 			}
 			throw error
+		} catch {
+			let priorPg = pgListenersBySession[sessionId] ?? [:]
+			for (port, fd) in newlyBoundPg where priorPg[port] != fd {
+				Darwin.close(fd)
+			}
+			if let newlyBoundHttp {
+				sharedHttpListenersByPort.removeValue(forKey: newlyBoundHttp.port)
+				httpPortBySession.removeValue(forKey: sessionId)
+				Darwin.close(newlyBoundHttp.fd)
+			}
+			throw .bindFailed(port: httpPort ?? pgPorts.first ?? 0, errno: EIO)
 		}
 	}
 
-	/// Returns all Agent-owned listener descriptors for an active session so a
-	/// restarted Relay can be re-granted the exact same listening sockets.
+	/// Returns caller-owned `F_DUPFD_CLOEXEC` duplicate descriptors for an active
+	/// session created under the lock so a restarted Relay can be re-granted the
+	/// exact same listening sockets without FD use-after-close races.
+	/// Callers MUST close every returned descriptor after wrapping it.
 	func listenerFds(forSession sessionId: String) -> [Int32] {
 		lock.withLock {
-			var fds: [Int32] = []
+			var ownedFds: [Int32] = []
 			if let pg = pgListenersBySession[sessionId] {
 				for port in pg.keys.sorted() {
 					if let fd = pg[port] {
-						fds.append(fd)
+						ownedFds.append(fd)
 					}
 				}
 			}
 			if let httpPort = httpPortBySession[sessionId],
 				let shared = sharedHttpListenersByPort[httpPort]
 			{
-				fds.append(shared.fd)
+				ownedFds.append(shared.fd)
 			}
-			return fds
+			var dupFds: [Int32] = []
+			dupFds.reserveCapacity(ownedFds.count)
+			for fd in ownedFds {
+				let dup = fcntl(fd, F_DUPFD_CLOEXEC, 0)
+				guard dup >= 0 else {
+					for d in dupFds { Darwin.close(d) }
+					return []
+				}
+				dupFds.append(dup)
+			}
+			return dupFds
 		}
 	}
 
@@ -177,18 +223,14 @@ final class AgentListenerManager: @unchecked Sendable {
 		return Self.connectUnixSocket(path: socketPath)
 	}
 
-	private static func createLoopbackListener(port: UInt16, allowReuseAfterProbe: Bool) throws(AgentListenerError) -> Int32 {
-		if allowReuseAfterProbe && isLoopbackPortListening(port: port) {
-			throw .portAlreadyInUse(port)
-		}
-
+	private static func createLoopbackListener(port: UInt16, allowReuse: Bool) throws(AgentListenerError) -> Int32 {
 		let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
 		guard fd >= 0 else {
 			throw .bindFailed(port: port, errno: errno)
 		}
 		_ = fcntl(fd, F_SETFD, FD_CLOEXEC)
 
-		if allowReuseAfterProbe {
+		if allowReuse {
 			var one: Int32 = 1
 			_ = setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, socklen_t(MemoryLayout<Int32>.size))
 		}
@@ -240,7 +282,7 @@ final class AgentListenerManager: @unchecked Sendable {
 		if rc == 0 { return true }
 		guard errno == EINPROGRESS else { return false }
 		var pfd = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
-		let pollRc = Darwin.poll(&pfd, 1, 100)
+		let pollRc = Self.pollWithRetry(&pfd, timeoutMs: 100)
 		guard pollRc > 0 else { return false }
 		var soError: Int32 = 0
 		var soLen = socklen_t(MemoryLayout<Int32>.size)
@@ -280,7 +322,7 @@ final class AgentListenerManager: @unchecked Sendable {
 				return -1
 			}
 			var pfd = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
-			let pollRc = Darwin.poll(&pfd, 1, 2_000)
+			let pollRc = Self.pollWithRetry(&pfd, timeoutMs: 2_000)
 			var soError: Int32 = 0
 			var soLen = socklen_t(MemoryLayout<Int32>.size)
 			guard pollRc > 0,
@@ -293,5 +335,18 @@ final class AgentListenerManager: @unchecked Sendable {
 		}
 		if flags >= 0 { _ = fcntl(fd, F_SETFL, flags) }
 		return fd
+	}
+
+	private static func pollWithRetry(_ pfd: inout pollfd, timeoutMs: Int32) -> Int32 {
+		let deadline = DispatchTime.now().uptimeNanoseconds &+ UInt64(max(0, timeoutMs)) * 1_000_000
+		while true {
+			let now = DispatchTime.now().uptimeNanoseconds
+			let remainingMs: Int32 = now >= deadline ? 0 : Int32(min(UInt64(Int32.max), (deadline - now) / 1_000_000))
+			let rc = Darwin.poll(&pfd, 1, remainingMs)
+			if rc < 0 && errno == EINTR && remainingMs > 0 {
+				continue
+			}
+			return rc
+		}
 	}
 }

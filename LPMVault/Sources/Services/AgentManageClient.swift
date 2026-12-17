@@ -423,7 +423,7 @@ final class AgentManageClient: AgentManaging, @unchecked Sendable {
 			xpc_connection_set_peer_code_signing_requirement(conn, req)
 		}
 		guard rc == 0 else {
-			xpc_connection_cancel(conn)
+			Self.cancelUnresumedConnection(conn)
 			throw .incompatible("Failed to install Agent peer code-signing requirement (code \(rc)).")
 		}
 		let boxedConn = SendableManageXPC(raw: conn)
@@ -448,10 +448,18 @@ final class AgentManageClient: AgentManaging, @unchecked Sendable {
 			return nil
 		}
 		if let winner {
-			xpc_connection_cancel(conn)
+			Self.cancelUnresumedConnection(conn)
 			return winner
 		}
 		return conn
+	}
+
+	/// Releases an outgoing XPC connection that was never resumed without hitting
+	/// libxpc's SIGTRAP abort on deallocating a cancelled-while-suspended peer.
+	private static func cancelUnresumedConnection(_ conn: xpc_connection_t) {
+		xpc_connection_set_event_handler(conn) { _ in }
+		xpc_connection_cancel(conn)
+		xpc_connection_resume(conn)
 	}
 
 	private func roundTrip(payload: Data, timeout: DispatchTimeInterval) throws(AgentManageError) -> Data {
