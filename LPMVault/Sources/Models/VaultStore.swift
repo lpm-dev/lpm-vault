@@ -1249,7 +1249,9 @@ final class VaultStore {
   @ObservationIgnored private(set) lazy var valueAccess = VaultValueAccess(
     approval: { [settings] in settings.valueApproval },
     rehide: { [weak self, settings] in
-      if let self, let id = self.selectedProjectId, self.protectionRecords[id] != nil {
+      if let self, let id = self.selectedProjectId,
+        self.protectionRecords[id] != nil || self.protectionLoadStates[id] == .failed
+      {
         return .thirtySeconds
       }
       return settings.rehide
@@ -6638,6 +6640,21 @@ final class VaultStore {
       let approved = await confirmSensitiveAction(reason: "export hidden secrets from \(initialProject.name) to a .env file")
       guard approved else { throw CancellationError() }
     }
+    var verifiedSchemaSecrets = Set<String>()
+    if isProtected && !includeHiddenValues {
+      let folder = self.projectFolder(for: initialProject)
+      if !folder.isEmpty {
+        let loaded = await ProjectEnvSchemaFile.loadRules(inFolder: folder, vaultID: projectId)
+        switch loaded.schema {
+        case .loaded(let overview, _):
+          verifiedSchemaSecrets = overview.secretKeys
+        case .noFolder:
+          verifiedSchemaSecrets = []
+        case .unreadable:
+          throw VaultSyncError("Couldn’t verify lpm.json rules while exporting with secret hiding enabled.")
+        }
+      }
+    }
     guard canUseLocalSecrets,
       session == vaultSessionGeneration,
       selectedProjectId == projectId,
@@ -6653,17 +6670,24 @@ final class VaultStore {
     var omittedTaintedPublicCount = 0
     if let protectionRecord = authoritativeProtection, !includeHiddenValues {
       let allowedPublic = Set(protectionRecord.`public`[environment] ?? [])
-      let schemaSecrets = schemaSecretKeys(in: projectId)
-      var hiddenValuesAcrossProject: [String] = []
+      let schemaSecrets = verifiedSchemaSecrets.union(schemaSecretKeys(in: projectId))
+      var uniqueHiddenValues = Set<String>()
       for (envName, envMap) in project.environments {
         let envPublic = Set(protectionRecord.`public`[envName] ?? [])
         for (key, value) in envMap where !value.isEmpty {
           let isEnvPublic = !schemaSecrets.contains(key)
             && (VaultSecretClassifier.hasPublicPrefix(key) || envPublic.contains(key))
           if !isEnvPublic {
-            hiddenValuesAcrossProject.append(value)
+            uniqueHiddenValues.insert(value)
           }
         }
+      }
+      let hiddenMatchers = uniqueHiddenValues.map { secret -> (raw: String, encodedLower: String?) in
+        let encoded = secret.utf8.count >= 6
+          ? secret.addingPercentEncoding(withAllowedCharacters: .alphanumerics)
+          : nil
+        let encodedLower = (encoded != nil && encoded != secret) ? encoded?.lowercased() : nil
+        return (raw: secret, encodedLower: encodedLower)
       }
       var filtered: [String: String] = [:]
       filtered.reserveCapacity(rawSecrets.count)
@@ -6674,7 +6698,7 @@ final class VaultStore {
           omittedHiddenCount += 1
           continue
         }
-        if Self.publicValueContainsHiddenSecret(value, hiddenValues: hiddenValuesAcrossProject) {
+        if Self.publicValueContainsHiddenSecret(value, hiddenMatchers: hiddenMatchers) {
           omittedTaintedPublicCount += 1
           continue
         }
@@ -6719,24 +6743,52 @@ final class VaultStore {
     return warnings
   }
 
-  private static func publicValueContainsHiddenSecret(_ value: String, hiddenValues: [String]) -> Bool {
-    guard !value.isEmpty, !hiddenValues.isEmpty else { return false }
-    let decodedValue = value.removingPercentEncoding
-    for secret in hiddenValues where !secret.isEmpty {
-      if value == secret || decodedValue == secret {
-        return true
-      }
-      guard secret.utf8.count >= 6 else { continue }
-      if value.contains(secret) {
-        return true
-      }
-      if let decodedValue, decodedValue.contains(secret) {
-        return true
-      }
-      if let encodedSecret = secret.addingPercentEncoding(withAllowedCharacters: .alphanumerics),
-        encodedSecret != secret,
-        value.contains(encodedSecret)
+  private static func lenientPercentDecode(_ raw: String) -> String {
+    guard raw.contains("%") else { return raw }
+    let bytes = Array(raw.utf8)
+    var out: [UInt8] = []
+    out.reserveCapacity(bytes.count)
+    var i = 0
+    while i < bytes.count {
+      if bytes[i] == 0x25, i + 2 < bytes.count,
+        let hi = hexNibble(bytes[i + 1]),
+        let lo = hexNibble(bytes[i + 2])
       {
+        out.append((hi << 4) | lo)
+        i += 3
+      } else {
+        out.append(bytes[i])
+        i += 1
+      }
+    }
+    return String(decoding: out, as: UTF8.self)
+  }
+
+  private static func hexNibble(_ byte: UInt8) -> UInt8? {
+    switch byte {
+    case 0x30...0x39: return byte - 0x30
+    case 0x41...0x46: return byte - 0x41 + 10
+    case 0x61...0x66: return byte - 0x61 + 10
+    default: return nil
+    }
+  }
+
+  private static func publicValueContainsHiddenSecret(
+    _ value: String,
+    hiddenMatchers: [(raw: String, encodedLower: String?)]
+  ) -> Bool {
+    guard !value.isEmpty, !hiddenMatchers.isEmpty else { return false }
+    let decodedValue = lenientPercentDecode(value)
+    let valueLower = value.contains("%") ? value.lowercased() : nil
+    for matcher in hiddenMatchers where !matcher.raw.isEmpty {
+      if value == matcher.raw || decodedValue == matcher.raw {
+        return true
+      }
+      guard matcher.raw.utf8.count >= 6 else { continue }
+      if value.contains(matcher.raw) || decodedValue.contains(matcher.raw) {
+        return true
+      }
+      if let valueLower, let encodedLower = matcher.encodedLower, valueLower.contains(encodedLower) {
         return true
       }
     }

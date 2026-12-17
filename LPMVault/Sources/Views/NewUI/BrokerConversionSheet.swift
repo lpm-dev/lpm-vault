@@ -334,15 +334,26 @@ struct BrokerConversionSheet: View {
 
 				let companions = aliasMatches.filter { !($0.environment == target.environment && $0.key == target.key) }
 				if !companions.isEmpty {
-					let labels = companions.map {
+					let bindingLabels = companions.filter(\.createsBinding).map {
+						$0.environment == target.environment ? $0.key : "\($0.key) (\($0.environment))"
+					}
+					let purgeLabels = companions.filter { !$0.createsBinding }.map {
 						$0.environment == target.environment ? $0.key : "\($0.key) (\($0.environment))"
 					}
 					VStack(alignment: .leading, spacing: 4) {
 						Text("CREDENTIAL GROUP").vaultSectionLabel()
-						Text("These keys share the same database login and will convert together: \(labels.joined(separator: ", "))")
-							.font(.system(size: 12))
-							.foregroundStyle(VaultPalette.textSecondary)
-							.fixedSize(horizontal: false, vertical: true)
+						if !bindingLabels.isEmpty {
+							Text("These keys share the same database login and will convert together: \(bindingLabels.joined(separator: ", "))")
+								.font(.system(size: 12))
+								.foregroundStyle(VaultPalette.textSecondary)
+								.fixedSize(horizontal: false, vertical: true)
+						}
+						if !purgeLabels.isEmpty {
+							Text("These standalone password keys hold the same password and will be removed: \(purgeLabels.joined(separator: ", "))")
+								.font(.system(size: 12))
+								.foregroundStyle(VaultPalette.textSecondary)
+								.fixedSize(horizontal: false, vertical: true)
+						}
 					}
 				}
 

@@ -146,14 +146,32 @@ enum BrokerDisplaySanitizer {
 	/// Exact parity with Rust `is_disallowed_metadata_char` (`stored_env.rs`).
 	static func isDisallowedMetadataScalar(_ scalar: Unicode.Scalar) -> Bool {
 		let v = scalar.value
-		return v <= 0x1F
-			|| (v >= 0x7F && v <= 0x9F)
-			|| v == 0x00AD
+		if v <= 0x1F || (v >= 0x7F && v <= 0x9F) {
+			return true
+		}
+		if v != 0x20 && CharacterSet.whitespacesAndNewlines.contains(scalar) {
+			return true
+		}
+		return v == 0x00AD
+			|| v == 0x034F
+			|| (v >= 0x0600 && v <= 0x0605)
+			|| v == 0x061C
+			|| v == 0x06DD
+			|| v == 0x070F
+			|| v == 0x0890
+			|| v == 0x0891
+			|| v == 0x08E2
+			|| v == 0x115F
+			|| v == 0x1160
+			|| v == 0x17B4
+			|| v == 0x17B5
+			|| (v >= 0x180B && v <= 0x180F)
 			|| (v >= 0x200B && v <= 0x200F)
 			|| (v >= 0x2028 && v <= 0x202E)
 			|| (v >= 0x2060 && v <= 0x206F)
 			|| v == 0x2800
 			|| v == 0x3164
+			|| (v >= 0xFE00 && v <= 0xFE0F)
 			|| v == 0xFEFF
 			|| v == 0xFFA0
 			|| (v >= 0xFFF0 && v <= 0xFFFB)
@@ -463,7 +481,11 @@ enum PostgresCredentialParser {
 							createsBinding: true,
 							discreteKeys: discrete
 						))
-					} else if isBarePostgresPasswordKey(key) {
+					} else if isStandaloneBarePostgresPasswordKey(
+						key,
+						primary: primary,
+						environmentValues: envValues
+					) {
 						seen.insert(id)
 						matches.append(.init(
 							environment: envName,
@@ -479,11 +501,43 @@ enum PostgresCredentialParser {
 	}
 
 	private static let barePostgresPasswordKeys: Set<String> = [
-		"PGPASSWORD", "POSTGRES_PASSWORD", "POSTGRESQL_PASSWORD", "DB_PASSWORD", "DATABASE_PASSWORD",
+		"PGPASSWORD", "PG_PASSWORD", "POSTGRES_PASSWORD", "POSTGRESQL_PASSWORD", "DB_PASSWORD", "DATABASE_PASSWORD",
 	]
 
-	private static func isBarePostgresPasswordKey(_ key: String) -> Bool {
-		barePostgresPasswordKeys.contains(key.uppercased())
+	/// Matches standalone PostgreSQL password keys (e.g. docker-compose `POSTGRES_PASSWORD`)
+	/// ONLY when no `<PREFIX>HOST` companion points at another database and no `<PREFIX>USER`
+	/// companion contradicts `primary.username`.
+	private static func isStandaloneBarePostgresPasswordKey(
+		_ key: String,
+		primary: ParsedPostgresCredential,
+		environmentValues: [String: String]
+	) -> Bool {
+		let upper = key.uppercased()
+		guard barePostgresPasswordKeys.contains(upper) else { return false }
+		let prefix: String
+		if upper == "PGPASSWORD" {
+			prefix = "PG"
+		} else {
+			prefix = String(upper.dropLast("PASSWORD".count))
+		}
+		let lookup = Dictionary(
+			environmentValues.keys.map { ($0.uppercased(), $0) },
+			uniquingKeysWith: { min($0, $1) }
+		)
+		if let hostKey = lookup["\(prefix)HOST"],
+			let hostVal = environmentValues[hostKey]?.trimmingCharacters(in: .whitespacesAndNewlines),
+			!hostVal.isEmpty
+		{
+			return false
+		}
+		if let userKey = lookup["\(prefix)USER"] ?? lookup["\(prefix)USERNAME"],
+			let userVal = environmentValues[userKey]?.trimmingCharacters(in: .whitespacesAndNewlines),
+			!userVal.isEmpty,
+			userVal != primary.username
+		{
+			return false
+		}
+		return true
 	}
 
 	/// Matches genuine discrete PostgreSQL credential variable groups in `environmentValues`
@@ -1719,23 +1773,19 @@ enum EnvFileCommentCleaner {
 		pgCredentialGroupKey: String?
 	) -> Bool {
 		guard !decodedValue.isEmpty else { return false }
-		// 1. Exact whole-value match for a converted key or long secret (>= 12 bytes)
+		// 1. If the assignment value is itself a PostgreSQL connection string,
+		//    enforce credential-group isolation strictly so an unrelated database
+		//    sharing a password (or even the same key name) is never commented out.
+		if let parsedPG = PostgresCredentialParser.parse(decodedValue) {
+			if let pgCredentialGroupKey, parsedPG.credentialGroupKey != pgCredentialGroupKey {
+				return false
+			}
+			return !parsedPG.password.isEmpty && secretValues.contains(parsedPG.password)
+		}
+		// 2. Exact whole-value match for a converted key or long secret (>= 12 bytes)
 		//    prevents short passwords like "postgres" from matching POSTGRES_USER=postgres.
 		if secretValues.contains(decodedValue) {
 			if keysAndHiddenForms[key] != nil || decodedValue.utf8.count >= 12 {
-				return true
-			}
-		}
-		// 2. Parsed PostgreSQL URL password component match (scoped to the converted
-		//    credential group when known so unrelated databases sharing a dev password stay untouched).
-		if let parsedPG = PostgresCredentialParser.parse(decodedValue),
-			!parsedPG.password.isEmpty,
-			secretValues.contains(parsedPG.password)
-		{
-			if pgCredentialGroupKey == nil
-				|| parsedPG.credentialGroupKey == pgCredentialGroupKey
-				|| keysAndHiddenForms[key] != nil
-			{
 				return true
 			}
 		}
@@ -1763,7 +1813,10 @@ enum EnvFileCommentCleaner {
 		var collected = ""
 		var lineIdx = startLineIndex
 		var remainder = trimmedStart.dropFirst()
+		var sawInterveningAssignment = false
 		while true {
+			let lineIsComment = lineIdx > startLineIndex
+				&& lines[lineIdx].trimmingCharacters(in: .whitespaces).hasPrefix("#")
 			var escaped = false
 			for ch in remainder {
 				if escaped {
@@ -1786,6 +1839,9 @@ enum EnvFileCommentCleaner {
 					continue
 				}
 				if ch == quote {
+					if sawInterveningAssignment && lineIsComment {
+						return (String(trimmedStart.dropFirst()).trimmingCharacters(in: .whitespaces), startLineIndex)
+					}
 					return (collected, lineIdx)
 				}
 				collected.append(ch)
@@ -1793,9 +1849,35 @@ enum EnvFileCommentCleaner {
 			if lineIdx + 1 >= lines.count || isSelfContainedQuotedEnvAssignmentLine(lines[lineIdx + 1], quote: quote) {
 				return (String(trimmedStart.dropFirst()).trimmingCharacters(in: .whitespaces), startLineIndex)
 			}
+			if isLikelyEnvAssignmentLine(lines[lineIdx + 1]) {
+				sawInterveningAssignment = true
+			}
 			collected.append("\n")
 			lineIdx += 1
 			remainder = lines[lineIdx][...]
+		}
+	}
+
+	private static func isLikelyEnvAssignmentLine(_ line: String) -> Bool {
+		let trimmed = line.trimmingCharacters(in: .whitespaces)
+		guard !trimmed.isEmpty, !trimmed.hasPrefix("#") else { return false }
+		let body = trimmed.hasPrefix("export ")
+			? String(trimmed.dropFirst("export ".count)).trimmingCharacters(in: .whitespaces)
+			: trimmed
+		guard let eq = body.firstIndex(of: "=") else { return false }
+		let key = body[..<eq]
+		let afterEq = body[body.index(after: eq)...]
+		guard !key.isEmpty, !afterEq.isEmpty, afterEq != "=" else { return false }
+		guard let first = key.unicodeScalars.first,
+			(first.value >= 0x41 && first.value <= 0x5A)
+				|| (first.value >= 0x61 && first.value <= 0x7A)
+				|| first.value == 0x5F
+		else { return false }
+		return key.unicodeScalars.allSatisfy { s in
+			(s.value >= 0x41 && s.value <= 0x5A)
+				|| (s.value >= 0x61 && s.value <= 0x7A)
+				|| (s.value >= 0x30 && s.value <= 0x39)
+				|| s.value == 0x5F
 		}
 	}
 

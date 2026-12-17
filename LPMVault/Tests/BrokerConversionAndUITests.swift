@@ -1250,6 +1250,207 @@ struct BrokerConversionAndUITests {
 		}
 		#expect(!FileManager.default.fileExists(atPath: exportFile.path))
 	}
+
+	@Test("bare DB password with conflicting host or user is never purged while standalone PG_PASSWORD is")
+	func bareDbPasswordWithForeignHostOrUserIsNotPurged() throws {
+		let primary = try #require(PostgresCredentialParser.parse(
+			"postgresql://postgres:sharedpw@localhost:5432/app"
+		))
+		let aliases = PostgresCredentialParser.findCredentialGroupAliasesAcrossEnvironments(
+			primaryEnvironment: "default",
+			primaryKey: "DATABASE_URL",
+			primary: primary,
+			environments: [
+				"default": [
+					"DATABASE_URL": "postgresql://postgres:sharedpw@localhost:5432/app",
+				],
+				"test": [
+					"DB_HOST": "test-db.internal",
+					"DB_USER": "postgres",
+					"DB_PASSWORD": "sharedpw",
+				],
+				"other_user": [
+					"DB_USER": "different_role",
+					"DB_PASSWORD": "sharedpw",
+				],
+				"docker": [
+					"PG_PASSWORD": "sharedpw",
+				],
+			]
+		)
+		#expect(!aliases.contains { $0.environment == "test" && $0.key == "DB_PASSWORD" })
+		#expect(!aliases.contains { $0.environment == "other_user" && $0.key == "DB_PASSWORD" })
+		let standalone = try #require(aliases.first { $0.environment == "docker" && $0.key == "PG_PASSWORD" })
+		#expect(standalone.createsBinding == false)
+	}
+
+	@Test("hiddenDisplayForm strips Rust-disallowed Unicode scalars like U+FE0F and validates through Rust FFI")
+	func hiddenDisplayFormStripsFullRustDisallowedScalarsAndValidatesThroughFFI() throws {
+		let parsed = try #require(PostgresCredentialParser.parse(
+			"postgresql://app:pw@db.example.com:5432/app?application_name=foo%EF%B8%8Fbar%C2%A0baz%E3%80%80qux"
+		))
+		let hidden = parsed.hiddenDisplayForm
+		#expect(!hidden.contains("\u{FE0F}"))
+		#expect(!hidden.contains("\u{00A0}"))
+		#expect(!hidden.contains("\u{3000}"))
+		#expect(hidden.utf8.count <= 256)
+
+		let vaultId = "0123456789abcdef0123456789abcdef"
+		let record = ProjectBindingsRecord(
+			vaultId: vaultId,
+			generation: 1,
+			projectLabel: "Sanitized Metadata",
+			bindings: [
+				ProjectBindingsRecord.BindingRecord(
+					id: "pg-sanitized",
+					generation: 1,
+					environment: "default",
+					key: "DATABASE_URL",
+					label: parsed.targetLabel,
+					hiddenForm: hidden,
+					placeholderShape: "postgresql-stand-in",
+					credentialGroup: parsed.credentialGroupKey,
+					state: .active,
+					policy: .init(),
+					spec: .postgresql(.init(
+						host: parsed.host,
+						port: parsed.port,
+						database: parsed.database,
+						user: parsed.username,
+						provider: parsed.provider,
+						mode: parsed.connectionMode,
+						urlSyntax: .uri,
+						keptParams: [:],
+						upstreamAuth: parsed.upstreamAuth,
+						requireChannelBinding: parsed.requireChannelBinding,
+						requireAuth: parsed.requireAuth,
+						plaintextLoopback: parsed.plaintextLoopback,
+						trust: parsed.trustPreset,
+						routingOptions: parsed.routingOptions
+					))
+				)
+			]
+		)
+		let validated = try BrokeredEngine.validateBindings(vaultId: vaultId, bindings: try record.encoded())
+		#expect(!validated.mirrorBytes.isEmpty)
+	}
+
+	@Test("env file comment cleaner rejects conflicting PG credential groups even with same key or long password and avoids comment-quote consumption")
+	func envFileCommentCleanerRejectsConflictingPgGroupsAndQuotedCommentsAfterUnterminatedQuotes() throws {
+		let dir = FileManager.default.temporaryDirectory.appendingPathComponent("lpm-env-cleaner-r4-\(UUID().uuidString)")
+		try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+		defer { try? FileManager.default.removeItem(at: dir) }
+
+		let longSharedPw = "twenty_byte_shared_pw_1234"
+		let envFile = dir.appendingPathComponent(".env")
+		let original = """
+		DATABASE_URL=postgresql://other:short@other.example.com:5432/other
+		OTHER_LONG_DB=postgresql://other:\(longSharedPw)@other.example.com:5432/other
+		BROKEN="\(longSharedPw)
+		KEEP=true
+		# comment with "quoted" text
+		MATCHING_DB=postgresql://app:\(longSharedPw)@primary.example.com:5432/app
+		"""
+		try original.write(to: envFile, atomically: true, encoding: .utf8)
+
+		let primary = try #require(PostgresCredentialParser.parse("postgresql://app:\(longSharedPw)@primary.example.com:5432/app"))
+		let matches = EnvFileCommentCleaner.scan(
+			projectFolder: dir,
+			keysAndHiddenForms: ["DATABASE_URL": primary.hiddenDisplayForm],
+			secretValues: ["short", longSharedPw],
+			pgCredentialGroupKey: primary.credentialGroupKey
+		)
+		// Conflicting-group DATABASE_URL and OTHER_LONG_DB must NOT match; BROKEN stays single-line so KEEP=true survives.
+		#expect(!matches.contains { $0.key == "DATABASE_URL" })
+		#expect(!matches.contains { $0.key == "OTHER_LONG_DB" })
+		#expect(matches.contains { $0.key == "MATCHING_DB" })
+		if let broken = matches.first(where: { $0.key == "BROKEN" }) {
+			#expect(broken.lineNumber == 3 && broken.endLineNumber == 3)
+		}
+		_ = try EnvFileCommentCleaner.apply(matches)
+		let updated = try String(contentsOf: envFile, encoding: .utf8)
+		#expect(updated.contains("KEEP=true"))
+		#expect(updated.contains("DATABASE_URL=postgresql://other:short@other.example.com:5432/other"))
+		#expect(updated.contains("OTHER_LONG_DB=postgresql://other:\(longSharedPw)@other.example.com:5432/other"))
+	}
+
+	@Test("exportEnvironment enforces schema-secret rules even when keyDescriptions are unverified and catches mixed stray percent with lowercase escapes")
+	@MainActor
+	func exportEnvironmentEnforcesSchemaSecretsAndMixedStrayPercentLowercaseEscapes() async throws {
+		let dir = FileManager.default.temporaryDirectory.appendingPathComponent("lpm-export-schema-\(UUID().uuidString)")
+		try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+		defer { try? FileManager.default.removeItem(at: dir) }
+
+		let vaultId = "proj-schema-export"
+		let lpmJson = """
+		{
+		  "vault": "\(vaultId)",
+		  "envSchema": {
+		    "vars": {
+		      "EXPLICIT_PUBLIC_SCHEMA_SECRET": { "secret": true }
+		    }
+		  }
+		}
+		"""
+		try lpmJson.write(to: dir.appendingPathComponent("lpm.json"), atomically: true, encoding: .utf8)
+
+		let defaults = try isolatedDefaults()
+		let service = KeychainService(
+			testingService: "dev.lpm.vault.schema-export.\(UUID().uuidString)",
+			backend: InMemoryKeychainBackend(),
+			brokerBackend: TestBrokerKeychainBackend()
+		)
+		let project = VaultProject(
+			id: vaultId,
+			name: "Schema Export App",
+			path: dir.path,
+			environments: [
+				"default": [
+					"EXPLICIT_PUBLIC_SCHEMA_SECRET": "must-stay-hidden-by-schema",
+					"NEXT_PUBLIC_MIXED_LOWER": "100% ready: prod%2fsecret",
+					"NEXT_PUBLIC_STRAY_PCT": "postgres://u:my-pass_word%401@h/db?note=100%",
+					"NEXT_PUBLIC_SAFE": "clean-value",
+				],
+				"production": [
+					"PROD_SLASH": "prod/secret",
+					"PROD_AT": "my-pass_word@1",
+				],
+			]
+		)
+		_ = service.applyVaultTransaction(
+			project: .create(project, source: VaultHistorySource(.createEnvironment)),
+			data: []
+		)
+		let store = VaultStore(
+			keychainService: service,
+			biometricService: MockBiometricService(),
+			apiService: MockAPIService(),
+			preferences: defaults,
+			settings: VaultSettings(defaults: defaults)
+		)
+		store.isUnlocked = true
+		store.projects = [project]
+		store.selectedProjectId = project.id
+		store.selectedEnvironment = "default"
+		// Deliberately leave keyDescriptions unloaded/unverified to verify export reads lpm.json itself.
+		#expect(store.keyDescriptions[project.id] == nil)
+
+		_ = await store.setProjectHidingEnabled(true, for: project)
+		_ = await store.setKeysPublic(["EXPLICIT_PUBLIC_SCHEMA_SECRET"], in: "default", for: project)
+
+		let exportFile = dir.appendingPathComponent(".env.out")
+		_ = try await store.exportEnvironment(
+			projectId: project.id,
+			environment: "default",
+			to: exportFile,
+			includeHiddenValues: false
+		)
+		let exported = try String(contentsOf: exportFile, encoding: .utf8)
+		#expect(exported.contains("NEXT_PUBLIC_SAFE=") && exported.contains("clean-value"))
+		#expect(!exported.contains("EXPLICIT_PUBLIC_SCHEMA_SECRET"))
+		#expect(!exported.contains("NEXT_PUBLIC_MIXED_LOWER"))
+		#expect(!exported.contains("NEXT_PUBLIC_STRAY_PCT"))
+	}
 }
 
 extension SheetInteractionTests {

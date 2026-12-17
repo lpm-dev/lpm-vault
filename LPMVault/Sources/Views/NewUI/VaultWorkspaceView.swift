@@ -291,7 +291,7 @@ struct VaultWorkspaceView: View {
 			if obscured { dismissNativeDialogsForPrivacy() }
 		}
 		.onReceive(NotificationCenter.default.publisher(for: NSApplication.didResignActiveNotification)) { _ in
-			if let project, store.isProjectProtected(project.id) {
+			if let project, store.isProjectProtected(project.id) || store.protectionLoadStates[project.id] == .failed {
 				revealedKeys.removeAll()
 				store.valueAccess.hideRevealed()
 			}
