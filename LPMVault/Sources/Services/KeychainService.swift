@@ -557,6 +557,24 @@ protocol KeychainServiceProtocol: Sendable {
 	func insertAppItem(_ store: AppKeychainStore, account: String, data: Data) -> Result<Bool, KeychainError>
 	func deleteAppItem(_ store: AppKeychainStore, account: String) -> Result<Void, KeychainError>
 	func appItemAccounts(_ store: AppKeychainStore) -> Result<[String], KeychainError>
+
+	// Secret hiding (`protected` v1) and Level-3 brokered credentials.
+	func enableProtectionResult(vaultId: String, record: ProtectionRecord, home: LPMHome) -> Result<ProtectionRecord, KeychainError>
+	func disableProtectionResult(vaultId: String) -> Result<Void, KeychainError>
+	func protectionRecordResult(vaultId: String) -> Result<ProtectionRecord?, KeychainError>
+	func brokerBindingsResult(vaultId: String) -> Result<ProjectBindingsRecord?, KeychainError>
+	func hasBrokeredBindingsResult(vaultId: String) -> Result<Bool, KeychainError>
+	func convertToBrokeredResult(_ request: VaultBrokerConversionRequest) -> Result<VaultBrokerConversionResult, KeychainError>
+	func removeBrokeredBindingResult(vaultId: String, bindingId: String) -> Result<Void, KeychainError>
+	func backupBrokerCredentialsResult(vaultIds: [String]) -> Result<[BackupKeys.BrokerCredential], KeychainError>
+	func restoreProtectedProjectResult(
+		vaultId: String,
+		incomingRawEnvironments: [String: [String: String]],
+		payload: VaultProtectedRestorePayload,
+		isNewProject: Bool,
+		writeValues: () -> VaultRestoreWriteResult
+	) -> VaultRestoreWriteResult
+	func writePairingAllowanceResult(code: String, principal: String, origin: String, expiresAt: UInt64) -> Result<Void, KeychainError>
 }
 
 /// What one listing says about a set of projects.
@@ -596,10 +614,41 @@ struct CompanionMaintenance: Equatable, Sendable {
 	let orphanDeletions: Int
 	/// Records whose approval was changed to match their values item's.
 	let accessFixes: Int
+	/// Projects whose shared `protected` marker or `protection` record was
+	/// restored from the broker group's authoritative copy after unlock.
+	var restoredProtectionProjects: [String] = []
 }
 
 extension KeychainServiceProtocol {
 	func setAuthenticationContext(_ context: LAContext?) {}
+	func enableProtectionResult(vaultId: String, record: ProtectionRecord, home: LPMHome) -> Result<ProtectionRecord, KeychainError> {
+		.failure(.unexpectedStatus(errSecUnimplemented))
+	}
+	func disableProtectionResult(vaultId: String) -> Result<Void, KeychainError> {
+		.failure(.unexpectedStatus(errSecUnimplemented))
+	}
+	func protectionRecordResult(vaultId: String) -> Result<ProtectionRecord?, KeychainError> { .success(nil) }
+	func brokerBindingsResult(vaultId: String) -> Result<ProjectBindingsRecord?, KeychainError> { .success(nil) }
+	func hasBrokeredBindingsResult(vaultId: String) -> Result<Bool, KeychainError> { .success(false) }
+	func convertToBrokeredResult(_ request: VaultBrokerConversionRequest) -> Result<VaultBrokerConversionResult, KeychainError> {
+		.failure(.unexpectedStatus(errSecUnimplemented))
+	}
+	func removeBrokeredBindingResult(vaultId: String, bindingId: String) -> Result<Void, KeychainError> {
+		.failure(.unexpectedStatus(errSecUnimplemented))
+	}
+	func backupBrokerCredentialsResult(vaultIds: [String]) -> Result<[BackupKeys.BrokerCredential], KeychainError> { .success([]) }
+	func restoreProtectedProjectResult(
+		vaultId: String,
+		incomingRawEnvironments: [String: [String: String]],
+		payload: VaultProtectedRestorePayload,
+		isNewProject: Bool,
+		writeValues: () -> VaultRestoreWriteResult
+	) -> VaultRestoreWriteResult {
+		writeValues()
+	}
+	func writePairingAllowanceResult(code: String, principal: String, origin: String, expiresAt: UInt64) -> Result<Void, KeychainError> {
+		.failure(.unexpectedStatus(errSecUnimplemented))
+	}
 	func cliAccessResults(vaultIds: [String]) -> Result<[String: VaultCliAccess], KeychainError> {
 		var values = [String: VaultCliAccess](minimumCapacity: vaultIds.count)
 		for id in vaultIds {
@@ -653,6 +702,12 @@ struct VaultBackupProject: Equatable, Sendable {
 	let listing: Listing?
 	let environments: [String: [String: String]]
 	let cliAccess: VaultCliAccess
+	/// Project protection record carried by format v2 backups, if hiding is on.
+	var protection: ProtectionRecord? = nil
+	/// Project Level-3 bindings carried by format v2 backups, if any.
+	var brokerBindings: ProjectBindingsRecord? = nil
+	/// True when the project's marker claims `protected` but its policy couldn't be verified.
+	var protectionStateUnknown: Bool = false
 }
 
 enum VaultRestoreWriteResult: Equatable, Sendable {
@@ -715,6 +770,8 @@ enum KeychainError: LocalizedError, CustomStringConvertible, Equatable, Sendable
 	/// Local history refused, with the engine's code, such as
 	/// `history.changed_since_review`, and what it said.
 	case history(code: String, message: String)
+	/// Secret protection or brokered credential engine refused, with its code and message.
+	case brokered(code: String, message: String)
 
 	var description: String {
 		switch self {
@@ -749,6 +806,8 @@ enum KeychainError: LocalizedError, CustomStringConvertible, Equatable, Sendable
 			return "This env project’s CLI approval settings contradict each other. Choose its CLI approval again to set them."
 		case .history(_, let message):
 			return message
+		case .brokered(_, let message):
+			return message
 		}
 	}
 
@@ -769,6 +828,8 @@ enum KeychainStoreError: Error, LocalizedError, Equatable, Sendable {
 	case keychainUnavailable
 	/// An item's approval attributes contradict each other.
 	case contradictoryApproval
+	/// Secret protection or brokered credential engine refused.
+	case brokered(code: String, message: String)
 
 	var errorDescription: String? {
 		switch self {
@@ -794,6 +855,8 @@ enum KeychainStoreError: Error, LocalizedError, Equatable, Sendable {
 			"The Keychain is unavailable, so env approval couldn’t be confirmed. Retry once your Mac is unlocked."
 		case .contradictoryApproval:
 			"An env project’s CLI approval settings contradict each other."
+		case .brokered(_, let message):
+			message
 		}
 	}
 
@@ -1836,6 +1899,7 @@ final class SharedKeychainStore: @unchecked Sendable {
 
 	private let service: String
 	private let backend: any KeychainStoreBackend
+	let brokerStore: BrokerKeychainStore?
 	private let performanceCounters: VaultKeychainPerformanceCounters?
 	private let resumeNotices = CompanionResumeNotices()
 	private let probeMemory = KeychainProbeMemory()
@@ -1853,10 +1917,12 @@ final class SharedKeychainStore: @unchecked Sendable {
 	init(
 		service: String,
 		backend: any KeychainStoreBackend = SecurityKeychainStoreBackend(),
+		brokerStore: BrokerKeychainStore? = nil,
 		performanceCounters: VaultKeychainPerformanceCounters? = nil
 	) {
 		self.service = service
 		self.backend = backend
+		self.brokerStore = brokerStore
 		self.performanceCounters = performanceCounters
 	}
 
@@ -2029,7 +2095,7 @@ final class SharedKeychainStore: @unchecked Sendable {
 		}
 	}
 
-	private func ensureRecoveredUnlocked() throws {
+	func ensureRecoveredUnlocked() throws {
 		guard !VaultKeychainTransactionLock.hasRecovered(self) else { return }
 		_ = try recoverVaultTransactionUnlocked()
 		VaultKeychainTransactionLock.markRecovered(self)
@@ -2241,7 +2307,7 @@ final class SharedKeychainStore: @unchecked Sendable {
 	/// Writes `account` and reads it back. `access`, when given, is the
 	/// approval it takes; otherwise a values item and its stage copy each
 	/// other's, from `accessSource`.
-	private func writeVerifiedUnlocked(
+	func writeVerifiedUnlocked(
 		account: String,
 		data: Data,
 		accessSource: String? = nil,
@@ -2575,6 +2641,11 @@ final class SharedKeychainStore: @unchecked Sendable {
 
 	func setAuthenticationContext(_ context: LAContext?) {
 		backend.setAuthenticationContext(context)
+		brokerStore?.setAuthenticationContext(context)
+	}
+
+	func readUnlocked(account: String) throws -> Data? {
+		try backend.read(service: service, account: account)
 	}
 
 	/// Runs `body` holding the transaction lock, with reads macOS can't ask
@@ -2789,6 +2860,7 @@ final class SharedKeychainStore: @unchecked Sendable {
 					inventory: try projectNamesUnlocked(vaultId), ownOperations: mutations.count)
 			}
 			try executeCompanionPlanUnlocked(plan, vaultId: vaultId, first: mutations)
+			try brokerStore?.deleteAllProjectRecords(vaultId: vaultId)
 		}
 	}
 
@@ -2836,25 +2908,31 @@ final class SharedKeychainStore: @unchecked Sendable {
 				}
 				budget -= try executeCompanionPlanUnlocked(plan, vaultId: vaultId, limit: budget)
 			}
+			if budget > 0 {
+				budget -= try collectBrokerOrphansUnlocked(limit: budget)
+			}
 			return limit - budget
 		}
 	}
 
-	/// Changes `vaultId`'s CLI approval with its companion records' in the
-	/// order that leaves, after a crash, at most the values item automatic
-	/// with a record still protected: turning approval on protects the
-	/// records first, and turning it off unprotects the values first.
+	/// Changes `vaultId`'s CLI approval with its companion records' and its
+	/// broker-group `credentials:<b64url>` item's in the crash-safe order that
+	/// leaves, after a crash, at most the values item automatic with a record
+	/// still protected: turning approval on protects the broker credentials and
+	/// companion records first, and turning it off unprotects the values first.
 	func setProjectCliAccess(vaultId: String, access: VaultCliAccess) throws -> VaultCliAccess {
 		try VaultKeychainTransactionLock.withLock {
 			try ensureRecoveredUnlocked()
 			try authorizeCompanion(vaultId: vaultId, .maintenance)
 			let records = try projectNamesUnlocked(vaultId).filter(followsValuesUnlocked)
 			if access == .requireApproval {
+				_ = try brokerStore?.setCredentialsCliAccess(vaultId: vaultId, access: access)
 				for record in records { try setCliAccessNotedUnlocked(record, access) }
 			}
 			let saved = try setCliAccessNotedUnlocked(vaultId, access)
 			if access == .automatic {
 				for record in records { try setCliAccessNotedUnlocked(record, access) }
+				_ = try brokerStore?.setCredentialsCliAccess(vaultId: vaultId, access: access)
 			}
 			// History's key follows at once: one made while approval was off is
 			// rotated, and a lowered approval is recorded. Every history
@@ -2879,6 +2957,10 @@ final class SharedKeychainStore: @unchecked Sendable {
 	/// the project's approval again. Returns how many records it changed.
 	@discardableResult
 	func reconcileCompanionAccess() throws -> Int {
+		try reconcileCompanionAndBrokerAccess().accessFixes
+	}
+
+	func reconcileCompanionAndBrokerAccess() throws -> (accessFixes: Int, restoredProtectionProjects: [String]) {
 		try VaultKeychainTransactionLock.withLock {
 			scope.listsVersions = true
 			try ensureRecoveredUnlocked()
@@ -2908,8 +2990,10 @@ final class SharedKeychainStore: @unchecked Sendable {
 					changed += 1
 				}
 			}
+			let brokerResult = try reconcileBrokerAndProtectionUnlocked()
+			changed += brokerResult.accessFixes
 			probeMemory.forget(allBut: listing)
-			return changed
+			return (changed, brokerResult.restoredProjects)
 		}
 	}
 
@@ -2919,7 +3003,7 @@ final class SharedKeychainStore: @unchecked Sendable {
 	/// remembers nothing. The version is read before the probe, so an item
 	/// another process changes in between is probed again once a later lock
 	/// scope lists it.
-	private func probeRememberedUnlocked(_ account: String, of vaultId: String) throws -> KeychainProbeOutcome {
+	func probeRememberedUnlocked(_ account: String, of vaultId: String) throws -> KeychainProbeOutcome {
 		let version = scope.versions[account]
 		if let version, let outcome = probeMemory.outcome(of: account, at: version) { return outcome }
 		let openAccounts = [VaultKeychainRecordContract.projectIndexMarkerAccount, try markerAccountName(vaultId)]
@@ -2935,7 +3019,7 @@ final class SharedKeychainStore: @unchecked Sendable {
 
 	/// This scope's names-only listing, taken once and kept current by the
 	/// scope's own changes.
-	private func listingUnlocked() throws -> [String: Result<VaultCliAccess, KeychainStoreError>] {
+	func listingUnlocked() throws -> [String: Result<VaultCliAccess, KeychainStoreError>] {
 		let scope = self.scope
 		if let listing = scope.listing { return listing }
 		let listing = try backend.listing(service: service, versions: scope.listsVersions)
@@ -2958,7 +3042,7 @@ final class SharedKeychainStore: @unchecked Sendable {
 
 	/// `vaultId`'s companion and staged records and its marker, by name, as
 	/// the engine's inventories take them.
-	private func projectNamesUnlocked(_ vaultId: String) throws -> [String] {
+	func projectNamesUnlocked(_ vaultId: String) throws -> [String] {
 		try companionNamesUnlocked()[vaultId]?.sorted() ?? []
 	}
 
@@ -2986,7 +3070,7 @@ final class SharedKeychainStore: @unchecked Sendable {
 		return account.role != .marker && account.access == .followsValues
 	}
 
-	private func markerAccountName(_ vaultId: String) throws -> String {
+	func markerAccountName(_ vaultId: String) throws -> String {
 		let scope = self.scope
 		if let account = scope.markerAccounts[vaultId] { return account }
 		performanceCounters?.recordMarkerAccountName()
@@ -2997,7 +3081,7 @@ final class SharedKeychainStore: @unchecked Sendable {
 
 	/// `vaultId`'s marker bytes as this scope knows them, read at most once;
 	/// a listing in this scope settles its absence without a read.
-	private func markerUnlocked(_ vaultId: String) throws -> Data? {
+	func markerUnlocked(_ vaultId: String) throws -> Data? {
 		let scope = self.scope
 		if let known = scope.markers[vaultId] { return known }
 		let account = try markerAccountName(vaultId)
@@ -3107,7 +3191,7 @@ final class SharedKeychainStore: @unchecked Sendable {
 	/// the deletions made past `limit`. Returns how many records it deleted,
 	/// the marker included.
 	@discardableResult
-	private func executeCompanionPlanUnlocked(
+	func executeCompanionPlanUnlocked(
 		_ plan: CompanionEngine.Plan,
 		vaultId: String,
 		first: [VaultKeychainMutation] = [],
@@ -3252,7 +3336,7 @@ final class SharedKeychainStore: @unchecked Sendable {
 		return access
 	}
 
-	private func verifiedValuesAccessUnlocked(vaultId: String) throws -> VaultCliAccess {
+	func verifiedValuesAccessUnlocked(vaultId: String) throws -> VaultCliAccess {
 		let openAccounts = [VaultKeychainRecordContract.projectIndexMarkerAccount, try markerAccountName(vaultId)]
 		switch backend.probe(service: service, account: vaultId, openAccounts: openAccounts) {
 		case .automatic:
@@ -3323,7 +3407,7 @@ final class SharedKeychainStore: @unchecked Sendable {
 	}
 
 	@discardableResult
-	private func setCliAccessNotedUnlocked(_ account: String, _ access: VaultCliAccess) throws -> VaultCliAccess {
+	func setCliAccessNotedUnlocked(_ account: String, _ access: VaultCliAccess) throws -> VaultCliAccess {
 		forgetVersionUnlocked(account)
 		let saved = try backend.setCliAccess(service: service, account: account, access: access)
 		noteUnlocked(account, .access(saved))
@@ -3331,7 +3415,7 @@ final class SharedKeychainStore: @unchecked Sendable {
 	}
 
 	/// Runs `body`, an engine call, reporting a failure as the engine's.
-	private func engine<T>(_ body: () throws -> T) throws -> T {
+	func engine<T>(_ body: () throws -> T) throws -> T {
 		do { return try body() } catch let failure as CompanionEngine.Failure {
 			throw KeychainStoreError.companion(.engine(failure.message))
 		}
@@ -3752,7 +3836,11 @@ final class KeychainService: KeychainServiceProtocol, @unchecked Sendable {
 	private let appItemBackends: [AppKeychainStore: any AppKeychainItemBackend]
 
 	init() {
-		self.store = SharedKeychainStore(service: LPMHome.current.service(VaultConstants.keychainService))
+		let brokerBackend = BrokerKeychainBackend(service: LPMHome.current.service(VaultConstants.brokerKeychainService))
+		self.store = SharedKeychainStore(
+			service: LPMHome.current.service(VaultConstants.keychainService),
+			brokerStore: BrokerKeychainStore(backend: brokerBackend)
+		)
 		self.folderLinks = KeychainCLIFolderLinks(home: .current)
 		self.appItemBackends = Dictionary(uniqueKeysWithValues: AppKeychainStore.allCases.map {
 			($0, AppKeychainBackend(service: $0.service(in: .current)))
@@ -3766,6 +3854,7 @@ final class KeychainService: KeychainServiceProtocol, @unchecked Sendable {
 	init(
 		testingService: String,
 		backend: any KeychainStoreBackend = SecurityKeychainStoreBackend(),
+		brokerBackend: (any BrokerKeychainItemBackend)? = nil,
 		appItemBackends: [AppKeychainStore: any AppKeychainItemBackend] = [:],
 		folderLinks: any CLIFolderLinkStoring = MemoryCLIFolderLinks(),
 		performanceCounters: VaultKeychainPerformanceCounters? = nil
@@ -3773,6 +3862,7 @@ final class KeychainService: KeychainServiceProtocol, @unchecked Sendable {
 		self.store = SharedKeychainStore(
 			service: testingService,
 			backend: backend,
+			brokerStore: brokerBackend.map(BrokerKeychainStore.init(backend:)),
 			performanceCounters: performanceCounters
 		)
 		self.folderLinks = folderLinks
@@ -4026,9 +4116,12 @@ final class KeychainService: KeychainServiceProtocol, @unchecked Sendable {
 	func maintainCompanionStorage() -> Result<CompanionMaintenance, KeychainError> {
 		do {
 			return .success(try VaultKeychainTransactionLock.withLock {
-				CompanionMaintenance(
-					orphanDeletions: try store.collectCompanionOrphans(),
-					accessFixes: try store.reconcileCompanionAccess()
+				let orphans = try store.collectCompanionOrphans()
+				let reconciled = try store.reconcileCompanionAndBrokerAccess()
+				return CompanionMaintenance(
+					orphanDeletions: orphans,
+					accessFixes: reconciled.accessFixes,
+					restoredProtectionProjects: reconciled.restoredProtectionProjects
 				)
 			})
 		} catch let error as KeychainStoreError {
@@ -4284,6 +4377,143 @@ final class KeychainService: KeychainServiceProtocol, @unchecked Sendable {
 		appItems(store) { try $0.accounts() }
 	}
 
+	func enableProtectionResult(vaultId: String, record: ProtectionRecord, home: LPMHome) -> Result<ProtectionRecord, KeychainError> {
+		do { return .success(try store.enableProtection(vaultId: vaultId, record: record, home: home)) }
+		catch let error as KeychainStoreError { return .failure(keychainError(from: error)) }
+		catch { return .failure(.unexpectedStatus(errSecInternalComponent)) }
+	}
+
+	func disableProtectionResult(vaultId: String) -> Result<Void, KeychainError> {
+		do { return .success(try store.disableProtection(vaultId: vaultId)) }
+		catch let error as KeychainStoreError { return .failure(keychainError(from: error)) }
+		catch { return .failure(.unexpectedStatus(errSecInternalComponent)) }
+	}
+
+	func protectionRecordResult(vaultId: String) -> Result<ProtectionRecord?, KeychainError> {
+		guard EnvValidation.isSafeVaultId(vaultId) else { return .failure(.accessDenied) }
+		do {
+			return .success(try VaultKeychainTransactionLock.withLock {
+				try store.ensureRecoveredUnlocked()
+				return try store.readSharedProtectionUnlocked(vaultId: vaultId) ?? store.brokerStore?.readProtection(vaultId: vaultId)
+			})
+		} catch let error as KeychainStoreError { return .failure(keychainError(from: error)) }
+		catch { return .failure(.unexpectedStatus(errSecInternalComponent)) }
+	}
+
+	func brokerBindingsResult(vaultId: String) -> Result<ProjectBindingsRecord?, KeychainError> {
+		guard EnvValidation.isSafeVaultId(vaultId) else { return .failure(.accessDenied) }
+		do {
+			return .success(try VaultKeychainTransactionLock.withLock {
+				try store.ensureRecoveredUnlocked()
+				return try store.brokerStore?.readBindings(vaultId: vaultId)?.record
+			})
+		} catch let error as KeychainStoreError { return .failure(keychainError(from: error)) }
+		catch let error as BrokeredEngine.Failure { return .failure(.brokered(code: error.code, message: error.message)) }
+		catch { return .failure(.unexpectedStatus(errSecInternalComponent)) }
+	}
+
+	func hasBrokeredBindingsResult(vaultId: String) -> Result<Bool, KeychainError> {
+		guard EnvValidation.isSafeVaultId(vaultId) else { return .failure(.accessDenied) }
+		do {
+			return .success(try VaultKeychainTransactionLock.withLock {
+				try store.ensureRecoveredUnlocked()
+				if let bindings = try store.brokerStore?.readBindings(vaultId: vaultId), !bindings.record.bindings.isEmpty {
+					return true
+				}
+				if let marker = try store.markerUnlocked(vaultId),
+					let parsed = try? LPMConfigJSON(parsing: marker, rejectDuplicateKeys: true),
+					case .object(let features)? = parsed["features"],
+					features.contains(where: { $0.key == ProtectionMarkerPlanner.brokeredFeatureName })
+				{
+					return true
+				}
+				return false
+			})
+		} catch let error as KeychainStoreError { return .failure(keychainError(from: error)) }
+		catch let error as BrokeredEngine.Failure { return .failure(.brokered(code: error.code, message: error.message)) }
+		catch { return .failure(.unexpectedStatus(errSecInternalComponent)) }
+	}
+
+	func convertToBrokeredResult(_ request: VaultBrokerConversionRequest) -> Result<VaultBrokerConversionResult, KeychainError> {
+		do {
+			let hasCloudSync: Bool = try VaultKeychainTransactionLock.withLock {
+				let syncAccount = VaultKeychainRecordContract.syncMetadataRecordPrefix + request.vaultId
+				guard let data = try store.readUnlocked(account: syncAccount) else { return false }
+				struct SyncEnvelope: Decodable { let metadata: SyncMetadata }
+				// Fail closed if a sync metadata record exists and cannot be decoded.
+				guard let decoded = try? JSONDecoder().decode(SyncEnvelope.self, from: data) else { return true }
+				return decoded.metadata.binding != nil
+			}
+			return .success(try store.convertToBrokered(request, hasCloudSync: hasCloudSync))
+		} catch let error as KeychainStoreError { return .failure(keychainError(from: error)) }
+		catch { return .failure(.unexpectedStatus(errSecInternalComponent)) }
+	}
+
+	func removeBrokeredBindingResult(vaultId: String, bindingId: String) -> Result<Void, KeychainError> {
+		do { return .success(try store.removeBrokeredBinding(vaultId: vaultId, bindingId: bindingId)) }
+		catch let error as KeychainStoreError { return .failure(keychainError(from: error)) }
+		catch { return .failure(.unexpectedStatus(errSecInternalComponent)) }
+	}
+
+	func backupBrokerCredentialsResult(vaultIds: [String]) -> Result<[BackupKeys.BrokerCredential], KeychainError> {
+		guard let brokerStore = store.brokerStore else { return .success([]) }
+		do {
+			return .success(try VaultKeychainTransactionLock.withLock {
+				try store.ensureRecoveredUnlocked()
+				var collected: [BackupKeys.BrokerCredential] = []
+				for vaultId in vaultIds.sorted() where EnvValidation.isSafeVaultId(vaultId) {
+					guard let bindings = try brokerStore.readBindings(vaultId: vaultId),
+						!bindings.record.bindings.isEmpty
+					else { continue }
+					guard let creds = try brokerStore.readCredentials(vaultId: vaultId) else {
+						throw KeychainStoreError.brokered(
+							code: "brokered.invalid_credentials",
+							message: "Broker credentials for \(vaultId) are missing."
+						)
+					}
+					_ = try BrokeredEngine.validateCredentials(vaultId: vaultId, bindings: bindings.raw, credentials: creds)
+					let entries = try BrokeredEngine.extractBase64Credentials(from: creds)
+					for entry in entries {
+						collected.append(.init(vaultId: vaultId, bindingId: entry.bindingId, credential: entry.base64))
+					}
+				}
+				return collected
+			})
+		} catch let error as KeychainStoreError { return .failure(keychainError(from: error)) }
+		catch let error as BrokeredEngine.Failure { return .failure(.brokered(code: error.code, message: error.message)) }
+		catch { return .failure(.unexpectedStatus(errSecInternalComponent)) }
+	}
+
+	func restoreProtectedProjectResult(
+		vaultId: String,
+		incomingRawEnvironments: [String: [String: String]],
+		payload: VaultProtectedRestorePayload,
+		isNewProject: Bool,
+		writeValues: () -> VaultRestoreWriteResult
+	) -> VaultRestoreWriteResult {
+		do {
+			return try store.executeFourStageProtectedRestore(
+				vaultId: vaultId,
+				incomingRawEnvironments: incomingRawEnvironments,
+				payload: payload,
+				isNewProject: isNewProject,
+				writeValues: writeValues
+			)
+		} catch let error as KeychainStoreError {
+			return .failure(keychainError(from: error))
+		} catch {
+			return .failure(.unexpectedStatus(errSecInternalComponent))
+		}
+	}
+
+	func writePairingAllowanceResult(code: String, principal: String, origin: String, expiresAt: UInt64) -> Result<Void, KeychainError> {
+		do {
+			try store.writePairingAllowance(code: code, principal: principal, origin: origin, expiresAt: expiresAt)
+			return .success(())
+		} catch let error as KeychainStoreError { return .failure(keychainError(from: error)) }
+		catch { return .failure(.unexpectedStatus(errSecInternalComponent)) }
+	}
+
 	private func appItems<T>(
 		_ store: AppKeychainStore,
 		_ operation: (any AppKeychainItemBackend) throws -> T
@@ -4339,11 +4569,25 @@ final class KeychainService: KeychainServiceProtocol, @unchecked Sendable {
 					guard let data, case .success(let cliAccess)? = listing[vaultId] else {
 						throw KeychainStoreError.status(operation: "read vault data", code: errSecItemNotFound)
 					}
+					let sharedProtection = try? store.readSharedProtectionUnlocked(vaultId: vaultId)
+					let brokerProtection = try? store.brokerStore?.readProtection(vaultId: vaultId)
+					let effectiveProtection = sharedProtection ?? brokerProtection
+					let markerHasProtected: Bool = {
+						guard let marker = try? store.markerUnlocked(vaultId),
+							let parsed = try? LPMConfigJSON(parsing: marker, rejectDuplicateKeys: true),
+							case .object(let features)? = parsed["features"]
+						else { return false }
+						return features.contains { $0.key == ProtectionMarkerPlanner.featureName }
+					}()
+					let brokerBindings = try? store.brokerStore?.readBindings(vaultId: vaultId)?.record
 					return VaultBackupProject(
 						vaultId: vaultId,
 						listing: listed[vaultId].map { VaultBackupProject.Listing(name: $0.name, folder: $0.path) },
 						environments: try Self.decodeEnvironments(data),
-						cliAccess: cliAccess
+						cliAccess: cliAccess,
+						protection: effectiveProtection,
+						brokerBindings: brokerBindings,
+						protectionStateUnknown: markerHasProtected && effectiveProtection == nil
 					)
 				}
 				return VaultBackupInventory(projects: projects, unusableItems: vaultIds.count - usable.count, companion: companion)
@@ -4409,10 +4653,14 @@ final class KeychainService: KeychainServiceProtocol, @unchecked Sendable {
 			}
 			readable.append(vaultId)
 			// Every backup leaves local history out, which the export sheet
-			// says once, so it alone doesn't name a project.
-			let carried = assessment.features.filter { !CompanionEngine.localHistoryFeatures.contains($0.name) }
+			// says once, so it alone doesn't name a project. Format v2 carries
+			// `protected` and `brokered` directly.
+			let uncarried = assessment.features.filter {
+				!CompanionEngine.localHistoryFeatures.contains($0.name)
+					&& !CompanionEngine.carriedBackupFeatures.contains($0.name)
+			}
 			let records = projectNames.count - (assessment.marker == .absent ? 0 : 1)
-			if !carried.isEmpty || (assessment.features.isEmpty && records > 0) { notes.withNewerData.insert(vaultId) }
+			if !uncarried.isEmpty || (assessment.features.isEmpty && records > 0) { notes.withNewerData.insert(vaultId) }
 		}
 		return (readable, notes)
 	}
@@ -4553,6 +4801,7 @@ final class KeychainService: KeychainServiceProtocol, @unchecked Sendable {
 
 	private func keychainError(from error: KeychainStoreError) -> KeychainError {
 		if case .companion(let refusal) = error { return .companion(refusal) }
+		if case .brokered(let code, let message) = error { return .brokered(code: code, message: message) }
 		if error == .keychainUnavailable { return .keychainUnavailable }
 		if error == .contradictoryApproval { return .contradictoryApproval }
 		if error == .projectDiscoveryCapacity { return .projectDiscoveryCapacity }

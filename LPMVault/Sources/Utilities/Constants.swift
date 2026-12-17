@@ -7,6 +7,22 @@ enum VaultConstants {
 	/// Team-ID-scoped Data Protection Keychain group shared with the signed CLI.
 	static let keychainAccessGroup = "823S8YKMRW.dev.lpm.vault.shared"
 
+	/// Team-ID-scoped Data Protection Keychain group shared with LPM Vault Agent only
+	/// (never readable by the CLI or the sandboxed Relay).
+	static let brokerKeychainAccessGroup = "823S8YKMRW.dev.lpm.vault.broker"
+
+	/// Keychain service for broker bindings, credentials, authoritative protection
+	/// copies, and session log inside `brokerKeychainAccessGroup`.
+	static let brokerKeychainService = "dev.lpm.vault.broker"
+
+	/// Mac-level open account in `keychainService` holding the 32-byte task-cache
+	/// HMAC key for hidden-value fingerprints.
+	static let cacheHmacKeychainAccount = "__lpm_cache_hmac__"
+
+	/// Open account in `keychainService` written by LPM Vault after Touch ID for
+	/// short-lived browser pairing allowances read by the CLI.
+	static let pairingAllowanceKeychainAccount = "__lpm_pairing_allowance__"
+
 	/// Keychain service for CLI auth tokens
 	static let cliAuthService = "lpm-cli"
 

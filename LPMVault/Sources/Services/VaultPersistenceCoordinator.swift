@@ -43,6 +43,8 @@ struct VaultBackupSnapshot: Sendable {
 	let inventory: VaultBackupInventory
 	let syncMetadata: [String: SyncMetadata]
 	let orgAssociations: [String: String]
+	/// Format v2 Level-3 broker credentials kept in zeroed `SecretBytes`.
+	var brokerCredentials: [BackupKeys.BrokerCredential] = []
 }
 
 /// What restoring one project from a backup writes.
@@ -349,49 +351,119 @@ actor VaultPersistenceCoordinator {
 			case .success(let value): metadata = value
 			case .failure(let error): return .failure(error)
 			}
+			let brokerCredentials: [BackupKeys.BrokerCredential]
+			switch service.backupBrokerCredentialsResult(vaultIds: inventory.projects.map(\.vaultId)) {
+			case .success(let value): brokerCredentials = value
+			case .failure(let error): return .failure(error)
+			}
 			switch loadOrgAssociationsResult() {
 			case .success(let associations):
-				return .success(VaultBackupSnapshot(inventory: inventory, syncMetadata: metadata, orgAssociations: associations))
+				return .success(VaultBackupSnapshot(
+					inventory: inventory,
+					syncMetadata: metadata,
+					orgAssociations: associations,
+					brokerCredentials: brokerCredentials
+				))
 			case .failure(let error):
 				return .failure(error)
 			}
 		}.flatMap { $0 }
 	}
 
-	/// Restores one project from a backup. A merge into a synced project marks
-	/// it changed, so its next sync pushes what the backup brought.
-	func restoreProject(_ action: VaultRestoreAction) -> VaultRestoreWriteResult {
-		switch service.withKeychainTransaction({ restoreProjectUnlocked(action) }) {
+	/// Restores one project from a backup, enforcing `lpm_env_backup_plan_restore`
+	/// and the mandatory four-stage restore order when protection or brokered
+	/// items are present (on the backup or locally).
+	func restoreProject(
+		_ action: VaultRestoreAction,
+		protectedRestore: VaultProtectedRestorePayload? = nil
+	) -> VaultRestoreWriteResult {
+		switch service.withKeychainTransaction({ restoreProjectUnlocked(action, protectedRestore: protectedRestore) }) {
 		case .success(let result): result
 		case .failure(let error): .failure(error)
 		}
 	}
 
-	private func restoreProjectUnlocked(_ action: VaultRestoreAction) -> VaultRestoreWriteResult {
+	private func restoreProjectUnlocked(
+		_ action: VaultRestoreAction,
+		protectedRestore: VaultProtectedRestorePayload?
+	) -> VaultRestoreWriteResult {
 		guard !Task.isCancelled else { return .failure(.accessDenied) }
+		let vaultId: String
+		let incomingEnvironments: [String: [String: String]]
+		let isNewProject: Bool
 		switch action {
-		case .create(let project, let listed):
-			switch service.createRestoredProjectResult(project, listed: listed, source: VaultHistorySource(.restore)) {
-			case .success: return .written(warning: nil)
-			case .successWithWarning(let warning): return .written(warning: warning)
-			case .failure(let error): return .failure(error)
-			}
-		case .merge(let vaultId, let expected, let merged):
-			var mutations: [VaultKeychainMutation] = []
-			switch loadSyncMetadataRecordSnapshotResult(vaultId: vaultId) {
-			case .success(let snapshot):
-				if var metadata = snapshot.metadata {
-					metadata.isDirty = true
-					guard let mutation = syncMetadataMutation(metadata, vaultId: vaultId) else { return .failure(.encodingFailed) }
-					mutations.append(mutation)
-				}
-			case .failure(let error):
-				return .failure(error)
-			}
-			return service.mergeRestoredProjectResult(
-				vaultId: vaultId, expected: expected, merged: merged, additionalMutations: mutations,
-				source: VaultHistorySource(.restore))
+		case .create(let project, _):
+			vaultId = project.id
+			incomingEnvironments = project.environments
+			isNewProject = true
+		case .merge(let id, _, let merged):
+			vaultId = id
+			incomingEnvironments = merged
+			isNewProject = false
 		}
+		let payload = protectedRestore ?? VaultProtectedRestorePayload(protection: nil, brokerBindings: nil, brokerCredentials: [])
+		return service.restoreProtectedProjectResult(
+			vaultId: vaultId,
+			incomingRawEnvironments: incomingEnvironments,
+			payload: payload,
+			isNewProject: isNewProject
+		) {
+			switch action {
+			case .create(let project, let listed):
+				switch service.createRestoredProjectResult(project, listed: listed, source: VaultHistorySource(.restore)) {
+				case .success: return .written(warning: nil)
+				case .successWithWarning(let warning): return .written(warning: warning)
+				case .failure(let error): return .failure(error)
+				}
+			case .merge(let vaultId, let expected, let merged):
+				var mutations: [VaultKeychainMutation] = []
+				switch loadSyncMetadataRecordSnapshotResult(vaultId: vaultId) {
+				case .success(let snapshot):
+					if var metadata = snapshot.metadata {
+						metadata.isDirty = true
+						guard let mutation = syncMetadataMutation(metadata, vaultId: vaultId) else { return .failure(.encodingFailed) }
+						mutations.append(mutation)
+					}
+				case .failure(let error):
+					return .failure(error)
+				}
+				return service.mergeRestoredProjectResult(
+					vaultId: vaultId, expected: expected, merged: merged, additionalMutations: mutations,
+					source: VaultHistorySource(.restore))
+			}
+		}
+	}
+
+	func enableProtection(vaultId: String, record: ProtectionRecord, home: LPMHome = .current) -> Result<ProtectionRecord, KeychainError> {
+		service.enableProtectionResult(vaultId: vaultId, record: record, home: home)
+	}
+
+	func disableProtection(vaultId: String) -> Result<Void, KeychainError> {
+		service.disableProtectionResult(vaultId: vaultId)
+	}
+
+	func protectionRecord(vaultId: String) -> Result<ProtectionRecord?, KeychainError> {
+		service.protectionRecordResult(vaultId: vaultId)
+	}
+
+	func brokerBindings(vaultId: String) -> Result<ProjectBindingsRecord?, KeychainError> {
+		service.brokerBindingsResult(vaultId: vaultId)
+	}
+
+	func hasBrokeredBindings(vaultId: String) -> Result<Bool, KeychainError> {
+		service.hasBrokeredBindingsResult(vaultId: vaultId)
+	}
+
+	func convertToBrokered(_ request: VaultBrokerConversionRequest) -> Result<VaultBrokerConversionResult, KeychainError> {
+		service.convertToBrokeredResult(request)
+	}
+
+	func removeBrokeredBinding(vaultId: String, bindingId: String) -> Result<Void, KeychainError> {
+		service.removeBrokeredBindingResult(vaultId: vaultId, bindingId: bindingId)
+	}
+
+	func writePairingAllowance(code: String, principal: String, origin: String, expiresAt: UInt64) -> Result<Void, KeychainError> {
+		service.writePairingAllowanceResult(code: code, principal: principal, origin: origin, expiresAt: expiresAt)
 	}
 
 	func loadProject(vaultId: String) -> Result<VaultProject?, KeychainError> {

@@ -127,6 +127,22 @@ struct BackupRestorePlan: Sendable {
 		case unusable(reason: String)
 	}
 
+	/// Local protection and Level-3 conversion state on this Mac for one project,
+	/// fed into `lpm_env_backup_plan_restore` so downgrades and raw-value restores
+	/// into converted projects fail closed.
+	struct LocalProtectionState: Equatable, Sendable {
+		let exists: Bool
+		let isProtected: Bool
+		let isConverted: Bool
+		let convertedKeys: [String: [String]]
+		let stateUnknown: Bool
+		let localGeneration: UInt64?
+
+		static let absent = LocalProtectionState(
+			exists: false, isProtected: false, isConverted: false, convertedKeys: [:], stateUnknown: false, localGeneration: nil
+		)
+	}
+
 	struct Project: Identifiable, Sendable {
 		let backup: BackupContents.Project
 		let status: Status
@@ -134,6 +150,9 @@ struct BackupRestorePlan: Sendable {
 		let local: [String: [String: String]]?
 		/// This Mac's name for it, while the sidebar lists it here.
 		let localName: String?
+		/// Monotonic protection generation computed by `lpm_env_backup_plan_restore`
+		/// (`max(local, backup) + 1`), when this project will write a protection record.
+		let writeGeneration: UInt64?
 
 		var id: String { backup.vaultId }
 		var keyCount: Int { backup.environments.values.reduce(0) { $0 + $1.count } }
@@ -141,22 +160,127 @@ struct BackupRestorePlan: Sendable {
 
 	let contents: BackupContents
 	let projects: [Project]
+	/// Mandatory restore stages returned by `lpm_env_backup_plan_restore`.
+	let stages: [BackupEngine.RestoreStage]
 
-	/// The plan for `contents` on a Mac that holds `local`.
-	static func make(_ contents: BackupContents, local: VaultBackupInventory) -> BackupRestorePlan {
+	/// The plan for `contents` on a Mac that holds `local`, enforcing
+	/// `lpm_env_backup_plan_restore` protection and broker conversion safeguards.
+	static func make(
+		_ contents: BackupContents,
+		local: VaultBackupInventory,
+		localProtectionStates: [String: LocalProtectionState] = [:]
+	) -> BackupRestorePlan {
 		let here = Dictionary(uniqueKeysWithValues: local.projects.map { ($0.vaultId, $0) })
+		let brokerCredentialsByVault = Dictionary(grouping: contents.keys.brokerCredentials, by: \.vaultId)
+		var plannedStages: [BackupEngine.RestoreStage] = [
+			.protectionAndMarker,
+			.stageDisabledBrokerItems,
+			.writeValues,
+			.activateBrokerItems,
+		]
 		let projects = contents.projects.map { backup -> Project in
 			if let reason = unusableReason(backup) {
-				return Project(backup: backup, status: .unusable(reason: reason), local: nil, localName: nil)
+				return Project(backup: backup, status: .unusable(reason: reason), local: nil, localName: nil, writeGeneration: nil)
 			}
-			guard let existing = here[backup.vaultId] else {
-				return Project(backup: backup, status: .new, local: nil, localName: nil)
+			let existing = here[backup.vaultId]
+			let backupProtection = contents.app?.protection[backup.vaultId]
+			let backupBindings = contents.app?.brokerBindings[backup.vaultId]
+			let backupCreds = brokerCredentialsByVault[backup.vaultId] ?? []
+			let hasBrokerItems = (backupBindings?.bindings.isEmpty == false) || !backupCreds.isEmpty
+			if hasBrokerItems {
+				guard let bindings = backupBindings, !bindings.bindings.isEmpty, backupProtection != nil else {
+					return Project(
+						backup: backup,
+						status: .unusable(reason: BackupEngine.RestorePlanFailure.inconsistentProject(vaultId: backup.vaultId).message),
+						local: existing?.environments,
+						localName: existing?.listing?.name,
+						writeGeneration: nil
+					)
+				}
+				let expectedIds = Set(bindings.bindings.map(\.id))
+				let carriedIds = Set(backupCreds.map(\.bindingId))
+				if expectedIds != carriedIds {
+					return Project(
+						backup: backup,
+						status: .unusable(reason: BackupEngine.RestorePlanFailure.inconsistentProject(vaultId: backup.vaultId).message),
+						local: existing?.environments,
+						localName: existing?.listing?.name,
+						writeGeneration: nil
+					)
+				}
+			}
+
+			let rawKeys = backup.environments.compactMapValues { values in
+				values.isEmpty ? nil : values.keys.sorted()
+			}
+			let hasRawValues = !rawKeys.isEmpty
+			let localState: LocalProtectionState
+			if let explicit = localProtectionStates[backup.vaultId] {
+				localState = explicit
+			} else if let existing {
+				localState = LocalProtectionState(
+					exists: true,
+					isProtected: existing.protection != nil,
+					isConverted: existing.brokerBindings?.hasExposedBindings == true,
+					convertedKeys: existing.brokerBindings?.exposedKeysByEnvironment ?? [:],
+					stateUnknown: existing.protectionStateUnknown,
+					localGeneration: existing.protection?.generation
+				)
+			} else {
+				localState = .absent
+			}
+
+			let backupSpec = BackupEngine.RestorePlanBackupProject(
+				vaultId: backup.vaultId,
+				hasRawValues: hasRawValues,
+				rawKeys: hasRawValues ? rawKeys : nil,
+				hasBrokerItems: hasBrokerItems,
+				hasProtection: backupProtection != nil,
+				backupGeneration: backupProtection?.generation
+			)
+			let localSpec = BackupEngine.RestorePlanLocalProject(
+				vaultId: backup.vaultId,
+				exists: localState.exists,
+				isProtected: localState.isProtected,
+				isConverted: localState.isConverted,
+				convertedKeys: localState.convertedKeys.isEmpty ? nil : localState.convertedKeys,
+				stateUnknown: localState.stateUnknown,
+				localGeneration: localState.localGeneration
+			)
+			let writeGeneration: UInt64?
+			switch BackupEngine.planRestore(backupProjects: [backupSpec], localProjects: [localSpec]) {
+			case .success(let planned):
+				plannedStages = planned.stages
+				writeGeneration = planned.writeGenerations[backup.vaultId]
+			case .failure(let refusal):
+				return Project(
+					backup: backup,
+					status: .unusable(reason: refusal.message),
+					local: existing?.environments,
+					localName: existing?.listing?.name,
+					writeGeneration: nil
+				)
+			}
+
+			guard let existing else {
+				return Project(backup: backup, status: .new, local: nil, localName: nil, writeGeneration: writeGeneration)
+			}
+			let valueStatus = status(backup.environments, against: existing.environments)
+			let effectiveStatus: Status
+			if valueStatus == .identical, (backupProtection != nil && existing.protection == nil) || hasBrokerItems {
+				effectiveStatus = .merge(added: 0, differing: [])
+			} else {
+				effectiveStatus = valueStatus
 			}
 			return Project(
-				backup: backup, status: status(backup.environments, against: existing.environments),
-				local: existing.environments, localName: existing.listing?.name)
+				backup: backup,
+				status: effectiveStatus,
+				local: existing.environments,
+				localName: existing.listing?.name,
+				writeGeneration: writeGeneration
+			)
 		}
-		return BackupRestorePlan(contents: contents, projects: projects)
+		return BackupRestorePlan(contents: contents, projects: projects, stages: plannedStages)
 	}
 
 	/// Why LPM Vault can't keep this project as the backup holds it, if it can't.

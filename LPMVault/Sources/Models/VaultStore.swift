@@ -1480,7 +1480,9 @@ final class VaultStore {
   @ObservationIgnored var lpmHomeMove: @Sendable (LAContext?) -> LPMHomeMove = { context in
     let shared = SecurityKeychainStoreBackend()
     shared.setAuthenticationContext(context)
-    return LPMHomeMove(shared: shared, app: AppGroupKeychain())
+    let broker = BrokerGroupKeychain()
+    broker.setAuthenticationContext(context)
+    return LPMHomeMove(shared: shared, app: AppGroupKeychain(), broker: broker)
   }
   /// Where an LPM home keeps its login credentials, including those an older
   /// LPM version kept in the login keychain, which a move upgrades first.
@@ -6347,7 +6349,12 @@ final class VaultStore {
           if await BlockingWork.run({ ProjectCLILink.status(vaultId: id, folder: chosen) }) != .linked { folder = "" }
         }
         let restored = VaultProject(id: id, name: project.backup.name, path: folder, environments: project.backup.environments)
-        switch await persistence.restoreProject(.create(restored, listed: listed)) {
+        let protectedRestore = VaultProtectedRestorePayload(
+          protection: review.plan.contents.app?.protection[id],
+          brokerBindings: review.plan.contents.app?.brokerBindings[id],
+          brokerCredentials: review.plan.contents.keys.brokerCredentials.filter { $0.vaultId == id }
+        )
+        switch await persistence.restoreProject(.create(restored, listed: listed), protectedRestore: protectedRestore) {
         case .written:
           outcome = .restored(keys: project.keyCount, environments: project.backup.environments.count, needsFolder: listed && folder.isEmpty)
           kept.append(id)
@@ -6365,7 +6372,12 @@ final class VaultStore {
         }
         let replacing = (choices.replacing[id] ?? []).intersection(differing)
         let merged = BackupRestorePlan.merged(project.backup.environments, into: local, replacing: replacing)
-        switch await persistence.restoreProject(.merge(vaultId: id, expected: local, merged: merged)) {
+        let protectedRestore = VaultProtectedRestorePayload(
+          protection: review.plan.contents.app?.protection[id],
+          brokerBindings: review.plan.contents.app?.brokerBindings[id],
+          brokerCredentials: review.plan.contents.keys.brokerCredentials.filter { $0.vaultId == id }
+        )
+        switch await persistence.restoreProject(.merge(vaultId: id, expected: local, merged: merged), protectedRestore: protectedRestore) {
         case .written:
           outcome = .merged(added: added, replaced: replacing.count)
           kept.append(id)
@@ -6969,6 +6981,10 @@ final class VaultStore {
       guard syncPauses[project.id]?.scope == "personal" else { return }
     } else {
       guard !refuseSyncIfPaused(project) else { return }
+    }
+    if case .success(true) = await persistence.hasBrokeredBindings(vaultId: project.id) {
+      error = "Cloud sync isn’t supported on \(project.name.escapingDirectionControls) while it uses brokered credentials."
+      return
     }
     syncOperationGeneration &+= 1
     let operationGeneration = syncOperationGeneration
@@ -7574,6 +7590,10 @@ final class VaultStore {
       return .failed
     }
     guard !refuseSyncIfPaused(project) else { return .failed }
+    if case .success(true) = await persistence.hasBrokeredBindings(vaultId: project.id) {
+      error = "Cloud sync isn’t supported on \(project.name.escapingDirectionControls) while it uses brokered credentials."
+      return .failed
+    }
     syncOperationGeneration &+= 1
     let operationGeneration = syncOperationGeneration
     let environment = appEnvironment

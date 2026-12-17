@@ -26,22 +26,37 @@ struct BackupKeys: Sendable {
 		let version: Int
 	}
 
-	/// The most entries each kind holds, as the format allows.
+	/// A Level-3 broker credential carried in a format v2 backup under the
+	/// wiped key channel: vault ID, binding ID, and canonical standard base64
+	/// credential bytes kept in zeroed `SecretBytes`.
+	struct BrokerCredential: Sendable {
+		let vaultId: String
+		let bindingId: String
+		let credential: SecretBytes
+	}
+
+	/// The most entries each sync key kind holds, as the format allows.
 	static let maximumEntries = 64
+	/// The most broker credential entries a format v2 backup holds.
+	static let maximumBrokerCredentials = 1_024
+	/// The longest canonical standard base64 broker credential accepted.
+	static let maximumBrokerCredentialBytes = 64 * 1024
 
 	var personalRoots: [PersonalRoot] = []
 	var sharingKeys: [SharingKey] = []
 	/// The legacy wrapping key, as 64 hex digits.
 	var wrappingKey: SecretBytes?
 	var floors: [Floor] = []
+	/// Format v2 Level-3 broker credentials, taken out of the payload by the engine.
+	var brokerCredentials: [BrokerCredential] = []
 
-	/// The keys, counting a sharing key's live and pending halves apart.
+	/// The sync keys, counting a sharing key's live and pending halves apart.
 	var keyCount: Int {
 		personalRoots.count + sharingKeys.reduce(0) { $0 + ($1.live == nil ? 0 : 1) + ($1.pending == nil ? 0 : 1) }
 			+ (wrappingKey == nil ? 0 : 1)
 	}
 
-	var isEmpty: Bool { keyCount == 0 && floors.isEmpty }
+	var isEmpty: Bool { keyCount == 0 && floors.isEmpty && brokerCredentials.isEmpty }
 
 	/// Whether `text` is an account or floor digest: 64 lowercase hex digits.
 	static func isDigest(_ text: String) -> Bool {

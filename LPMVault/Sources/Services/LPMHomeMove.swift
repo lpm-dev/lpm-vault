@@ -93,7 +93,9 @@ struct LPMHomeMove: Sendable {
 	]
 	/// The app's own services that belong to a home's env projects.
 	static let appServices = [VaultConstants.publishingKeychainService]
-	static let servicesMoved = sharedServices + appServices
+	/// The broker-group services that belong to a home's env projects.
+	static let brokerServices = [VaultConstants.brokerKeychainService]
+	static let servicesMoved = sharedServices + appServices + brokerServices
 	/// The login and env state files an LPM home holds, by name and by prefix.
 	static let stateFiles = [".credential-authority.json", ".token-expiry.json", "device-id"]
 	static let stateFilePrefixes = [".env-project-key-floor-", ".org-recipient-set-"]
@@ -116,10 +118,15 @@ struct LPMHomeMove: Sendable {
 	let services: [MovedService]
 
 	/// A move whose shared services are in `shared`, the group the CLI shares,
-	/// and whose publishing records are in `app`, the app's own group.
-	init(shared: any LPMHomeKeychain, app: any LPMHomeKeychain) {
-		services = Self.sharedServices.map { MovedService(name: $0, keychain: shared) }
+	/// whose publishing records are in `app`, the app's own group, and whose
+	/// broker bindings/credentials/protection/session-log live in `broker`.
+	init(shared: any LPMHomeKeychain, app: any LPMHomeKeychain, broker: (any LPMHomeKeychain)? = nil) {
+		var moved = Self.sharedServices.map { MovedService(name: $0, keychain: shared) }
 			+ Self.appServices.map { MovedService(name: $0, keychain: app) }
+		if let broker {
+			moved += Self.brokerServices.map { MovedService(name: $0, keychain: broker) }
+		}
+		services = moved
 	}
 
 	/// Whether any of `accounts`, in the vault service, holds an env project's
@@ -153,7 +160,11 @@ struct LPMHomeMove: Sendable {
 	/// the copies and leaves `source` as it was. Returns what couldn't be
 	/// removed from `source` afterward.
 	func move(
-		from source: LPMHome, to target: LPMHome, prepareSource: () throws -> Void = {}, adopt: () throws -> Void
+		from source: LPMHome,
+		to target: LPMHome,
+		prepareSource: () throws -> Void = {},
+		revokeActiveSessions: () throws -> Void = {},
+		adopt: () throws -> Void
 	) throws -> [String] {
 		guard source.scope != target.scope else { throw LPMHomeMoveError.sameHome }
 		let exposure: CLIFiles.HomeExposure?
@@ -168,6 +179,7 @@ struct LPMHomeMove: Sendable {
 		let targetFolder = try HomeFolder(target)
 
 		guard try contents(of: target).isEmpty else { throw LPMHomeMoveError.targetNotEmpty(target.displayPath) }
+		try revokeActiveSessions()
 		try prepareSource()
 		var copiedItems: [(service: MovedService, account: String)] = []
 		var copiedFiles: [String] = []

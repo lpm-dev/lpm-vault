@@ -11,6 +11,7 @@
 	<key>keychain-access-groups</key>
 	<array>
 		<string>823S8YKMRW.dev.lpm.vault.shared</string>
+		<string>823S8YKMRW.dev.lpm.vault.broker</string>
 	</array>
 </dict>
 </plist>
