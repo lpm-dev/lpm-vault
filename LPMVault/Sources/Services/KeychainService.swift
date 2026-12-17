@@ -1998,6 +1998,11 @@ final class SharedKeychainStore: @unchecked Sendable {
 		historyScope.projects[vaultId]?.after = data
 	}
 
+	func clearHistoryScopeUnlocked(vaultId: String) {
+		precondition(VaultKeychainTransactionLock.isHeld)
+		historyScope.projects[vaultId] = nil
+	}
+
 	/// What history made of each project's last change since the last call.
 	func takeHistoryOutcomes() -> [String: VaultHistoryOutcome] {
 		historyOutcomes.take()
@@ -4592,6 +4597,14 @@ final class KeychainService: KeychainServiceProtocol, @unchecked Sendable {
 		writeValues: () -> VaultRestoreWriteResult
 	) -> VaultRestoreWriteResult {
 		do {
+			let priorMetadataMutation: VaultKeychainMutation? = try VaultKeychainTransactionLock.withLock {
+				guard !isNewProject,
+					let state = try? ensureProjectIndexThrowing()
+				else { return nil }
+				let account = projectMetadataAccount(storageID: state.marker.storageId, vaultId: vaultId)
+				guard let data = try readItemThrowing(account: account) else { return nil }
+				return .write(account: account, data: data)
+			}
 			return try store.executeFourStageProtectedRestore(
 				vaultId: vaultId,
 				backupRawEnvironments: backupRawEnvironments,
@@ -4600,6 +4613,7 @@ final class KeychainService: KeychainServiceProtocol, @unchecked Sendable {
 				isNewProject: isNewProject,
 				preflightValues: preflightValues,
 				writeValues: writeValues,
+				priorMetadataMutation: priorMetadataMutation,
 				rollbackCreatedProject: {
 					try self.removeProjectRecordsThrowing(vaultId: vaultId, deletePayload: true)
 				}
@@ -4698,7 +4712,7 @@ final class KeychainService: KeychainServiceProtocol, @unchecked Sendable {
 						}
 					}
 				}
-				let hasAnySharedCompanion = listing.keys.contains { $0.hasPrefix("__vault_companion_") || $0.hasPrefix("__vault_marker_") }
+				let hasAnySharedCompanion = listing.keys.contains { $0.hasPrefix("__vault_companion_") || $0.hasPrefix("__vault_features_") }
 				let projects = try store.map(accounts: readable) { vaultId, data in
 					guard let data, case .success(let cliAccess)? = listing[vaultId] else {
 						throw KeychainStoreError.status(operation: "read vault data", code: errSecItemNotFound)

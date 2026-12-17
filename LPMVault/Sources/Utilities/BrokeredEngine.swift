@@ -1219,29 +1219,40 @@ enum BrokeredEngine {
 					throw .init(code: "brokered.invalid_credentials", message: "The broker credentials record must be canonical unescaped JSON.")
 				}
 				let keyMarker = Array(#""credentials""#.utf8)
-				guard let startOffset = findSubsequence(keyMarker, in: bytes) else {
-					throw .init(code: "brokered.invalid_credentials", message: "The broker credentials record is missing its credentials map.")
-				}
-				var index = startOffset + keyMarker.count
 				func isSpace(_ byte: UInt8) -> Bool {
 					switch byte {
 					case 0x20, 0x09, 0x0A, 0x0D: true
 					default: false
 					}
 				}
+				var searchFrom = 0
+				var mapOpenIndex: Int?
+				while searchFrom + keyMarker.count <= bytes.count {
+					guard let rel = findSubsequence(keyMarker, in: UnsafeBufferPointer(rebasing: bytes[searchFrom...])) else {
+						break
+					}
+					let matchStart = searchFrom + rel
+					var prev = matchStart - 1
+					while prev >= 0, isSpace(bytes[prev]) { prev -= 1 }
+					let precededByKeyDelimiter = prev < 0 || bytes[prev] == UInt8(ascii: "{") || bytes[prev] == UInt8(ascii: ",")
+					var probe = matchStart + keyMarker.count
+					while probe < bytes.count, isSpace(bytes[probe]) { probe += 1 }
+					if precededByKeyDelimiter, probe < bytes.count, bytes[probe] == UInt8(ascii: ":") {
+						probe += 1
+						while probe < bytes.count, isSpace(bytes[probe]) { probe += 1 }
+						if probe < bytes.count, bytes[probe] == UInt8(ascii: "{") {
+							mapOpenIndex = probe + 1
+							break
+						}
+					}
+					searchFrom = matchStart + keyMarker.count
+				}
+				guard var index = mapOpenIndex else {
+					throw .init(code: "brokered.invalid_credentials", message: "The broker credentials record is missing its credentials map.")
+				}
 				func skipSpaces() {
 					while index < bytes.count, isSpace(bytes[index]) { index += 1 }
 				}
-				skipSpaces()
-				guard index < bytes.count, bytes[index] == UInt8(ascii: ":") else {
-					throw .init(code: "brokered.invalid_credentials", message: "The broker credentials record is missing its credentials map.")
-				}
-				index += 1
-				skipSpaces()
-				guard index < bytes.count, bytes[index] == UInt8(ascii: "{") else {
-					throw .init(code: "brokered.invalid_credentials", message: "The broker credentials record is missing its credentials map.")
-				}
-				index += 1
 				func readQuotedRange() throws(Failure) -> Range<Int> {
 					skipSpaces()
 					guard index < bytes.count, bytes[index] == UInt8(ascii: "\"") else {

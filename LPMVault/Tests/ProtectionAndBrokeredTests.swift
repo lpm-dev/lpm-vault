@@ -1312,7 +1312,10 @@ struct ProtectionAndBrokeredTests {
 			home: home
 		)).get()
 
-		// Attempting to restore DIRECT_URL containing the same percent-encoded PG password must be refused:
+		// Attempting to restore DIRECT_URL containing the same percent-encoded PG password
+		// (even when the backup carries valid broker items) must be refused by alias detection:
+		let incomingBinding = samplePostgresBinding(id: "pg-alias", environment: "default", key: "DATABASE_URL")
+		let incomingCredB64 = Data("p@ss123".utf8).base64EncodedData().withUnsafeBytes { SecretBytes(copying: $0) }
 		let aliasMerge = await coordinator.restoreProject(
 			.merge(
 				vaultId: vaultId,
@@ -1321,8 +1324,8 @@ struct ProtectionAndBrokeredTests {
 			),
 			protectedRestore: VaultProtectedRestorePayload(
 				protection: ProtectionRecord(vaultId: vaultId, generation: 2),
-				brokerBindings: nil,
-				brokerCredentials: [],
+				brokerBindings: ProjectBindingsRecord(vaultId: vaultId, generation: 2, projectLabel: "AliasRestore", bindings: [incomingBinding]),
+				brokerCredentials: [.init(vaultId: vaultId, bindingId: "pg-alias", credential: incomingCredB64)],
 				backupRawEnvironments: ["default": ["DIRECT_URL": "postgresql://u:p%40ss123@db.example.com/app"]]
 			)
 		)
@@ -1331,25 +1334,46 @@ struct ProtectionAndBrokeredTests {
 		}
 		#expect(aliasCode == "backup.restore_refused")
 
-		// Pairing allowance must reject lowercase codes and non-canonical origins:
+		// Control: restoring an unrelated URL with a different password alongside valid broker items succeeds:
+		let controlMerge = await coordinator.restoreProject(
+			.merge(
+				vaultId: vaultId,
+				expected: ["default": ["PLAIN": "ok"]],
+				merged: ["default": ["PLAIN": "ok", "OTHER_DB_URL": "postgresql://u:otherSecret99@db2.example.com/app"]]
+			),
+			protectedRestore: VaultProtectedRestorePayload(
+				protection: ProtectionRecord(vaultId: vaultId, generation: 2),
+				brokerBindings: ProjectBindingsRecord(vaultId: vaultId, generation: 2, projectLabel: "AliasRestore", bindings: [incomingBinding]),
+				brokerCredentials: [.init(vaultId: vaultId, bindingId: "pg-alias", credential: incomingCredB64)],
+				backupRawEnvironments: ["default": ["OTHER_DB_URL": "postgresql://u:otherSecret99@db2.example.com/app"]]
+			)
+		)
+		guard case .written = controlMerge else {
+			Issue.record("expected control restore with unrelated DB password to succeed: \(controlMerge)"); return
+		}
+
+		// Pairing allowance must reject lowercase codes, disallowed invisible scalars, and non-canonical origins:
 		let validExpiry = UInt64(Date().timeIntervalSince1970) + 300
 		if case .success = keychain.writePairingAllowanceResult(code: "abc123", principal: "usr_1", origin: "https://lpm.dev", expiresAt: validExpiry) {
 			Issue.record("lowercase pairing code should be rejected")
+		}
+		if case .success = keychain.writePairingAllowanceResult(code: "ABC123", principal: "usr\u{2800}1", origin: "https://lpm.dev", expiresAt: validExpiry) {
+			Issue.record("disallowed Braille blank principal should be rejected")
 		}
 		if case .success = keychain.writePairingAllowanceResult(code: "ABC123", principal: "usr_1", origin: "https://lpm.dev/", expiresAt: validExpiry) {
 			Issue.record("trailing-slash origin should be rejected")
 		}
 		_ = try keychain.writePairingAllowanceResult(code: "ABC123", principal: "usr_1", origin: "https://lpm.dev", expiresAt: validExpiry).get()
 
-		// BrokeredEngine decodes omitted bindings and spaced credentials JSON:
+		// BrokeredEngine decodes omitted bindings, spaced credentials JSON, and vaultId == "credentials":
 		let omittedBindings = Data(#"{"schemaVersion":1,"vaultId":"proj-1","generation":1,"projectLabel":"P"}"#.utf8)
 		#expect(try ProjectBindingsRecord.decode(omittedBindings).bindings.isEmpty)
-		let spacedCreds = secret(#"{"schemaVersion":1,"vaultId":"proj-1","generation":1,"credentials": {"b1": "c2VjcmV0"}}"#)
+		let spacedCreds = secret(#"{"schemaVersion":1,"vaultId":"credentials","generation":1,"credentials": {"b1": "c2VjcmV0"}}"#)
 		let extracted = try BrokeredEngine.extractBase64Credentials(from: spacedCreds)
 		#expect(extracted.count == 1 && extracted[0].bindingId == "b1")
 	}
 
-	@Test("failed stage 4 restore rolls back stage 3 values so newly restored secrets are never left unprotected")
+	@Test("failed stage 4 restore rolls back stage 3 values, metadata summaries, and history cleanly")
 	func failedStageFourRestoreRollsBackValuesWrite() async throws {
 		final class FailSecondBindingsWriteBroker: BrokerKeychainItemBackend, @unchecked Sendable {
 			let inner = TestBrokerKeychainBackend()
@@ -1407,7 +1431,8 @@ struct ProtectionAndBrokeredTests {
 		#expect(try keychainNew.protectionRecordResult(vaultId: newVault).get() == nil)
 		#expect(try keychainNew.brokerBindingsResult(vaultId: newVault).get() == nil)
 
-		// Case 2: Merge into existing unprotected project fails in Stage 4 -> incoming API_KEY is rolled back:
+		// Case 2: Merge into existing unprotected project adding a new environment fails in Stage 4 ->
+		// incoming values, sidebar metadata summaries, and staged history snapshot are all rolled back:
 		let sharedMerge = RecordingSharedBackend()
 		let failingBrokerMerge = FailSecondBindingsWriteBroker()
 		let keychainMerge = KeychainService(testingService: "dev.lpm.vault.rb-merge", backend: sharedMerge, brokerBackend: failingBrokerMerge)
@@ -1418,23 +1443,145 @@ struct ProtectionAndBrokeredTests {
 			environments: ["default": ["EXISTING": "keep"]],
 			source: VaultHistorySource(.set)
 		) else { Issue.record("create failed"); return }
+		guard case .success = keychainMerge.applyVaultTransaction(
+			project: .update(vaultId: mergeVault, environments: ["default": ["EXISTING": "keep", "OTHER": "x"]], source: VaultHistorySource(.editKey)),
+			data: []
+		) else { Issue.record("edit failed"); return }
 		let payloadMerge = VaultProtectedRestorePayload(
 			protection: ProtectionRecord(vaultId: mergeVault, generation: 1, public: [:], destinations: []),
 			brokerBindings: ProjectBindingsRecord(vaultId: mergeVault, generation: 1, projectLabel: "RBMerge", bindings: [binding]),
 			brokerCredentials: [.init(vaultId: mergeVault, bindingId: "http-1", credential: credB64)],
-			backupRawEnvironments: ["default": ["EXISTING": "keep", "INCOMING_SECRET": "do-not-keep"]]
+			backupRawEnvironments: [
+				"default": ["EXISTING": "keep", "OTHER": "x", "INCOMING_SECRET": "do-not-keep-rb"],
+				"staging": ["EXTRA": "staged-secret"],
+			]
 		)
 		let resMerge = await coordinatorMerge.restoreProject(
 			.merge(
 				vaultId: mergeVault,
-				expected: ["default": ["EXISTING": "keep"]],
-				merged: ["default": ["EXISTING": "keep", "INCOMING_SECRET": "do-not-keep"]]
+				expected: ["default": ["EXISTING": "keep", "OTHER": "x"]],
+				merged: [
+					"default": ["EXISTING": "keep", "OTHER": "x", "INCOMING_SECRET": "do-not-keep-rb"],
+					"staging": ["EXTRA": "staged-secret"],
+				]
 			),
 			protectedRestore: payloadMerge
 		)
 		guard case .failure = resMerge else { Issue.record("expected stage 4 merge failure"); return }
 		let projectAfterFail = try #require(try keychainMerge.getProjectResult(vaultId: mergeVault).get())
-		#expect(projectAfterFail.environments["default"] == ["EXISTING": "keep"])
+		#expect(projectAfterFail.environments == ["default": ["EXISTING": "keep", "OTHER": "x"]])
 		#expect(try keychainMerge.protectionRecordResult(vaultId: mergeVault).get() == nil)
+		let metadataAfterFail = try keychainMerge.listProjectMetadataResult().get().first { $0.id == mergeVault }
+		#expect(metadataAfterFail?.environmentSummaries.map(\.name).sorted() == ["default"])
+		if let timeline = try keychainMerge.historyTimelineResult(vaultId: mergeVault, filter: nil).get() {
+			let ids: [String] = timeline.rows.compactMap { row in
+				if case .entry(let entry) = row { return entry.id }
+				return nil
+			}
+			if !ids.isEmpty {
+				let revealed = try keychainMerge.historyRevealResult(vaultId: mergeVault, ids: ids).get()
+				let historyValues = revealed.blobs.items.map { blob in blob.withUnsafeBytes { String(decoding: $0, as: UTF8.self) } }
+				#expect(!historyValues.contains("do-not-keep-rb"))
+				#expect(!historyValues.contains("staged-secret"))
+			}
+		}
+	}
+
+	@Test("conversion uses word-boundary matching for short tokens so unrelated overrides like postgres_admin do not wedge conversion")
+	func shortTokenConversionRespectsWordBoundariesInOverrides() throws {
+		let shared = RecordingSharedBackend()
+		let broker = TestBrokerKeychainBackend()
+		let keychain = KeychainService(testingService: "dev.lpm.vault.wb-override", backend: shared, brokerBackend: broker)
+		let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("lpm-v1-wb-\(UUID().uuidString)", isDirectory: true)
+		try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+		defer { try? FileManager.default.removeItem(at: tempDir) }
+		let home = try #require(LPMHome.at(tempDir.appendingPathComponent(".lpm"), userHome: tempDir))
+
+		let vaultId = "proj-wb-override"
+		guard case .success = keychain.createEnvironments(
+			vaultId: vaultId, projectName: "WordBoundary", projectPath: "",
+			environments: ["default": ["DATABASE_URL": "postgres://u:postgres@db.example.com/app", "PLAIN": "ok"]],
+			source: VaultHistorySource(.set)
+		) else { Issue.record("create failed"); return }
+		_ = try keychain.enableProtectionResult(vaultId: vaultId, record: .empty(vaultId: vaultId), home: home).get()
+
+		// Seed a personal override containing "postgres_admin" (NOT a word-boundary match for "postgres"):
+		let markerAccount = try CompanionEngine.markerAccount(vaultId: vaultId)
+		let plan = try OverridesEngine.plan(
+			vaultId: vaultId,
+			marker: shared.data(markerAccount),
+			record: nil,
+			hasValues: true,
+			names: Array(shared.accounts).sorted(),
+			edits: [.set(environment: "default", key: "ADMIN_ROLE", value: secret("postgres_admin"))]
+		)
+		guard case .planned(let writes, _, _) = plan else { Issue.record("expected override plan"); return }
+		for write in writes {
+			try shared.write(service: "dev.lpm.vault.wb-override", account: write.account, data: write.bytes.withUnsafeBytes { Data($0) }, access: .automatic)
+		}
+
+		let result = try keychain.convertToBrokeredResult(VaultBrokerConversionRequest(
+			vaultId: vaultId,
+			projectLabel: "WordBoundary",
+			bindings: [samplePostgresBinding(id: "pg-wb", environment: "default", key: "DATABASE_URL")],
+			secrets: [.init(bindingId: "pg-wb", secret: secret("postgres"))],
+			purgeTokens: [secret("postgres")],
+			home: home
+		)).get()
+		#expect(result.bindings.bindings.first?.state == .active)
+		#expect(broker.data(SharedKeychainStore.pendingConversionAccount(vaultId: vaultId)) == nil)
+	}
+
+	@Test("all-disabled broker bindings backup restores cleanly and feature-marker-only tampering marks backup state unknown")
+	func allDisabledBackupRestoresAndMarkerOnlyTamperMarksInventoryUnknown() async throws {
+		let shared = RecordingSharedBackend()
+		let broker = TestBrokerKeychainBackend()
+		let keychain = KeychainService(testingService: "dev.lpm.vault.disabled-restore", backend: shared, brokerBackend: broker)
+		let coordinator = VaultPersistenceCoordinator(service: keychain)
+
+		let vaultId = "proj-all-disabled"
+		var disabledBinding = sampleHttpBinding(id: "http-disabled", environment: "default", key: "STRIPE_SECRET_KEY")
+		disabledBinding.state = .disabled
+		let res = await coordinator.restoreProject(
+			.create(VaultProject(id: vaultId, name: "AllDisabled", path: "", environments: ["default": ["PLAIN": "ok"]]), listed: true),
+			protectedRestore: VaultProtectedRestorePayload(
+				protection: ProtectionRecord(vaultId: vaultId, generation: 1, public: [:], destinations: []),
+				brokerBindings: ProjectBindingsRecord(vaultId: vaultId, generation: 1, projectLabel: "AllDisabled", bindings: [disabledBinding]),
+				brokerCredentials: [],
+				backupRawEnvironments: ["default": ["PLAIN": "ok"]]
+			)
+		)
+		guard case .written = res else {
+			Issue.record("expected all-disabled restore to succeed: \(res)"); return
+		}
+		let storedBindings = try #require(try keychain.brokerBindingsResult(vaultId: vaultId).get())
+		#expect(storedBindings.bindings.count == 1 && storedBindings.bindings[0].state == .disabled)
+
+		// Feature marker claiming `protected` with NO `__vault_companion_*` record and NO broker protection
+		// must still be inspected by backupInventoryResult and marked `protectionStateUnknown == true`:
+		let markerOnlyShared = RecordingSharedBackend()
+		let markerOnlyBroker = TestBrokerKeychainBackend()
+		let markerOnlyService = KeychainService(testingService: "dev.lpm.vault.marker-only", backend: markerOnlyShared, brokerBackend: markerOnlyBroker)
+		let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("lpm-v1-mo-\(UUID().uuidString)", isDirectory: true)
+		try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+		defer { try? FileManager.default.removeItem(at: tempDir) }
+		let home = try #require(LPMHome.at(tempDir.appendingPathComponent(".lpm"), userHome: tempDir))
+		let mv = "proj-marker-only"
+		guard case .success = markerOnlyService.createEnvironments(
+			vaultId: mv, projectName: "MarkerOnly", projectPath: "",
+			environments: ["default": ["KEY": "val"]],
+			source: VaultHistorySource(.set)
+		) else { Issue.record("create failed"); return }
+		_ = try markerOnlyService.enableProtectionResult(vaultId: mv, record: .empty(vaultId: mv), home: home).get()
+		// Delete BOTH shared and broker protection records, leaving ONLY the `__vault_features_v1__:` marker:
+		let sharedProtAccount = try CompanionEngine.recordAccount(kind: ProtectionMarkerPlanner.protectionKind, vaultId: mv)
+		_ = try markerOnlyShared.delete(service: "dev.lpm.vault.marker-only", account: sharedProtAccount)
+		_ = try markerOnlyBroker.delete(account: try BrokeredEngine.protectionAccount(vaultId: mv))
+		let inventory = try markerOnlyService.backupInventoryResult().get()
+		#expect(!inventory.projects.contains { $0.vaultId == mv && !$0.protectionStateUnknown })
+		#expect(
+			inventory.companion.excluded.contains { $0.vaultId == mv }
+				|| inventory.projects.first { $0.vaultId == mv }?.protectionStateUnknown == true
+		)
 	}
 }
