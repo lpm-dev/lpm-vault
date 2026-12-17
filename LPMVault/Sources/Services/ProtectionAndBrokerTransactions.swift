@@ -1292,17 +1292,17 @@ extension SharedKeychainStore {
 					}
 				}
 
-				// Keep broker items, protection, and marker intact if values rollback failed so
-				// secrets never fail open and surviving state remains verifiable for merge retry.
-				guard valuesRolledBack else { return false }
-
+				// When merging into an existing converted project whose values rollback became
+				// indeterminate, still restore any pre-existing broker bindings and credentials
+				// before returning because memory holds the only copy of those prior credentials.
+				// Never delete newly staged broker items while values rollback has not succeeded.
 				var brokerItemsRolledBack = true
 				if let brokerStore, hasBrokerItems {
 					if let priorBrokerBindingsRaw {
 						if runRollbackOp({ try brokerStore.writeValidatedBindings(raw: priorBrokerBindingsRaw, vaultId: vaultId) }) != .succeeded {
 							brokerItemsRolledBack = false
 						}
-					} else {
+					} else if valuesRolledBack {
 						if runRollbackOp({ _ = try brokerStore.deleteBindings(vaultId: vaultId) }) != .succeeded {
 							brokerItemsRolledBack = false
 						}
@@ -1317,12 +1317,16 @@ extension SharedKeychainStore {
 						}) != .succeeded {
 							brokerItemsRolledBack = false
 						}
-					} else {
+					} else if valuesRolledBack {
 						if runRollbackOp({ _ = try brokerStore.deleteCredentials(vaultId: vaultId) }) != .succeeded {
 							brokerItemsRolledBack = false
 						}
 					}
 				}
+
+				// Keep protection and marker intact if values rollback failed so secrets never
+				// fail open and surviving state remains verifiable for recovery or merge retry.
+				guard valuesRolledBack else { return false }
 
 				var sharedRolledBack = true
 				if existsLocally {

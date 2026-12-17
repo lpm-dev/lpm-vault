@@ -2379,8 +2379,8 @@ struct ProtectionAndBrokeredTests {
 		}
 	}
 
-	@Test("transient index-marker read failure before write never deletes pre-existing project index during rollback")
-	func transientIndexMarkerReadFailureNeverDeletesPreExistingIndexDuringRollback() async throws {
+	@Test("post-write index-marker read-back failure during Stage 3 recovers and never deletes pre-existing project index on Stage 4 rollback")
+	func postWriteIndexMarkerReadBackFailureNeverDeletesPreExistingIndexDuringRollback() async throws {
 		final class FailIndexMarkerReadOnWriteBackend: KeychainStoreBackend, @unchecked Sendable {
 			let inner = RecordingSharedBackend()
 			private let lock = NSLock()
@@ -2402,9 +2402,9 @@ struct ProtectionAndBrokeredTests {
 			}
 			func write(service: String, account: String, data: Data) throws {
 				lock.withLock {
-					// Arm immediately when the Stage 3 index transaction writes the newly allocated discovery
-					// shard during roll-forward — the very next read of projectIndexMarkerAccount is inside
-					// writeVerifiedUnlocked right before writing the index marker.
+					// Arm immediately when Stage 3 roll-forward writes the newly allocated discovery shard;
+					// because projectIndexMarkerAccount is excluded from restore creation tracking, the very
+					// next read of projectIndexMarkerAccount is writeVerifiedUnlocked's post-write verification.
 					if armOnDiscoveryWrite, account.hasPrefix(VaultKeychainRecordContract.projectDiscoveryPrefix) {
 						armOnDiscoveryWrite = false
 						failNextIndexMarkerRead = true
@@ -2456,9 +2456,12 @@ struct ProtectionAndBrokeredTests {
 		let coord = VaultPersistenceCoordinator(service: kc)
 
 		// Fill a full 128-project discovery shard so Stage 3 must allocate a new shard and update the index marker.
+		var expectedSeededIds = Set<String>()
 		for i in 0..<128 {
+			let seededId = String(format: "existing-%03d", i)
+			expectedSeededIds.insert(seededId)
 			guard case .success = kc.createEnvironments(
-				vaultId: String(format: "existing-%03d", i),
+				vaultId: seededId,
 				projectName: "Existing \(i)",
 				projectPath: "",
 				environments: ["default": ["K": "\(i)"]],
@@ -2485,11 +2488,12 @@ struct ProtectionAndBrokeredTests {
 			Issue.record("Expected Stage 4 failure after Stage 3 index-marker read fault recovery, got \(res)")
 			return
 		}
+		#expect(broker.bindingsWrites == 2)
 		#expect(shared.indexMarkerReadFaultFired)
 		// Pre-existing index marker and all 128 seeded projects MUST remain intact and listable.
 		#expect(shared.inner.data(VaultKeychainRecordContract.projectIndexMarkerAccount) != nil)
 		let listed = try kc.listProjectMetadataResult().get()
-		#expect(listed.count == 128)
+		#expect(Set(listed.map(\.id)) == expectedSeededIds)
 	}
 
 	@Test("listed create rollback atomically reconciles index marker and discovery shards under concurrent writers")
@@ -3207,5 +3211,150 @@ struct ProtectionAndBrokeredTests {
 				return
 			}
 		}
+	}
+
+	@Test("existing-project merge preserves prior broker credentials when values-rollback journal deletion fails")
+	func existingProjectMergePreservesPriorBrokerCredentialsWhenValuesRollbackJournalDeleteFails() async throws {
+		final class BlockJournalDeleteOnRollbackBackend: KeychainStoreBackend, @unchecked Sendable {
+			let inner = RecordingSharedBackend()
+			private let lock = NSLock()
+			var blockJournalDelete = false
+			var journalDeleteBlockedCount = 0
+
+			func read(service: String, account: String) throws -> Data? { try inner.read(service: service, account: account) }
+			func write(service: String, account: String, data: Data) throws { try inner.write(service: service, account: account, data: data) }
+			func write(service: String, account: String, data: Data, access: VaultCliAccess) throws { try inner.write(service: service, account: account, data: data, access: access) }
+			func add(service: String, account: String, data: Data) throws { try inner.add(service: service, account: account, data: data) }
+			func add(service: String, account: String, data: Data, access: VaultCliAccess) throws { try inner.add(service: service, account: account, data: data, access: access) }
+			@discardableResult
+			func delete(service: String, account: String) throws -> Bool {
+				let shouldBlock = lock.withLock { () -> Bool in
+					guard blockJournalDelete, account == "__vault_transaction_v3__" else { return false }
+					journalDeleteBlockedCount += 1
+					return true
+				}
+				if shouldBlock {
+					throw KeychainStoreError.status(operation: "delete", code: errSecInteractionNotAllowed)
+				}
+				return try inner.delete(service: service, account: account)
+			}
+			func accounts(service: String) throws -> [String: VaultCliAccess] { try inner.accounts(service: service) }
+			func cliAccess(service: String, account: String) throws -> VaultCliAccess { try inner.cliAccess(service: service, account: account) }
+			func setCliAccess(service: String, account: String, access: VaultCliAccess) throws -> VaultCliAccess { try inner.setCliAccess(service: service, account: account, access: access) }
+			func probe(service: String, account: String, openAccounts: [String]) -> KeychainProbeOutcome { inner.probe(service: service, account: account, openAccounts: openAccounts) }
+		}
+
+		final class FailActivationBrokerBackend: BrokerKeychainItemBackend, @unchecked Sendable {
+			let inner = TestBrokerKeychainBackend()
+			private let lock = NSLock()
+			var armed = false
+			var mergeBindingsWrites = 0
+			var onActivationFailure: (@Sendable () -> Void)?
+
+			func read(account: String) throws -> Data? { try inner.read(account: account) }
+			func write(account: String, data: Data, access: VaultCliAccess) throws {
+				if account.hasPrefix("bindings:") {
+					let (shouldFail, hook) = lock.withLock { () -> (Bool, (@Sendable () -> Void)?) in
+						guard armed else { return (false, nil) }
+						mergeBindingsWrites += 1
+						return (mergeBindingsWrites == 2, mergeBindingsWrites == 2 ? onActivationFailure : nil)
+					}
+					if shouldFail {
+						hook?()
+						throw KeychainStoreError.status(operation: "write", code: errSecInteractionNotAllowed)
+					}
+				}
+				try inner.write(account: account, data: data, access: access)
+			}
+			@discardableResult
+			func delete(account: String) throws -> Bool { try inner.delete(account: account) }
+			func listing() throws -> [String: Result<VaultCliAccess, KeychainStoreError>] { try inner.listing() }
+			func cliAccess(account: String) throws -> VaultCliAccess { try inner.cliAccess(account: account) }
+			func setCliAccess(account: String, access: VaultCliAccess) throws -> VaultCliAccess { try inner.setCliAccess(account: account, access: access) }
+		}
+
+		let svc = "dev.lpm.vault.merge-preserve-creds-indet"
+		let shared = BlockJournalDeleteOnRollbackBackend()
+		let broker = FailActivationBrokerBackend()
+		let kc = KeychainService(testingService: svc, backend: shared, brokerBackend: broker)
+		let coord = VaultPersistenceCoordinator(service: kc)
+
+		let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("lpm-v1-merge-indet-\(UUID().uuidString)", isDirectory: true)
+		try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+		defer { try? FileManager.default.removeItem(at: tempDir) }
+		let home = try #require(LPMHome.at(tempDir.appendingPathComponent(".lpm"), userHome: tempDir))
+
+		let vaultId = "proj-merge-preserve"
+		let origSecretPlain = "sk_" + "live_original_credential_111111"
+		let replacementSecretPlain = "sk_" + "live_replacement_credential_222222"
+		let origBindingId = "http-orig-binding"
+
+		// Seed existing protected + converted project with original credential and active binding.
+		guard case .success = kc.createEnvironments(
+			vaultId: vaultId, projectName: "MergePreserve", projectPath: "",
+			environments: ["default": ["PLAIN_KEEP": "orig-val", "API_KEY": origSecretPlain]],
+			source: VaultHistorySource(.set)
+		) else { Issue.record("seed create failed"); return }
+		_ = try kc.enableProtectionResult(vaultId: vaultId, record: .empty(vaultId: vaultId), home: home).get()
+		_ = try kc.convertToBrokeredResult(VaultBrokerConversionRequest(
+			vaultId: vaultId,
+			projectLabel: "MergePreserve",
+			bindings: [sampleHttpBinding(id: origBindingId, environment: "default", key: "API_KEY")],
+			secrets: [.init(bindingId: origBindingId, secret: secret(origSecretPlain))],
+			purgeTokens: [secret(origSecretPlain)],
+			home: home
+		)).get()
+
+		// Arm Stage 4 activation failure AND block deletion of the values-rollback transaction journal.
+		broker.armed = true
+		broker.onActivationFailure = {
+			shared.blockJournalDelete = true
+		}
+
+		let replacementCredB64 = Data(replacementSecretPlain.utf8).base64EncodedData().withUnsafeBytes { SecretBytes(copying: $0) }
+		let mergeRes = await coord.restoreProject(
+			.merge(
+				vaultId: vaultId,
+				expected: ["default": ["PLAIN_KEEP": "orig-val"]],
+				merged: ["default": ["PLAIN_KEEP": "merged-val", "NEW_KEY": "new-val"]]
+			),
+			protectedRestore: VaultProtectedRestorePayload(
+				protection: ProtectionRecord(vaultId: vaultId, generation: 1, public: [:], destinations: []),
+				brokerBindings: ProjectBindingsRecord(
+					vaultId: vaultId,
+					generation: 1,
+					projectLabel: "MergePreserve",
+					bindings: [sampleHttpBinding(id: origBindingId, environment: "default", key: "API_KEY")]
+				),
+				brokerCredentials: [.init(vaultId: vaultId, bindingId: origBindingId, credential: replacementCredB64)],
+				backupRawEnvironments: ["default": ["NEW_KEY": "new-val"]]
+			)
+		)
+		guard case .failure(.transactionOutcomeIndeterminate) = mergeRes else {
+			Issue.record("Expected transactionOutcomeIndeterminate when values-rollback journal delete fails, got \(mergeRes)")
+			return
+		}
+		#expect(shared.journalDeleteBlockedCount > 0)
+		#expect(shared.inner.data("__vault_transaction_v3__") != nil)
+
+		// Clear fault and run unlock maintenance: committed values-rollback journal recovers,
+		// original values return, AND original active binding + original credential MUST survive!
+		shared.blockJournalDelete = false
+		_ = try kc.maintainCompanionStorage().get()
+
+		let restoredProject = try kc.getProjectResult(vaultId: vaultId).get()
+		#expect(restoredProject?.environments["default"] == ["PLAIN_KEEP": "orig-val"])
+
+		let brokerStore = BrokerKeychainStore(backend: broker.inner)
+		let survivingBindings = try #require(try brokerStore.readBindings(vaultId: vaultId))
+		let survivingBinding = try #require(survivingBindings.record.bindings.first { $0.id == origBindingId })
+		#expect(survivingBinding.state == .active)
+
+		let survivingCreds = try #require(try brokerStore.readCredentials(vaultId: vaultId))
+		let extracted = try BrokeredEngine.extractBase64Credentials(from: survivingCreds)
+		let origEntry = try #require(extracted.first { $0.bindingId == origBindingId })
+		let origB64Data = origEntry.base64.withUnsafeBytes { Data($0) }
+		let decodedOrig = try #require(Data(base64Encoded: origB64Data))
+		#expect(String(decoding: decodedOrig, as: UTF8.self) == origSecretPlain)
 	}
 }
