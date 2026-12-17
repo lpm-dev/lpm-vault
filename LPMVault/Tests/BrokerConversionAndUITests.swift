@@ -401,6 +401,120 @@ struct BrokerConversionAndUITests {
 		#expect(!hidden.contains("\n"))
 	}
 
+	@Test("Stripe test, live, and restricted keys preserve their mode prefix in stand-ins")
+	func stripeModeAndRestrictedKeyStandInPrefixes() throws {
+		let cases: [(key: String, value: String, expectedPrefix: String, expectedPreview: String)] = [
+			("STRIPE_SECRET_KEY", "sk_" + "test_51fakekey0123456789abcdef", "sk_test_", "sk_test_lpm"),
+			("STRIPE_SECRET_KEY", "sk_" + "live_51fakekey0123456789abcdef", "sk_live_", "sk_live_lpm"),
+			("STRIPE_RESTRICTED_KEY", "rk_" + "test_51fakekey0123456789abcdef", "rk_test_", "rk_test_lpm"),
+			("STRIPE_RESTRICTED_KEY", "rk_" + "live_51fakekey0123456789abcdef", "rk_live_", "rk_live_lpm"),
+			("CLERK_SECRET_KEY", "sk_" + "test_clerkfake0123456789abcdef", "sk_test_", "sk_test_lpm"),
+			("GITHUB_TOKEN", "github_pat_" + "11fake0123456789abcdef", "github_pat_", "github_pat_lpm"),
+			("SENTRY_AUTH_TOKEN", "sntryu_" + "fake0123456789abcdef012345", "sntryu_", "sntryu_lpm"),
+		]
+		let vaultId = "0123456789abcdef0123456789abcdef"
+		for sample in cases {
+			let detected = try #require(ApiKeyProviderCatalog.detect(keyName: sample.key, value: sample.value))
+			#expect(detected.placeholderPreviewPrefix == sample.expectedPreview)
+			guard case .prefixed(let prefix, _, _) = detected.placeholder else {
+				Issue.record("Expected prefixed placeholder for \(sample.key)")
+				continue
+			}
+			#expect(prefix == sample.expectedPrefix)
+			let record = ProjectBindingsRecord(
+				vaultId: vaultId,
+				generation: 1,
+				projectLabel: "Prefix Validation",
+				bindings: [
+					.init(
+						id: "b-\(sample.expectedPrefix.replacingOccurrences(of: "_", with: "-"))",
+						generation: 1,
+						environment: "default",
+						key: sample.key,
+						label: detected.displayName,
+						hiddenForm: "\(detected.placeholderPreviewPrefix)***",
+						placeholderShape: detected.placeholderPreviewPrefix,
+						credentialGroup: nil,
+						state: .active,
+						policy: .init(),
+						spec: .http(.init(
+							hosts: detected.defaultHosts,
+							placements: detected.defaultPlacements,
+							pathPolicy: detected.defaultPathPolicy,
+							presetId: detected.rustPresetId,
+							placeholder: detected.validatedPlaceholder(),
+							isAdminClass: detected.isAdminClass
+						))
+					)
+				]
+			)
+			let validated = try BrokeredEngine.validateBindings(vaultId: vaultId, bindings: try record.encoded())
+			#expect(!validated.mirrorBytes.isEmpty)
+		}
+	}
+
+	@Test("switching away from a detected preset to Custom resets the placeholder prefix and preset defaults")
+	func switchingFromDetectedPresetToCustomClearsPreviousPresetPrefixAndHosts() throws {
+		let testStripeKey = "sk_" + "test_51fakekey0123456789abcdef"
+		let initial = BrokerConversionSheet.PresetFormState(
+			hostsText: "",
+			customPlaceholderPrefix: BrokerConversionSheet.defaultCustomPlaceholderPrefix,
+			pathPrefix: "",
+			previousAppliedPresetId: nil,
+			previousAppliedHostsText: nil,
+			previousAppliedPathPrefix: nil
+		)
+
+		let (afterStripe, stripePreset) = BrokerConversionSheet.transitionPresetFormState(
+			initial,
+			to: "stripe",
+			rawValue: testStripeKey,
+			environmentValues: [:]
+		)
+		#expect(stripePreset?.id == "stripe")
+		#expect(afterStripe.hostsText == "api.stripe.com")
+		#expect(afterStripe.customPlaceholderPrefix == "sk_test_")
+
+		let stripeResolved = BrokerConversionSheet.resolveApiKeyPlaceholder(
+			preset: stripePreset,
+			rawValue: testStripeKey,
+			customPrefix: afterStripe.customPlaceholderPrefix
+		)
+		#expect(stripeResolved.previewPrefix == "sk_test_lpm")
+		#expect(stripeResolved.placeholder == .prefixed(prefix: "sk_test_", charset: .alphanumeric, length: 48))
+
+		// Switching to Custom clears the Stripe prefix and default host instead of retaining `sk_live_` / `sk_test_`.
+		let (afterCustom, customPreset) = BrokerConversionSheet.transitionPresetFormState(
+			afterStripe,
+			to: "custom",
+			rawValue: testStripeKey,
+			environmentValues: [:]
+		)
+		#expect(customPreset == nil)
+		#expect(afterCustom.customPlaceholderPrefix == "lpm_")
+		#expect(afterCustom.hostsText.isEmpty)
+
+		let customResolved = BrokerConversionSheet.resolveApiKeyPlaceholder(
+			preset: customPreset,
+			rawValue: testStripeKey,
+			customPrefix: afterCustom.customPlaceholderPrefix
+		)
+		#expect(customResolved.previewPrefix == "lpm_lpm")
+		#expect(customResolved.placeholder == .prefixed(prefix: "lpm_", charset: .alphanumeric, length: 48))
+
+		// If the user already typed a fixture host before switching to Custom, keep the typed host while resetting the prefix.
+		var editedStripe = afterStripe
+		editedStripe.hostsText = "stripe-fixture.test"
+		let (afterCustomPreservingHost, _) = BrokerConversionSheet.transitionPresetFormState(
+			editedStripe,
+			to: "custom",
+			rawValue: testStripeKey,
+			environmentValues: [:]
+		)
+		#expect(afterCustomPreservingHost.hostsText == "stripe-fixture.test")
+		#expect(afterCustomPreservingHost.customPlaceholderPrefix == "lpm_")
+	}
+
 	@Test("every API key preset and parsed PostgreSQL binding passes vendored Rust validateBindings")
 	func allApiPresetsAndParsedPostgresValidateThroughRustEngine() throws {
 		let vaultId = "0123456789abcdef0123456789abcdef"
@@ -1929,6 +2043,64 @@ extension SheetInteractionTests {
 				return
 			}
 			#expect(http.placements == [.header(name: "x-api-key"), .authorizationBearer])
+		}
+
+		@Test("Stripe test-mode conversion sheet writes sk_test_ stand-in prefix instead of sk_live_")
+		func stripeTestKeyConversionSheetUsesTestStandInPrefix() async throws {
+			let defaults = try isolatedDefaults()
+			let sharedBackend = InMemoryKeychainBackend()
+			let brokerBackend = TestBrokerKeychainBackend()
+			let service = KeychainService(
+				testingService: "dev.lpm.vault.stripe-test-sheet.\(UUID().uuidString)",
+				backend: sharedBackend,
+				brokerBackend: brokerBackend
+			)
+			let project = VaultProject(
+				id: "proj-stripe-test-ui",
+				name: "Stripe Test App",
+				path: "",
+				environments: ["default": ["STRIPE_SECRET_KEY": "sk_" + "test_51fakekey0123456789abcdef"]]
+			)
+			_ = service.applyVaultTransaction(
+				project: .create(project, source: VaultHistorySource(.createEnvironment)),
+				data: []
+			)
+			let store = VaultStore(
+				keychainService: service,
+				biometricService: MockBiometricService(),
+				apiService: MockAPIService(),
+				preferences: defaults,
+				settings: VaultSettings(defaults: defaults)
+			)
+			store.isUnlocked = true
+			store.projects = [project]
+			store.selectedProjectId = project.id
+			store.selectedEnvironment = "default"
+			store.agentManageClient = SpyAgentManager(snapshot: BrokerConversionAndUITests.sampleSnapshot(vaultId: project.id))
+			_ = await store.setProjectHidingEnabled(true, for: project)
+
+			let host = SheetTestHost(
+				BrokerConversionSheet(
+					store: store,
+					project: project,
+					target: BrokerConversionTarget(projectId: project.id, environment: "default", key: "STRIPE_SECRET_KEY")
+				),
+				size: NSSize(width: 580, height: 610)
+			)
+			defer { host.window.close() }
+			try await host.settle()
+			#expect(try await host.waitForText("Send STRIPE_SECRET_KEY through LPM"))
+			try await host.click("Send Through LPM")
+			#expect(try await host.waitForText("Converted 1 key to Through LPM"))
+
+			let binding = try #require(store.binding(for: "STRIPE_SECRET_KEY", in: "default", projectId: project.id))
+			#expect(binding.placeholderShape == "sk_test_lpm")
+			#expect(binding.hiddenForm.hasPrefix("sk_test_lpm***"))
+			guard case .http(let http) = binding.spec else {
+				Issue.record("Expected HTTP binding for Stripe test key")
+				return
+			}
+			#expect(http.placeholder == .prefixed(prefix: "sk_test_", charset: .alphanumeric, length: 48))
 		}
 	}
 }

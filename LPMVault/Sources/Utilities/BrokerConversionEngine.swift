@@ -1238,12 +1238,70 @@ struct ApiKeyProviderPreset: Identifiable, Equatable, Sendable {
 		}
 		return placeholder
 	}
+
+	func resolvedPlaceholder(for rawValue: String) -> (
+		placeholder: ProjectBindingsRecord.HttpPlaceholderKind,
+		previewPrefix: String
+	) {
+		if let matched = ApiKeyProviderCatalog.valueMatchedPrefix(presetId: id, rawValue: rawValue) {
+			return (ApiKeyProviderCatalog.prefixedPlaceholder(matched), "\(matched)lpm")
+		}
+		return (placeholder, placeholderPreviewPrefix)
+	}
+
+	func resolved(for rawValue: String) -> ApiKeyProviderPreset {
+		let resolved = resolvedPlaceholder(for: rawValue)
+		guard resolved.placeholder != placeholder || resolved.previewPrefix != placeholderPreviewPrefix else {
+			return self
+		}
+		return ApiKeyProviderPreset(
+			id: id,
+			rustPresetId: rustPresetId,
+			displayName: displayName,
+			defaultHosts: defaultHosts,
+			requiresTenantHost: requiresTenantHost,
+			tenantSuffixHint: tenantSuffixHint,
+			defaultPlacements: defaultPlacements,
+			defaultPathPolicy: defaultPathPolicy,
+			placeholder: resolved.placeholder,
+			placeholderPreviewPrefix: resolved.previewPrefix,
+			isAdminClass: isAdminClass,
+			warning: warning,
+			recommendedInProcess: recommendedInProcess
+		)
+	}
 }
 
 enum ApiKeyProviderCatalog {
-	private static func prefixedPlaceholder(_ prefix: String) -> ProjectBindingsRecord.HttpPlaceholderKind {
+	static func prefixedPlaceholder(_ prefix: String) -> ProjectBindingsRecord.HttpPlaceholderKind {
 		let length = UInt16(min(512, max(48, prefix.utf8.count + 24)))
 		return .prefixed(prefix: prefix, charset: .alphanumeric, length: length)
+	}
+
+	static func resolveCustomPlaceholder(prefix: String) -> (
+		placeholder: ProjectBindingsRecord.HttpPlaceholderKind,
+		previewPrefix: String
+	) {
+		let effectivePrefix = prefix.isEmpty ? "lpm_" : prefix
+		return (prefixedPlaceholder(effectivePrefix), "\(effectivePrefix)lpm")
+	}
+
+	static func valueMatchedPrefix(presetId: String, rawValue: String) -> String? {
+		let trimmed = rawValue.trimmingCharacters(in: .whitespacesAndNewlines)
+		let candidates: [String]
+		switch presetId {
+		case "stripe":
+			candidates = ["sk_test_", "sk_live_", "rk_test_", "rk_live_"]
+		case "clerk":
+			candidates = ["sk_test_", "sk_live_"]
+		case "github":
+			candidates = ["github_pat_", "gho_", "ghp_"]
+		case "sentry":
+			candidates = ["sntryu_", "sntrys_"]
+		default:
+			return nil
+		}
+		return candidates.first { trimmed.hasPrefix($0) }
 	}
 
 	static let presets: [ApiKeyProviderPreset] = [
@@ -1767,10 +1825,10 @@ enum ApiKeyProviderCatalog {
 
 		// Explicit token-prefix detections (unambiguous regardless of key name).
 		if upperKey.contains("CLERK"), trimmed.hasPrefix("sk_live_") || trimmed.hasPrefix("sk_test_") {
-			return presets.first { $0.id == "clerk" }
+			return presets.first { $0.id == "clerk" }?.resolved(for: trimmed)
 		}
 		if trimmed.hasPrefix("sk_live_") || trimmed.hasPrefix("sk_test_") || trimmed.hasPrefix("rk_live_") || trimmed.hasPrefix("rk_test_") {
-			return presets.first { $0.id == "stripe" }
+			return presets.first { $0.id == "stripe" }?.resolved(for: trimmed)
 		}
 		if trimmed.hasPrefix("sk-admin-") {
 			return presets.first { $0.id == "openai-admin" }
@@ -1791,7 +1849,7 @@ enum ApiKeyProviderCatalog {
 			return presets.first { $0.id == "supabase-legacy" }
 		}
 		if trimmed.hasPrefix("ghp_") || trimmed.hasPrefix("github_pat_") || trimmed.hasPrefix("gho_") {
-			return presets.first { $0.id == "github" }
+			return presets.first { $0.id == "github" }?.resolved(for: trimmed)
 		}
 		if trimmed.hasPrefix("SG.") {
 			return presets.first { $0.id == "sendgrid" }
@@ -1800,7 +1858,7 @@ enum ApiKeyProviderCatalog {
 			return presets.first { $0.id == "resend" }
 		}
 		if trimmed.hasPrefix("sntrys_") || trimmed.hasPrefix("sntryu_") {
-			return presets.first { $0.id == "sentry" }
+			return presets.first { $0.id == "sentry" }?.resolved(for: trimmed)
 		}
 		if extractPrismaAccelerateSecret(from: trimmed) != nil {
 			return presets.first { $0.id == "prisma-accelerate" }

@@ -63,9 +63,14 @@ struct BrokerConversionSheet: View {
 		var pathPrefix: String = ""
 	}
 
+	nonisolated static let defaultCustomPlaceholderPrefix = "lpm_"
+
 	@State private var pathPrefix: String = ""
 	@State private var formBaseline = FormBaseline()
-	@State private var customPlaceholderPrefix: String = "lpm_"
+	@State private var customPlaceholderPrefix: String = BrokerConversionSheet.defaultCustomPlaceholderPrefix
+	@State private var previousAppliedPresetId: String?
+	@State private var previousAppliedHostsText: String?
+	@State private var previousAppliedPathPrefix: String?
 	// Disk cleanup preview
 	@State private var diskMatches: [EnvFileCleanupMatch] = []
 	@State private var selectedDiskMatchIds: Set<String> = []
@@ -803,8 +808,12 @@ struct BrokerConversionSheet: View {
 				}
 			}
 		} else {
-			let prefix = activePreset?.placeholderPreviewPrefix ?? customPlaceholderPrefix
-			hiddenPreview = "[\(prefix)***]"
+			let resolved = Self.resolveApiKeyPlaceholder(
+				preset: activePreset,
+				rawValue: currentRawValue,
+				customPrefix: customPlaceholderPrefix
+			)
+			hiddenPreview = "[\(resolved.previewPrefix)***]"
 			if !currentRawValue.isEmpty {
 				secretValues.insert(currentRawValue)
 				if let extracted = ApiKeyProviderCatalog.extractPrismaAccelerateSecret(from: currentRawValue) {
@@ -834,22 +843,101 @@ struct BrokerConversionSheet: View {
 		selectedDiskMatchIds = Set(matches.map(\.id))
 	}
 
-	private func applyPreset(id: String) {
-		guard let preset = ApiKeyProviderCatalog.presets.first(where: { $0.id == id }) else { return }
-		defer { snapshotFormBaseline() }
+	struct PresetFormState: Equatable, Sendable {
+		var hostsText: String
+		var customPlaceholderPrefix: String
+		var pathPrefix: String
+		var previousAppliedPresetId: String?
+		var previousAppliedHostsText: String?
+		var previousAppliedPathPrefix: String?
+	}
+
+	nonisolated static func resolveApiKeyPlaceholder(
+		preset: ApiKeyProviderPreset?,
+		rawValue: String,
+		customPrefix: String
+	) -> (placeholder: ProjectBindingsRecord.HttpPlaceholderKind, previewPrefix: String) {
+		if let preset {
+			return preset.resolvedPlaceholder(for: rawValue)
+		}
+		return ApiKeyProviderCatalog.resolveCustomPlaceholder(prefix: customPrefix)
+	}
+
+	nonisolated static func transitionPresetFormState(
+		_ current: PresetFormState,
+		to presetId: String,
+		rawValue: String,
+		environmentValues: [String: String]
+	) -> (state: PresetFormState, preset: ApiKeyProviderPreset?) {
+		var next = current
+		guard let preset = ApiKeyProviderCatalog.presets.first(where: { $0.id == presetId }) else {
+			// Switching to Custom resets any previously applied preset prefix so a
+			// detected provider's prefix (e.g. Stripe's `sk_live_`) never leaks into Custom.
+			next.customPlaceholderPrefix = defaultCustomPlaceholderPrefix
+			if next.previousAppliedPresetId != nil {
+				if let prevHosts = next.previousAppliedHostsText, next.hostsText == prevHosts {
+					next.hostsText = ""
+				}
+				if let prevPath = next.previousAppliedPathPrefix, next.pathPrefix == prevPath {
+					next.pathPrefix = ""
+				}
+			}
+			next.previousAppliedPresetId = nil
+			next.previousAppliedHostsText = nil
+			next.previousAppliedPathPrefix = nil
+			return (next, nil)
+		}
+
 		if preset.requiresTenantHost {
-			let envValues = project.environments[target.environment] ?? [:]
-			if let inferred = ApiKeyProviderCatalog.inferTenantHost(presetId: preset.id, environmentValues: envValues) {
-				hostsText = inferred
+			if let inferred = ApiKeyProviderCatalog.inferTenantHost(presetId: preset.id, environmentValues: environmentValues) {
+				next.hostsText = inferred
 			} else {
-				hostsText = ""
+				next.hostsText = ""
 			}
 		} else {
-			hostsText = preset.defaultHosts.joined(separator: "\n")
+			next.hostsText = preset.defaultHosts.joined(separator: "\n")
 		}
-		if case .prefixed(let prefix, _, _) = preset.placeholder {
-			customPlaceholderPrefix = prefix
+		let resolved = preset.resolvedPlaceholder(for: rawValue)
+		if case .prefixed(let prefix, _, _) = resolved.placeholder {
+			next.customPlaceholderPrefix = prefix
+		} else {
+			next.customPlaceholderPrefix = defaultCustomPlaceholderPrefix
 		}
+		if case .allowList(let rules) = preset.defaultPathPolicy, let first = rules.first {
+			next.pathPrefix = first.pathPrefix
+		} else {
+			next.pathPrefix = ""
+		}
+		next.previousAppliedPresetId = preset.id
+		next.previousAppliedHostsText = next.hostsText
+		next.previousAppliedPathPrefix = next.pathPrefix
+		return (next, preset)
+	}
+
+	private func applyPreset(id: String) {
+		defer { snapshotFormBaseline() }
+		let envValues = project.environments[target.environment] ?? [:]
+		let (updated, preset) = Self.transitionPresetFormState(
+			PresetFormState(
+				hostsText: hostsText,
+				customPlaceholderPrefix: customPlaceholderPrefix,
+				pathPrefix: pathPrefix,
+				previousAppliedPresetId: previousAppliedPresetId,
+				previousAppliedHostsText: previousAppliedHostsText,
+				previousAppliedPathPrefix: previousAppliedPathPrefix
+			),
+			to: id,
+			rawValue: currentRawValue,
+			environmentValues: envValues
+		)
+		hostsText = updated.hostsText
+		customPlaceholderPrefix = updated.customPlaceholderPrefix
+		pathPrefix = updated.pathPrefix
+		previousAppliedPresetId = updated.previousAppliedPresetId
+		previousAppliedHostsText = updated.previousAppliedHostsText
+		previousAppliedPathPrefix = updated.previousAppliedPathPrefix
+
+		guard let preset else { return }
 		if let primaryPlacement = preset.defaultPlacements.first {
 			switch primaryPlacement {
 			case .authorizationBearer, .rawAuthorization, .authorizationScheme:
@@ -873,9 +961,12 @@ struct BrokerConversionSheet: View {
 		}
 		if case .allowList(let rules) = preset.defaultPathPolicy, let first = rules.first {
 			pathPrefix = first.pathPrefix
+		} else if case .queryParam = preset.defaultPlacements.first {
+			// Preserve query-param default path prefix assigned above.
 		} else {
 			pathPrefix = ""
 		}
+		previousAppliedPathPrefix = pathPrefix
 	}
 
 	private func appendHost(_ host: String) {
@@ -1083,17 +1174,13 @@ struct BrokerConversionSheet: View {
 				}
 				let bindingId = UUID().uuidString.lowercased()
 				let preset = activePreset
-				let placeholder: ProjectBindingsRecord.HttpPlaceholderKind
-				let previewPrefix: String
-				if let preset {
-					placeholder = preset.validatedPlaceholder()
-					previewPrefix = preset.placeholderPreviewPrefix
-				} else {
-					let prefix = customPlaceholderPrefix.isEmpty ? "lpm_" : customPlaceholderPrefix
-					let length = UInt16(min(512, max(48, prefix.utf8.count + 24)))
-					placeholder = .prefixed(prefix: prefix, charset: .alphanumeric, length: length)
-					previewPrefix = prefix
-				}
+				let resolvedPlaceholder = Self.resolveApiKeyPlaceholder(
+					preset: preset,
+					rawValue: currentRawValue,
+					customPrefix: customPlaceholderPrefix
+				)
+				let placeholder = resolvedPlaceholder.placeholder
+				let previewPrefix = resolvedPlaceholder.previewPrefix
 				let httpSpec = ProjectBindingsRecord.HttpBinding(
 					hosts: parsedHosts,
 					placements: makeHttpPlacements(),
