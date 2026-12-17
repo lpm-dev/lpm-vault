@@ -61,6 +61,10 @@ def cache_files(kind, root):
         sources = inputs
     elif kind == 'swift':
         inputs = common + [workflows / 'swift-tests.yml', root / 'LPMVault/Package.swift', root / 'LPMVault/Package.resolved']
+        for rel in ('LPMVault/AgentPackage/Package.swift', 'LPMVault/RelayPackage/Package.swift'):
+            manifest = root / rel
+            if manifest.is_file():
+                inputs.append(manifest)
         sources = provenances + files_under(root, ['Sources', 'AgentSources', 'RelaySources', 'Tests', 'AgentTests', 'RelayTests'])
     elif kind == 'release':
         project = root / 'LPMVault/LPMVault.xcodeproj'

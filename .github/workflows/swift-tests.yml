@@ -58,6 +58,11 @@ jobs:
           SWIFT_TEST_FILTER: ${{ inputs.filter }}
           SWIFT_TEST_ISOLATED_SUITE: LPMVaultTests.SheetInteractionTests
         run: bash LPMVault/Scripts/swift-test-watchdog.sh --package-path LPMVault --skip-build --disable-automatic-resolution -Xswiftc -warnings-as-errors
+      - name: Helper packages Swift tests
+        if: inputs.shard == 'rest'
+        run: |
+          swift test --package-path LPMVault/AgentPackage --disable-index-store -Xswiftc -warnings-as-errors
+          swift test --package-path LPMVault/RelayPackage --disable-index-store -Xswiftc -warnings-as-errors
       - name: Preserve failed test diagnostics
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9

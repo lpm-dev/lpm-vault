@@ -12,8 +12,6 @@ let package = Package(
 	],
 	targets: [
 		.binaryTarget(name: "LPMEnv", path: "Vendor/EnvEngine/LPMEnv.xcframework"),
-		.binaryTarget(name: "LPMAgentCore", path: "Vendor/AgentCore/LPMAgentCore.xcframework"),
-		.binaryTarget(name: "LPMRelayCore", path: "Vendor/RelayCore/LPMRelayCore.xcframework"),
 		.executableTarget(
 			name: "LPMVault",
 			dependencies: [.product(name: "Sparkle", package: "Sparkle"), "LPMEnv"],
@@ -23,37 +21,11 @@ let package = Package(
 				.copy("Resources"),
 			]
 		),
-		.executableTarget(
-			name: "LPMVaultAgent",
-			dependencies: ["LPMAgentCore"],
-			path: "AgentSources",
-			linkerSettings: [
-				.linkedFramework("IOKit"),
-				.linkedFramework("LocalAuthentication"),
-				.linkedFramework("Security"),
-				.linkedFramework("UserNotifications"),
-			]
-		),
-		.executableTarget(
-			name: "LPMVaultRelay",
-			dependencies: ["LPMRelayCore"],
-			path: "RelaySources"
-		),
 		.testTarget(
 			name: "LPMVaultTests",
 			dependencies: ["LPMVault"],
 			path: "Tests",
 			exclude: ["Fixtures"]
-		),
-		.testTarget(
-			name: "LPMVaultAgentTests",
-			dependencies: ["LPMVaultAgent"],
-			path: "AgentTests"
-		),
-		.testTarget(
-			name: "LPMVaultRelayTests",
-			dependencies: ["LPMVaultRelay"],
-			path: "RelayTests"
 		),
 	]
 )

@@ -56,13 +56,20 @@ def verify(bundle):
     return provenance
 
 
-def reproduce(bundle, provenance, target):
+def fetch_source(root, revision):
+    subprocess.run(['git', 'init', str(root)], check=True)
+    subprocess.run(['git', '-C', str(root), 'fetch', '--depth=1', REPOSITORY, revision], check=True)
+    subprocess.run(['git', '-C', str(root), 'checkout', '--detach', 'FETCH_HEAD'], check=True)
+
+
+def reproduce(bundle, provenance, target, source_root=None):
     library = provenance.get('library', 'LPMEnv')
     with tempfile.TemporaryDirectory(prefix='lpm-env-verify-') as temporary:
-        root = Path(temporary) / 'source'
-        subprocess.run(['git', 'init', str(root)], check=True)
-        subprocess.run(['git', '-C', str(root), 'fetch', '--depth=1', REPOSITORY, provenance['revision']], check=True)
-        subprocess.run(['git', '-C', str(root), 'checkout', '--detach', 'FETCH_HEAD'], check=True)
+        if source_root is None:
+            root = Path(temporary) / 'source'
+            fetch_source(root, provenance['revision'])
+        else:
+            root = source_root
         for relative, checksum in provenance['sources'].items():
             if digest(root / relative) != checksum:
                 raise ValueError('Source provenance does not match its pinned revision: ' + relative)
@@ -98,12 +105,19 @@ def main():
     args = parser.parse_args()
     vault_root = Path(__file__).resolve().parents[1]
     bundles = [args.bundle] if args.bundle is not None else [vault_root / rel for rel in DEFAULT_BUNDLES]
-    for bundle in bundles:
-        provenance = verify(bundle)
-        if args.rebuild:
-            if args.target_dir is None:
-                parser.error('--rebuild requires --target-dir')
-            reproduce(bundle, provenance, args.target_dir)
+    verified = [(bundle, verify(bundle)) for bundle in bundles]
+    if args.rebuild:
+        if args.target_dir is None:
+            parser.error('--rebuild requires --target-dir')
+        with tempfile.TemporaryDirectory(prefix='lpm-env-sources-') as sources_dir:
+            checkouts = {}
+            for bundle, provenance in verified:
+                revision = provenance['revision']
+                if revision not in checkouts:
+                    root = Path(sources_dir) / revision
+                    fetch_source(root, revision)
+                    checkouts[revision] = root
+                reproduce(bundle, provenance, args.target_dir, source_root=checkouts[revision])
     print('Engine ABI, source provenance, artifact, notice and fixture hashes verified')
 
 
