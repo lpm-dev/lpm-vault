@@ -791,7 +791,8 @@ extension SharedKeychainStore {
 		preflightValues: () throws -> VaultRestoreWriteResult?,
 		writeValues: () throws -> VaultRestoreWriteResult,
 		snapshotPriorMetadata: (() throws -> VaultKeychainMutation?)? = nil,
-		snapshotPriorIndexTargets: (() throws -> [String])? = nil
+		snapshotPriorIndexTargets: (() throws -> [String])? = nil,
+		rollbackListedCreateIndexAndPayload: (() throws -> Void)? = nil
 	) throws -> VaultRestoreWriteResult {
 		try VaultKeychainTransactionLock.withLock {
 			try ensureRecoveredUnlocked()
@@ -1193,7 +1194,11 @@ extension SharedKeychainStore {
 				}
 				if let indexTargets = try snapshotPriorIndexTargets?() {
 					for account in indexTargets {
-						targetAccounts.insert(account)
+						// Fail closed before staging if the index marker, this project's metadata,
+						// or the target discovery shard has contradictory approval metadata.
+						if let accessResult = listing[account] {
+							_ = try accessResult.get()
+						}
 					}
 				}
 				for account in targetAccounts.sorted() {
@@ -1216,7 +1221,21 @@ extension SharedKeychainStore {
 			var valuesCommitted = false
 			var valuesWriteAttempted = false
 
-			func rollbackRestoreStages() {
+			func runRollbackOp(_ op: () throws -> Void) -> Bool {
+				for attempt in 0..<2 {
+					do {
+						try op()
+						return true
+					} catch KeychainStoreError.transactionOutcomeIndeterminate {
+						return false
+					} catch {
+						if attempt == 1 { return false }
+					}
+				}
+				return false
+			}
+
+			func rollbackRestoreStages() -> Bool {
 				// If Stage 3 committed (or attempted creating a new project's values),
 				// roll values back FIRST before touching protection or marker so newly
 				// written secrets can never be left unprotected in the shared group.
@@ -1232,14 +1251,33 @@ extension SharedKeychainStore {
 						} else if listing[syncAccount] == nil {
 							restoreValues.append(.delete(account: syncAccount))
 						}
-						if (try? applyVaultTransaction(restoreValues, history: nil, allowOmittedHistoryForBrokerPurge: true)) != nil {
+						if runRollbackOp({
+							try applyVaultTransaction(restoreValues, history: nil, allowOmittedHistoryForBrokerPurge: true)
+						}) {
 							clearHistoryScopeUnlocked(vaultId: vaultId)
 							valuesRolledBack = true
 						}
 					} else if !existsLocally {
-						_ = try? applyVaultTransaction([.delete(account: vaultId)], history: nil, allowOmittedHistoryForBrokerPurge: true)
+						let rolledBack: Bool
+						if valuesCommitted, let rollbackListedCreateIndexAndPayload {
+							rolledBack = runRollbackOp {
+								try rollbackListedCreateIndexAndPayload()
+							}
+						} else {
+							rolledBack = runRollbackOp {
+								try applyVaultTransaction(
+									[.delete(account: vaultId)],
+									history: nil,
+									allowOmittedHistoryForBrokerPurge: true
+								)
+							}
+						}
 						let deletedOk: Bool
-						do { deletedOk = (try readUnlocked(account: vaultId)) == nil } catch { deletedOk = false }
+						if rolledBack {
+							do { deletedOk = (try readUnlocked(account: vaultId)) == nil } catch { deletedOk = false }
+						} else {
+							deletedOk = false
+						}
 						if deletedOk {
 							accountsCreatedDuringRestore.remove(vaultId)
 							clearHistoryScopeUnlocked(vaultId: vaultId)
@@ -1248,37 +1286,38 @@ extension SharedKeychainStore {
 					}
 				}
 
-				if let brokerStore {
-					if hasBrokerItems {
-						if let priorBrokerBindingsRaw {
-							try? brokerStore.writeValidatedBindings(raw: priorBrokerBindingsRaw, vaultId: vaultId)
-						} else {
-							_ = try? brokerStore.deleteBindings(vaultId: vaultId)
+				var brokerItemsRolledBack = true
+				if let brokerStore, hasBrokerItems {
+					if let priorBrokerBindingsRaw {
+						if !runRollbackOp({ try brokerStore.writeValidatedBindings(raw: priorBrokerBindingsRaw, vaultId: vaultId) }) {
+							brokerItemsRolledBack = false
 						}
-						if let priorBrokerCredentials {
-							try? brokerStore.writeCredentials(
+					} else {
+						if !runRollbackOp({ _ = try brokerStore.deleteBindings(vaultId: vaultId) }) {
+							brokerItemsRolledBack = false
+						}
+					}
+					if let priorBrokerCredentials {
+						if !runRollbackOp({
+							try brokerStore.writeCredentials(
 								vaultId: vaultId,
 								record: priorBrokerCredentials,
 								access: priorBrokerCredentialsAccess
 							)
-						} else {
-							_ = try? brokerStore.deleteCredentials(vaultId: vaultId)
+						}) {
+							brokerItemsRolledBack = false
 						}
-					}
-					if valuesRolledBack, payload.protection != nil {
-						if let priorBrokerProtectionRaw,
-							let account = try? BrokeredEngine.protectionAccount(vaultId: vaultId)
-						{
-							try? brokerStore.backend.write(account: account, data: priorBrokerProtectionRaw, access: .automatic)
-						} else {
-							_ = try? brokerStore.deleteProtection(vaultId: vaultId)
+					} else {
+						if !runRollbackOp({ _ = try brokerStore.deleteCredentials(vaultId: vaultId) }) {
+							brokerItemsRolledBack = false
 						}
 					}
 				}
 
 				// Keep protection and marker intact if values rollback failed so secrets never fail open.
-				guard valuesRolledBack else { return }
+				guard valuesRolledBack else { return false }
 
+				var sharedRolledBack = true
 				if existsLocally {
 					var sharedRestore: [VaultKeychainMutation] = []
 					if let localMarker {
@@ -1296,68 +1335,75 @@ extension SharedKeychainStore {
 					} else {
 						sharedRestore.append(.delete(account: brokeredMirrorAccount))
 					}
-					try? applyVaultTransaction(sharedRestore, history: nil)
+					sharedRolledBack = runRollbackOp {
+						try applyVaultTransaction(sharedRestore, history: nil, allowOmittedHistoryForBrokerPurge: true)
+					}
 				} else {
 					let createdSnapshot = accountsCreatedDuringRestore
 					let modifiedSnapshot = accountsModifiedDuringRestore
-					let currentListing = (try? listingUnlocked()) ?? [:]
 
-					// Remove ONLY this vaultId from any discovery shard this restore modified (or created
-					// and later shared with a concurrent writer) so concurrent projects are never lost.
-					var shardsKeptWithOtherProjects = Set<String>()
-					let touchedShards = modifiedSnapshot.union(createdSnapshot).filter {
-						$0.hasPrefix(VaultKeychainRecordContract.projectDiscoveryPrefix)
-					}
-					for shardAccount in touchedShards.sorted() {
-						guard let rawShard = try? readUnlocked(account: shardAccount),
-							var obj = (try? JSONSerialization.jsonObject(with: rawShard)) as? [String: Any],
-							var ids = obj["ids"] as? [String]
-						else { continue }
-						let hadVault = ids.contains(vaultId)
-						ids.removeAll { $0 == vaultId }
-						if !ids.isEmpty || modifiedSnapshot.contains(shardAccount) {
-							shardsKeptWithOtherProjects.insert(shardAccount)
-							if hadVault {
-								let sortedIds = ids.sorted()
-								if let snap = preExistingCreateSnapshots.first(where: { $0.account == shardAccount }),
-									let snapObj = (try? JSONSerialization.jsonObject(with: snap.data)) as? [String: Any],
-									let snapIds = snapObj["ids"] as? [String],
-									snapIds.sorted() == sortedIds
-								{
-									try? writeVerifiedUnlocked(account: shardAccount, data: snap.data, access: snap.access)
-								} else {
-									obj["ids"] = sortedIds
-									if let updated = try? JSONSerialization.data(withJSONObject: obj, options: [.sortedKeys]) {
-										try? writeVerifiedUnlocked(account: shardAccount, data: updated, access: .automatic)
-									}
-								}
-							}
-						}
-					}
-
-					// Restore ONLY pre-existing non-shard records that THIS restore actually modified.
-					for snap in preExistingCreateSnapshots where modifiedSnapshot.contains(snap.account)
-						&& !snap.account.hasPrefix(VaultKeychainRecordContract.projectDiscoveryPrefix)
-					{
-						let currentData = try? readUnlocked(account: snap.account)
-						let currentAccess: VaultCliAccess? = {
-							if case .success(let acc) = currentListing[snap.account] { return acc }
-							return nil
-						}()
-						if currentAccess != snap.access || currentData != snap.data {
-							try? writeVerifiedUnlocked(account: snap.account, data: snap.data, access: snap.access)
-						}
-					}
-
-					var createdToDelete = createdSnapshot.subtracting(shardsKeptWithOtherProjects)
+					var createdToDelete = createdSnapshot
 					if !(valuesCommitted || valuesWriteAttempted) {
 						createdToDelete.remove(vaultId)
 					}
 					if !createdToDelete.isEmpty {
 						let deletes = createdToDelete.sorted().map { VaultKeychainMutation.delete(account: $0) }
-						try? applyVaultTransaction(deletes, history: nil, allowOmittedHistoryForBrokerPurge: true)
+						if !runRollbackOp({
+							try applyVaultTransaction(deletes, history: nil, allowOmittedHistoryForBrokerPurge: true)
+						}) {
+							// If journaled cleanup itself could not commit (for example a blocked
+							// journal write), fall back to deleting only records this restore created,
+							// removing companion records before the feature marker.
+							let orderedDeletes = createdToDelete.sorted { lhs, rhs in
+								let lhsMarker = lhs == markerAccount
+								let rhsMarker = rhs == markerAccount
+								if lhsMarker != rhsMarker { return !lhsMarker }
+								return lhs < rhs
+							}
+							for account in orderedDeletes {
+								if !runRollbackOp({ try deleteVerifiedUnlocked(account: account) }) {
+									sharedRolledBack = false
+								}
+							}
+						}
+					}
+
+					if sharedRolledBack {
+						// Restore ONLY pre-existing vaultId-owned records that THIS restore actually modified.
+						for snap in preExistingCreateSnapshots where modifiedSnapshot.contains(snap.account) {
+							let ok = runRollbackOp {
+								let currentListing = try listingUnlocked()
+								let currentData = try readUnlocked(account: snap.account)
+								let currentAccess: VaultCliAccess? = {
+									if case .success(let acc) = currentListing[snap.account] { return acc }
+									return nil
+								}()
+								if currentAccess != snap.access || currentData != snap.data {
+									try writeVerifiedUnlocked(account: snap.account, data: snap.data, access: snap.access)
+								}
+							}
+							if !ok { sharedRolledBack = false }
+						}
 					}
 				}
+
+				// Keep broker protection intact if shared cleanup failed so local protection remains verifiable on retry.
+				guard sharedRolledBack else { return false }
+
+				var brokerProtectionRolledBack = true
+				if let brokerStore, payload.protection != nil {
+					if let priorBrokerProtectionRaw {
+						brokerProtectionRolledBack = runRollbackOp {
+							let account = try brokeredCall { try BrokeredEngine.protectionAccount(vaultId: vaultId) }
+							try brokerStore.backend.write(account: account, data: priorBrokerProtectionRaw, access: .automatic)
+						}
+					} else {
+						brokerProtectionRolledBack = runRollbackOp {
+							_ = try brokerStore.deleteProtection(vaultId: vaultId)
+						}
+					}
+				}
+				return brokerItemsRolledBack && brokerProtectionRolledBack
 			}
 
 			var valuesResult: VaultRestoreWriteResult = .written(warning: nil)
@@ -1412,11 +1458,15 @@ extension SharedKeychainStore {
 							return valuesResult
 						case .changedSinceReview:
 							valuesWriteAttempted = payloadWrittenByAdd
-							rollbackRestoreStages()
+							guard rollbackRestoreStages() else {
+								return .failure(.transactionOutcomeIndeterminate)
+							}
 							return valuesResult
 						case .failure:
 							valuesWriteAttempted = payloadWrittenByAdd
-							rollbackRestoreStages()
+							guard rollbackRestoreStages() else {
+								return .failure(.transactionOutcomeIndeterminate)
+							}
 							return valuesResult
 						}
 
@@ -1469,7 +1519,9 @@ extension SharedKeychainStore {
 					try Self.removeLegacyVaultFileStrict(vaultId: vaultId, home: home)
 				}
 			} catch {
-				rollbackRestoreStages()
+				if !rollbackRestoreStages() {
+					throw KeychainStoreError.transactionOutcomeIndeterminate
+				}
 				throw error
 			}
 
