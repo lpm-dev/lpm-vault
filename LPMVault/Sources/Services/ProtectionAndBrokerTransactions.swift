@@ -790,7 +790,8 @@ extension SharedKeychainStore {
 		home: LPMHome = .current,
 		preflightValues: () throws -> VaultRestoreWriteResult?,
 		writeValues: () throws -> VaultRestoreWriteResult,
-		snapshotPriorMetadata: (() throws -> VaultKeychainMutation?)? = nil
+		snapshotPriorMetadata: (() throws -> VaultKeychainMutation?)? = nil,
+		snapshotPriorIndexTargets: (() throws -> [String])? = nil
 	) throws -> VaultRestoreWriteResult {
 		try VaultKeychainTransactionLock.withLock {
 			try ensureRecoveredUnlocked()
@@ -1181,19 +1182,34 @@ extension SharedKeychainStore {
 					.replacingOccurrences(of: "+", with: "-")
 					.replacingOccurrences(of: "/", with: "_")
 					.replacingOccurrences(of: "=", with: "")
-				for (account, accessResult) in listing.sorted(by: { $0.key < $1.key }) {
-					let isRelevant = account == markerAccount
-						|| account == protectionAccount
-						|| account == brokeredMirrorAccount
-						|| account == syncAccount
-						|| account == VaultKeychainRecordContract.projectIndexMarkerAccount
-						|| account.hasPrefix(VaultKeychainRecordContract.projectMetadataPrefix)
-						|| account.hasPrefix(VaultKeychainRecordContract.projectDiscoveryPrefix)
-						|| (account.hasPrefix("__vault_companion_v1__:") && account.hasSuffix(":\(encodedVaultId)"))
-					if isRelevant, case .success(let access) = accessResult, let data = try readUnlocked(account: account) {
+				var targetAccounts = Set<String>([
+					markerAccount,
+					protectionAccount,
+					brokeredMirrorAccount,
+					syncAccount,
+				])
+				for account in listing.keys where account.hasPrefix("__vault_companion_v1__:") && account.hasSuffix(":\(encodedVaultId)") {
+					targetAccounts.insert(account)
+				}
+				if let indexTargets = try snapshotPriorIndexTargets?() {
+					for account in indexTargets {
+						targetAccounts.insert(account)
+					}
+				}
+				for account in targetAccounts.sorted() {
+					guard let accessResult = listing[account] else { continue }
+					// Fail closed BEFORE staging if any target record's access policy cannot be snapshotted cleanly.
+					let access = try accessResult.get()
+					if let data = try readUnlocked(account: account) {
 						preExistingCreateSnapshots.append((account: account, data: data, access: access))
 					}
 				}
+			}
+			activeRestorePreExistingAccounts = existsLocally ? nil : preExistingAccounts
+			accountsCreatedDuringRestore.removeAll()
+			defer {
+				activeRestorePreExistingAccounts = nil
+				accountsCreatedDuringRestore.removeAll()
 			}
 			var valuesCommitted = false
 			var valuesWriteAttempted = false
@@ -1223,6 +1239,7 @@ extension SharedKeychainStore {
 						let deletedOk: Bool
 						do { deletedOk = (try readUnlocked(account: vaultId)) == nil } catch { deletedOk = false }
 						if deletedOk {
+							accountsCreatedDuringRestore.remove(vaultId)
 							clearHistoryScopeUnlocked(vaultId: vaultId)
 						}
 						valuesRolledBack = deletedOk
@@ -1280,8 +1297,8 @@ extension SharedKeychainStore {
 					try? applyVaultTransaction(sharedRestore, history: nil)
 				} else {
 					let currentListing = (try? listingUnlocked()) ?? [:]
-					// Restore pre-existing records (including marker, history, metadata, and discovery shards)
-					// to their exact original bytes and access policies before removing newly created records.
+					// Restore pre-existing target records to their exact original bytes and access policies
+					// before deleting ONLY the accounts this restore itself created.
 					for snap in preExistingCreateSnapshots {
 						let currentData = try? readUnlocked(account: snap.account)
 						let currentAccess: VaultCliAccess? = {
@@ -1292,13 +1309,17 @@ extension SharedKeychainStore {
 							try? writeVerifiedUnlocked(account: snap.account, data: snap.data, access: snap.access)
 						}
 					}
-					var createdAccounts = Set(currentListing.keys).subtracting(preExistingAccounts)
+					var createdToDelete = accountsCreatedDuringRestore
 					if !(valuesCommitted || valuesWriteAttempted) {
-						createdAccounts.remove(vaultId)
+						createdToDelete.remove(vaultId)
 					}
-					if !createdAccounts.isEmpty {
-						let deletes = createdAccounts.sorted().map { VaultKeychainMutation.delete(account: $0) }
-						try? applyVaultTransaction(deletes, history: nil, allowOmittedHistoryForBrokerPurge: true)
+					if !createdToDelete.isEmpty {
+						let deletes = createdToDelete.sorted().map { VaultKeychainMutation.delete(account: $0) }
+						if (try? applyVaultTransaction(deletes, history: nil, allowOmittedHistoryForBrokerPurge: true)) == nil {
+							for acct in createdToDelete.sorted() {
+								_ = try? delete(account: acct)
+							}
+						}
 					}
 				}
 			}

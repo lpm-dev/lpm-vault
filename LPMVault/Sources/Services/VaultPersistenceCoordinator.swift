@@ -395,15 +395,18 @@ actor VaultPersistenceCoordinator {
 		let vaultId: String
 		let finalEnvironments: [String: [String: String]]
 		let isNewProject: Bool
+		let isListedCreate: Bool
 		switch action {
-		case .create(let project, _):
+		case .create(let project, let listed):
 			vaultId = project.id
 			finalEnvironments = project.environments
 			isNewProject = true
+			isListedCreate = listed
 		case .merge(let id, _, let merged):
 			vaultId = id
 			finalEnvironments = merged
 			isNewProject = false
+			isListedCreate = false
 		}
 		let payload = protectedRestore ?? VaultProtectedRestorePayload(protection: nil, brokerBindings: nil, brokerCredentials: [])
 		let backupRawEnvironments = payload.backupRawEnvironments ?? finalEnvironments
@@ -413,6 +416,7 @@ actor VaultPersistenceCoordinator {
 			finalRawEnvironments: finalEnvironments,
 			payload: payload,
 			isNewProject: isNewProject,
+			isListedCreate: isListedCreate,
 			preflightValues: {
 				switch action {
 				case .create(let project, _):

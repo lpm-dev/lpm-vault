@@ -1731,7 +1731,7 @@ struct ProtectionAndBrokeredTests {
 			func setCliAccess(account: String, access: VaultCliAccess) throws -> VaultCliAccess { try inner.setCliAccess(account: account, access: access) }
 		}
 
-		for (caseName, listed, dropMetadata) in [("listed", true, true), ("hidden", false, false)] {
+		for (caseName, listed, dropIndexMembership) in [("listed", true, true), ("hidden", false, false)] {
 			let svcName = "dev.lpm.vault.stage4-orphan-\(caseName)"
 			let sharedS4 = RecordingSharedBackend()
 			let brokerS4 = FailSecondBindingsWriteBrokerBackend()
@@ -1744,10 +1744,23 @@ struct ProtectionAndBrokeredTests {
 				source: VaultHistorySource(.set)
 			) else { Issue.record("seed create failed"); return }
 			_ = try sharedS4.delete(service: svcName, account: vId)
-			if dropMetadata {
+			if dropIndexMembership {
+				// Remove metadata AND remove vId from the discovery shard while keeping orphan history + marker,
+				// so Stage 3 succeeds and Stage 4 hits the injected 2nd bindings write failure.
 				let allBeforeDrop = try sharedS4.accounts(service: svcName)
 				for acct in allBeforeDrop.keys where acct.hasPrefix(VaultKeychainRecordContract.projectMetadataPrefix) {
 					_ = try sharedS4.delete(service: svcName, account: acct)
+				}
+				for acct in allBeforeDrop.keys where acct.hasPrefix(VaultKeychainRecordContract.projectDiscoveryPrefix) {
+					if let rawShard = sharedS4.data(acct),
+						var obj = try JSONSerialization.jsonObject(with: rawShard) as? [String: Any],
+						var ids = obj["ids"] as? [String]
+					{
+						ids.removeAll { $0 == vId }
+						obj["ids"] = ids
+						let updated = try JSONSerialization.data(withJSONObject: obj)
+						try sharedS4.write(service: svcName, account: acct, data: updated, access: .automatic)
+					}
 				}
 			}
 			let beforeAccess = try sharedS4.accounts(service: svcName)
@@ -1767,10 +1780,11 @@ struct ProtectionAndBrokeredTests {
 					backupRawEnvironments: ["default": ["NEW": "2"]]
 				)
 			)
-			guard case .failure = resS4 else {
-				Issue.record("Expected Stage 4 failure for \(caseName) orphan restore, got \(resS4)")
+			guard case .failure(.keychainLocked) = resS4 else {
+				Issue.record("Expected Stage 4 keychainLocked failure for \(caseName) orphan restore, got \(resS4)")
 				return
 			}
+			#expect(brokerS4.bindingsWrites == 2)
 			let afterAccess = try sharedS4.accounts(service: svcName)
 			#expect(afterAccess == beforeAccess)
 			for (acct, expectedData) in beforeBytes {
@@ -1779,6 +1793,121 @@ struct ProtectionAndBrokeredTests {
 			#expect(sharedS4.data(vId) == nil)
 			#expect(try kcS4.protectionRecordResult(vaultId: vId).get() == nil)
 		}
+
+		// 1a-extra. Rollback MUST NOT delete unrelated accounts written concurrently, MUST delete records
+		//           created before a failed read-back verification, MUST fail closed on contradictory writable shard,
+		//           and MUST NOT be blocked by unreadable unrelated project metadata.
+		final class ScopedRollbackProbeBackend: KeychainStoreBackend, @unchecked Sendable {
+			let inner = RecordingSharedBackend()
+			private let lock = NSLock()
+			var injectUnrelatedOnWriteAccount: String?
+			var unrelatedAccount = "second-project"
+			var unrelatedPayload = Data("{\"environments\":{\"default\":{\"OTHER\":\"keep\"}}}".utf8)
+			var corruptReadBackAccount: String?
+			var unreadableAccounts = Set<String>()
+			var contradictoryListingAccounts = Set<String>()
+
+			func read(service: String, account: String) throws -> Data? {
+				let (unreadable, corrupt) = lock.withLock { () -> (Bool, Bool) in
+					if unreadableAccounts.contains(account) { return (true, false) }
+					if corruptReadBackAccount == account {
+						corruptReadBackAccount = nil
+						return (false, true)
+					}
+					return (false, false)
+				}
+				if unreadable { throw KeychainStoreError.status(operation: "read", code: errSecAuthFailed) }
+				let data = try inner.read(service: service, account: account)
+				if corrupt, let data { return data + Data([0x00]) }
+				return data
+			}
+			func write(service: String, account: String, data: Data) throws { try inner.write(service: service, account: account, data: data) }
+			func write(service: String, account: String, data: Data, access: VaultCliAccess) throws {
+				let shouldInject = lock.withLock { () -> Bool in
+					guard injectUnrelatedOnWriteAccount == account else { return false }
+					injectUnrelatedOnWriteAccount = nil
+					return true
+				}
+				if shouldInject {
+					try inner.add(service: service, account: unrelatedAccount, data: unrelatedPayload, access: .automatic)
+				}
+				try inner.write(service: service, account: account, data: data, access: access)
+			}
+			func add(service: String, account: String, data: Data) throws { try inner.add(service: service, account: account, data: data) }
+			func add(service: String, account: String, data: Data, access: VaultCliAccess) throws { try inner.add(service: service, account: account, data: data, access: access) }
+			@discardableResult
+			func delete(service: String, account: String) throws -> Bool { try inner.delete(service: service, account: account) }
+			func accounts(service: String) throws -> [String: VaultCliAccess] { try inner.accounts(service: service) }
+			func listing(service: String, versions: Bool) throws -> KeychainListing {
+				var list = try inner.listing(service: service, versions: versions)
+				let bad = lock.withLock { contradictoryListingAccounts }
+				for acct in bad where list.readings[acct] != nil {
+					list.readings[acct] = .failure(.contradictoryApproval)
+				}
+				return list
+			}
+			func cliAccess(service: String, account: String) throws -> VaultCliAccess { try inner.cliAccess(service: service, account: account) }
+			func setCliAccess(service: String, account: String, access: VaultCliAccess) throws -> VaultCliAccess { try inner.setCliAccess(service: service, account: account, access: access) }
+			func probe(service: String, account: String, openAccounts: [String]) -> KeychainProbeOutcome { inner.probe(service: service, account: account, openAccounts: openAccounts) }
+		}
+
+		let probeSvc = "dev.lpm.vault.scoped-rollback"
+		let probeShared = ScopedRollbackProbeBackend()
+		let probeBroker = TestBrokerKeychainBackend()
+		let probeKC = KeychainService(testingService: probeSvc, backend: probeShared, brokerBackend: probeBroker)
+		let probeCoord = VaultPersistenceCoordinator(service: probeKC)
+		let probeVault = "proj-stage1-verify-fail"
+		let probeProtAcct = try CompanionEngine.recordAccount(kind: "protection", vaultId: probeVault)
+		probeShared.injectUnrelatedOnWriteAccount = probeProtAcct
+		probeShared.corruptReadBackAccount = probeProtAcct
+		// Add an unrelated project metadata record that fails reads — MUST NOT block restore.
+		let unrelatedMetaAcct = "\(VaultKeychainRecordContract.projectMetadataPrefix)unrelated-storage:unrelated-vault"
+		try probeShared.inner.add(service: probeSvc, account: unrelatedMetaAcct, data: Data("{}".utf8), access: .automatic)
+		probeShared.unreadableAccounts.insert(unrelatedMetaAcct)
+
+		let resVerifyFail = await probeCoord.restoreProject(
+			.create(VaultProject(id: probeVault, name: "VerifyFail", path: "", environments: ["default": ["A": "1"]]), listed: true),
+			protectedRestore: VaultProtectedRestorePayload(
+				protection: ProtectionRecord(vaultId: probeVault, generation: 1, public: [:], destinations: []),
+				brokerBindings: nil,
+				brokerCredentials: [],
+				backupRawEnvironments: ["default": ["A": "1"]]
+			)
+		)
+		guard case .failure(.unexpectedStatus(errSecInternalComponent)) = resVerifyFail else {
+			Issue.record("Expected integrity validation failure on Stage 1 protection read-back mismatch, got \(resVerifyFail)")
+			return
+		}
+		// Unrelated concurrently created account survives; newly created protection companion & marker are cleaned up.
+		#expect(probeShared.inner.data("second-project") == probeShared.unrelatedPayload)
+		#expect(probeShared.inner.data(probeProtAcct) == nil)
+		#expect(probeShared.inner.data(try CompanionEngine.markerAccount(vaultId: probeVault)) == nil)
+
+		// Contradictory writable discovery shard MUST refuse listed restore before staging anything.
+		let shardVault = "proj-bad-shard"
+		guard case .success = probeKC.createEnvironments(
+			vaultId: "seed-proj", projectName: "Seed", projectPath: "",
+			environments: ["default": ["K": "V"]], source: VaultHistorySource(.set)
+		) else { Issue.record("seed project failed"); return }
+		let shardAccts = try probeShared.inner.accounts(service: probeSvc).keys.filter {
+			$0.hasPrefix(VaultKeychainRecordContract.projectDiscoveryPrefix)
+		}
+		for s in shardAccts { probeShared.contradictoryListingAccounts.insert(s) }
+		let resBadShard = await probeCoord.restoreProject(
+			.create(VaultProject(id: shardVault, name: "BadShard", path: "", environments: ["default": ["A": "1"]]), listed: true),
+			protectedRestore: VaultProtectedRestorePayload(
+				protection: ProtectionRecord(vaultId: shardVault, generation: 1, public: [:], destinations: []),
+				brokerBindings: nil,
+				brokerCredentials: [],
+				backupRawEnvironments: ["default": ["A": "1"]]
+			)
+		)
+		guard case .failure(.contradictoryApproval) = resBadShard else {
+			Issue.record("Expected listed restore with contradictory writable shard to fail with contradictoryApproval before staging, got \(resBadShard)")
+			return
+		}
+		#expect(probeShared.inner.data(try CompanionEngine.markerAccount(vaultId: shardVault)) == nil)
+		#expect(probeShared.inner.data(try CompanionEngine.recordAccount(kind: "protection", vaultId: shardVault)) == nil)
 
 		// 1b. Competing insertion between pre-check read and atomic add: rollback MUST NOT delete the competing writer's payload.
 		final class CompetingWriterOnAddBackend: KeychainStoreBackend, @unchecked Sendable {

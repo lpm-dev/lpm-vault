@@ -587,6 +587,7 @@ protocol KeychainServiceProtocol: Sendable {
 		finalRawEnvironments: [String: [String: String]],
 		payload: VaultProtectedRestorePayload,
 		isNewProject: Bool,
+		isListedCreate: Bool,
 		preflightValues: () -> VaultRestoreWriteResult?,
 		writeValues: () -> VaultRestoreWriteResult
 	) -> VaultRestoreWriteResult
@@ -665,6 +666,7 @@ extension KeychainServiceProtocol {
 		finalRawEnvironments: [String: [String: String]],
 		payload: VaultProtectedRestorePayload,
 		isNewProject: Bool,
+		isListedCreate: Bool,
 		preflightValues: () -> VaultRestoreWriteResult?,
 		writeValues: () -> VaultRestoreWriteResult
 	) -> VaultRestoreWriteResult {
@@ -1954,6 +1956,14 @@ final class SharedKeychainStore: @unchecked Sendable {
 	private let historySwitch = NSLock()
 	nonisolated(unsafe) private var historyEnabled = true
 	var accountsWrittenDuringAdd: Set<String> = []
+	var activeRestorePreExistingAccounts: Set<String>?
+	var accountsCreatedDuringRestore: Set<String> = []
+
+	func noteBackendCreatedUnlocked(_ account: String) {
+		if let preExisting = activeRestorePreExistingAccounts, !preExisting.contains(account) {
+			accountsCreatedDuringRestore.insert(account)
+		}
+	}
 
 	/// Whether values writes are recorded in local history. Tests turn it off
 	/// to seed values as a client without history would.
@@ -2376,12 +2386,15 @@ final class SharedKeychainStore: @unchecked Sendable {
 		var written = access
 		if let access {
 			try backend.write(service: service, account: account, data: data, access: access)
+			noteBackendCreatedUnlocked(account)
 		} else if let accessSource, EnvValidation.isSafeVaultId(account) || EnvValidation.isSafeVaultId(accessSource) {
 			let access = try backend.cliAccess(service: service, account: accessSource)
 			try backend.write(service: service, account: account, data: data, access: access)
+			noteBackendCreatedUnlocked(account)
 			written = access
 		} else {
 			try backend.write(service: service, account: account, data: data)
+			noteBackendCreatedUnlocked(account)
 		}
 		guard try backend.read(service: service, account: account) == data
 		else { throw KeychainStoreError.integrityValidationFailed }
@@ -2677,6 +2690,7 @@ final class SharedKeychainStore: @unchecked Sendable {
 			}
 			forgetVersionUnlocked(account)
 			try backend.add(service: service, account: account, data: data, access: access)
+			noteBackendCreatedUnlocked(account)
 			accountsWrittenDuringAdd.insert(account)
 			guard try backend.read(service: service, account: account) == data,
 				try backend.cliAccess(service: service, account: account) == access
@@ -2779,22 +2793,28 @@ final class SharedKeychainStore: @unchecked Sendable {
 	private func writeWithRetry(account: String, data: Data) throws {
 		do {
 			try backend.write(service: service, account: account, data: data)
+			noteBackendCreatedUnlocked(account)
 		} catch {
 			if try backend.read(service: service, account: account) == data {
+				noteBackendCreatedUnlocked(account)
 				return
 			}
 			try backend.write(service: service, account: account, data: data)
+			noteBackendCreatedUnlocked(account)
 		}
 	}
 
 	private func addWithRetry(account: String, data: Data) throws {
 		do {
 			try backend.add(service: service, account: account, data: data)
+			noteBackendCreatedUnlocked(account)
 		} catch {
 			if try backend.read(service: service, account: account) == data {
+				noteBackendCreatedUnlocked(account)
 				return
 			}
 			try backend.add(service: service, account: account, data: data)
+			noteBackendCreatedUnlocked(account)
 		}
 	}
 
@@ -4617,6 +4637,7 @@ final class KeychainService: KeychainServiceProtocol, @unchecked Sendable {
 		finalRawEnvironments: [String: [String: String]],
 		payload: VaultProtectedRestorePayload,
 		isNewProject: Bool,
+		isListedCreate: Bool,
 		preflightValues: () -> VaultRestoreWriteResult?,
 		writeValues: () -> VaultRestoreWriteResult
 	) -> VaultRestoreWriteResult {
@@ -4638,6 +4659,23 @@ final class KeychainService: KeychainServiceProtocol, @unchecked Sendable {
 					let account = self.projectMetadataAccount(storageID: state.marker.storageId, vaultId: vaultId)
 					guard let data = try self.readItemThrowing(account: account) else { return nil }
 					return .write(account: account, data: data)
+				},
+				snapshotPriorIndexTargets: {
+					guard isListedCreate else { return [] }
+					guard let markerData = try self.readItemThrowing(account: Self.projectIndexMarkerAccount) else {
+						return []
+					}
+					let state = try self.decodeProjectIndexMarker(markerData)
+					var accounts = [
+						Self.projectIndexMarkerAccount,
+						self.projectMetadataAccount(storageID: state.marker.storageId, vaultId: vaultId),
+					]
+					if let selected = try? self.selectProjectDiscoveryShard(vaultId: vaultId, state: state) {
+						accounts.append(self.projectDiscoveryAccount(storageID: state.marker.storageId, shard: selected.shard))
+					} else if let writable = state.marker.writableShard {
+						accounts.append(self.projectDiscoveryAccount(storageID: state.marker.storageId, shard: writable))
+					}
+					return accounts
 				}
 			)
 		} catch let error as KeychainStoreError {
