@@ -2384,13 +2384,15 @@ struct ProtectionAndBrokeredTests {
 		final class FailIndexMarkerReadOnWriteBackend: KeychainStoreBackend, @unchecked Sendable {
 			let inner = RecordingSharedBackend()
 			private let lock = NSLock()
-			var armReadFailureAfterNextStageWrite = false
+			var armOnDiscoveryWrite = false
 			var failNextIndexMarkerRead = false
+			var indexMarkerReadFaultFired = false
 
 			func read(service: String, account: String) throws -> Data? {
 				let shouldFail = lock.withLock { () -> Bool in
 					guard failNextIndexMarkerRead, account == VaultKeychainRecordContract.projectIndexMarkerAccount else { return false }
 					failNextIndexMarkerRead = false
+					indexMarkerReadFaultFired = true
 					return true
 				}
 				if shouldFail {
@@ -2400,8 +2402,11 @@ struct ProtectionAndBrokeredTests {
 			}
 			func write(service: String, account: String, data: Data) throws {
 				lock.withLock {
-					if armReadFailureAfterNextStageWrite, account.hasPrefix("__vault_transaction_stage_v3__:") {
-						armReadFailureAfterNextStageWrite = false
+					// Arm immediately when the Stage 3 index transaction writes the newly allocated discovery
+					// shard during roll-forward — the very next read of projectIndexMarkerAccount is inside
+					// writeVerifiedUnlocked right before writing the index marker.
+					if armOnDiscoveryWrite, account.hasPrefix(VaultKeychainRecordContract.projectDiscoveryPrefix) {
+						armOnDiscoveryWrite = false
 						failNextIndexMarkerRead = true
 					}
 				}
@@ -2420,9 +2425,33 @@ struct ProtectionAndBrokeredTests {
 			func probe(service: String, account: String, openAccounts: [String]) -> KeychainProbeOutcome { inner.probe(service: service, account: account, openAccounts: openAccounts) }
 		}
 
+		final class FailSecondBindingsWriteBroker: BrokerKeychainItemBackend, @unchecked Sendable {
+			let inner = TestBrokerKeychainBackend()
+			private let lock = NSLock()
+			var bindingsWrites = 0
+			func read(account: String) throws -> Data? { try inner.read(account: account) }
+			func write(account: String, data: Data, access: VaultCliAccess) throws {
+				if account.hasPrefix("bindings:") {
+					let count = lock.withLock { () -> Int in
+						bindingsWrites += 1
+						return bindingsWrites
+					}
+					if count == 2 {
+						throw KeychainStoreError.status(operation: "write", code: errSecInteractionNotAllowed)
+					}
+				}
+				try inner.write(account: account, data: data, access: access)
+			}
+			@discardableResult
+			func delete(account: String) throws -> Bool { try inner.delete(account: account) }
+			func listing() throws -> [String: Result<VaultCliAccess, KeychainStoreError>] { try inner.listing() }
+			func cliAccess(account: String) throws -> VaultCliAccess { try inner.cliAccess(account: account) }
+			func setCliAccess(account: String, access: VaultCliAccess) throws -> VaultCliAccess { try inner.setCliAccess(account: account, access: access) }
+		}
+
 		let svc = "dev.lpm.vault.index-read-fail-128"
 		let shared = FailIndexMarkerReadOnWriteBackend()
-		let broker = TestBrokerKeychainBackend()
+		let broker = FailSecondBindingsWriteBroker()
 		let kc = KeychainService(testingService: svc, backend: shared, brokerBackend: broker)
 		let coord = VaultPersistenceCoordinator(service: kc)
 
@@ -2439,22 +2468,24 @@ struct ProtectionAndBrokeredTests {
 				return
 			}
 		}
-		shared.armReadFailureAfterNextStageWrite = true
+		shared.armOnDiscoveryWrite = true
 
 		let newVault = "proj-129-restored"
+		let cred = Data(("sk_" + "test_index_marker_read_123456").utf8).base64EncodedData().withUnsafeBytes { SecretBytes(copying: $0) }
 		let res = await coord.restoreProject(
 			.create(VaultProject(id: newVault, name: "Restored129", path: "", environments: ["default": ["A": "1"]]), listed: true),
 			protectedRestore: VaultProtectedRestorePayload(
 				protection: ProtectionRecord(vaultId: newVault, generation: 1, public: [:], destinations: []),
-				brokerBindings: nil,
-				brokerCredentials: [],
+				brokerBindings: ProjectBindingsRecord(vaultId: newVault, generation: 1, projectLabel: "Restored129", bindings: [sampleHttpBinding(id: "h-129", environment: "default", key: "API_KEY")]),
+				brokerCredentials: [.init(vaultId: newVault, bindingId: "h-129", credential: cred)],
 				backupRawEnvironments: ["default": ["A": "1"]]
 			)
 		)
-		guard case .failure = res else {
-			Issue.record("Expected failure when index marker read fails before write, got \(res)")
+		guard case .failure(.keychainLocked) = res else {
+			Issue.record("Expected Stage 4 failure after Stage 3 index-marker read fault recovery, got \(res)")
 			return
 		}
+		#expect(shared.indexMarkerReadFaultFired)
 		// Pre-existing index marker and all 128 seeded projects MUST remain intact and listable.
 		#expect(shared.inner.data(VaultKeychainRecordContract.projectIndexMarkerAccount) != nil)
 		let listed = try kc.listProjectMetadataResult().get()
@@ -2640,15 +2671,35 @@ struct ProtectionAndBrokeredTests {
 			private let lock = NSLock()
 			var failDiscoveryReads = false
 			var failJournalWrites = false
+			var failDiscoveryWrites = false
+			var discoveryReadFaults = 0
+			var journalWriteFaults = 0
+			var discoveryWriteFaults = 0
 
 			func read(service: String, account: String) throws -> Data? {
-				if lock.withLock({ failDiscoveryReads }), account.hasPrefix(VaultKeychainRecordContract.projectDiscoveryPrefix) {
+				let shouldFail = lock.withLock { () -> Bool in
+					guard failDiscoveryReads, account.hasPrefix(VaultKeychainRecordContract.projectDiscoveryPrefix) else { return false }
+					discoveryReadFaults += 1
+					return true
+				}
+				if shouldFail {
 					throw KeychainStoreError.status(operation: "read", code: errSecInteractionNotAllowed)
 				}
 				return try inner.read(service: service, account: account)
 			}
 			func write(service: String, account: String, data: Data) throws {
-				if lock.withLock({ failJournalWrites }), account == "__vault_transaction_v3__" {
+				let shouldFail = lock.withLock { () -> Bool in
+					if failJournalWrites, account == "__vault_transaction_v3__" {
+						journalWriteFaults += 1
+						return true
+					}
+					if failDiscoveryWrites, account.hasPrefix(VaultKeychainRecordContract.projectDiscoveryPrefix) {
+						discoveryWriteFaults += 1
+						return true
+					}
+					return false
+				}
+				if shouldFail {
 					throw KeychainStoreError.status(operation: "write", code: errSecInteractionNotAllowed)
 				}
 				try inner.write(service: service, account: account, data: data)
@@ -2695,7 +2746,7 @@ struct ProtectionAndBrokeredTests {
 
 		let cred = Data(("sk_" + "test_shard_rollback_fail_123456").utf8).base64EncodedData().withUnsafeBytes { SecretBytes(copying: $0) }
 
-		for mode in ["read-fail", "write-fail"] {
+		for mode in ["read-fail", "journal-write-fail", "shard-target-write-fail"] {
 			let svc = "dev.lpm.vault.rollback-shard-\(mode)"
 			let shared = FailRollbackShardBackend()
 			let broker = TriggerOnStage4Broker()
@@ -2708,31 +2759,110 @@ struct ProtectionAndBrokeredTests {
 			) else { Issue.record("seed failed"); return }
 
 			broker.onStage4Failure = {
-				if mode == "read-fail" {
+				switch mode {
+				case "read-fail":
 					shared.failDiscoveryReads = true
-				} else {
+				case "journal-write-fail":
 					shared.failJournalWrites = true
+				default:
+					shared.failDiscoveryWrites = true
 				}
 			}
 			let vaultId = "proj-shard-fail-\(mode)"
+			let payload = VaultProtectedRestorePayload(
+				protection: ProtectionRecord(vaultId: vaultId, generation: 1, public: [:], destinations: []),
+				brokerBindings: ProjectBindingsRecord(vaultId: vaultId, generation: 1, projectLabel: "ShardFail", bindings: [sampleHttpBinding(id: "h-sf", environment: "default", key: "API_KEY")]),
+				brokerCredentials: [.init(vaultId: vaultId, bindingId: "h-sf", credential: cred)],
+				backupRawEnvironments: ["default": ["A": "1"]]
+			)
 			let res = await coord.restoreProject(
 				.create(VaultProject(id: vaultId, name: "ShardFail", path: "", environments: ["default": ["A": "1"]]), listed: true),
-				protectedRestore: VaultProtectedRestorePayload(
-					protection: ProtectionRecord(vaultId: vaultId, generation: 1, public: [:], destinations: []),
-					brokerBindings: ProjectBindingsRecord(vaultId: vaultId, generation: 1, projectLabel: "ShardFail", bindings: [sampleHttpBinding(id: "h-sf", environment: "default", key: "API_KEY")]),
-					brokerCredentials: [.init(vaultId: vaultId, bindingId: "h-sf", credential: cred)],
-					backupRawEnvironments: ["default": ["A": "1"]]
-				)
+				protectedRestore: payload
 			)
 			guard case .failure(.transactionOutcomeIndeterminate) = res else {
 				Issue.record("Expected transactionOutcomeIndeterminate when rollback shard \(mode) fails, got \(res)")
 				return
 			}
-			// Clear injected fault: metadata, discovery, and protection MUST all remain consistent!
+			// Verify the intended fault location actually fired.
+			switch mode {
+			case "read-fail": #expect(shared.discoveryReadFaults > 0)
+			case "journal-write-fail": #expect(shared.journalWriteFaults > 0)
+			default: #expect(shared.discoveryWriteFaults > 0)
+			}
+
+			// Clear injected fault.
 			shared.failDiscoveryReads = false
 			shared.failJournalWrites = false
-			let listed = try kc.listProjectMetadataResult().get()
-			#expect(Set(listed.map(\.id)) == ["seed-shared", vaultId])
+			shared.failDiscoveryWrites = false
+
+			if mode == "shard-target-write-fail" {
+				// The rollback journal committed before the target shard write failed; unlock maintenance
+				// recovers the committed journal, sweeps orphan companions/broker records, and retry succeeds.
+				let maint = try kc.maintainCompanionStorage().get()
+				#expect(maint.orphanDeletions > 0)
+				let listedAfterRecovery = try kc.listProjectMetadataResult().get()
+				#expect(listedAfterRecovery.map(\.id) == ["seed-shared"])
+				let retryCreate = await coord.restoreProject(
+					.create(VaultProject(id: vaultId, name: "ShardFail", path: "", environments: ["default": ["A": "1"]]), listed: true),
+					protectedRestore: payload
+				)
+				guard case .written = retryCreate else {
+					Issue.record("Expected create retry to succeed after shard-target recovery, got \(retryCreate)")
+					return
+				}
+			} else {
+				// Values rollback failed before commit: metadata, discovery, protection, AND broker
+				// bindings/credentials MUST all remain intact so merge retry succeeds once fault clears.
+				let listed = try kc.listProjectMetadataResult().get()
+				#expect(Set(listed.map(\.id)) == ["seed-shared", vaultId])
+				#expect(try kc.protectionRecordResult(vaultId: vaultId).get() != nil)
+				#expect(try broker.read(account: try BrokeredEngine.bindingsAccount(vaultId: vaultId)) != nil)
+				#expect(try broker.read(account: try BrokeredEngine.credentialsAccount(vaultId: vaultId)) != nil)
+				let retryMerge = await coord.restoreProject(
+					.merge(
+						vaultId: vaultId,
+						expected: ["default": ["A": "1"]],
+						merged: ["default": ["A": "1"]]
+					),
+					protectedRestore: payload
+				)
+				guard case .written = retryMerge else {
+					Issue.record("Expected merge retry to succeed after \(mode) fault cleared, got \(retryMerge)")
+					return
+				}
+			}
+		}
+
+		// Missing live metadata while discovery membership still exists MUST refuse payload-only rollback.
+		do {
+			let svc = "dev.lpm.vault.missing-meta-rollback"
+			let shared = FailRollbackShardBackend()
+			let broker = TriggerOnStage4Broker()
+			let kc = KeychainService(testingService: svc, backend: shared, brokerBackend: broker)
+			let coord = VaultPersistenceCoordinator(service: kc)
+			let vaultId = "proj-missing-meta"
+			broker.onStage4Failure = {
+				if let accounts = try? shared.inner.accounts(service: svc) {
+					for acct in accounts.keys where acct.hasPrefix(VaultKeychainRecordContract.projectMetadataPrefix) {
+						_ = try? shared.inner.delete(service: svc, account: acct)
+					}
+				}
+			}
+			let res = await coord.restoreProject(
+				.create(VaultProject(id: vaultId, name: "MissingMeta", path: "", environments: ["default": ["A": "1"]]), listed: true),
+				protectedRestore: VaultProtectedRestorePayload(
+					protection: ProtectionRecord(vaultId: vaultId, generation: 1, public: [:], destinations: []),
+					brokerBindings: ProjectBindingsRecord(vaultId: vaultId, generation: 1, projectLabel: "MissingMeta", bindings: [sampleHttpBinding(id: "h-mm", environment: "default", key: "API_KEY")]),
+					brokerCredentials: [.init(vaultId: vaultId, bindingId: "h-mm", credential: cred)],
+					backupRawEnvironments: ["default": ["A": "1"]]
+				)
+			)
+			guard case .failure(.transactionOutcomeIndeterminate) = res else {
+				Issue.record("Expected transactionOutcomeIndeterminate when metadata is missing with live discovery membership, got \(res)")
+				return
+			}
+			// Payload and protection MUST remain intact rather than leaving dangling discovery without payload.
+			#expect(shared.inner.data(vaultId) != nil)
 			#expect(try kc.protectionRecordResult(vaultId: vaultId).get() != nil)
 		}
 	}
@@ -2928,6 +3058,154 @@ struct ProtectionAndBrokeredTests {
 			}
 			// Broker protection must NOT have been deleted while shared protection remained behind.
 			#expect(try blockedBroker.read(account: try BrokeredEngine.protectionAccount(vaultId: blockedVault)) != nil)
+
+			// Case 4: Selective companion-delete fault (block journal writes + block ONLY deleting
+			// protectionAccount): direct fallback MUST stop before deleting markerAccount, and recovery
+			// via maintainCompanionStorage clears orphans so retry succeeds.
+			final class SelectiveDeleteBlockBackend: KeychainStoreBackend, @unchecked Sendable {
+				let base = JournalFaultSharedBackend()
+				private let lock = NSLock()
+				var blockedDeleteAccount: String?
+				var blockOnAddFailure = false
+				func read(service: String, account: String) throws -> Data? { try base.read(service: service, account: account) }
+				func write(service: String, account: String, data: Data) throws { try base.write(service: service, account: account, data: data) }
+				func write(service: String, account: String, data: Data, access: VaultCliAccess) throws { try base.write(service: service, account: account, data: data, access: access) }
+				func add(service: String, account: String, data: Data) throws { try base.add(service: service, account: account, data: data) }
+				func add(service: String, account: String, data: Data, access: VaultCliAccess) throws {
+					do {
+						try base.add(service: service, account: account, data: data, access: access)
+					} catch {
+						lock.withLock {
+							if blockOnAddFailure {
+								base.failNextJournalWrites = 10
+							}
+						}
+						throw error
+					}
+				}
+				@discardableResult
+				func delete(service: String, account: String) throws -> Bool {
+					if lock.withLock({ blockedDeleteAccount == account }) {
+						throw KeychainStoreError.status(operation: "delete", code: errSecInteractionNotAllowed)
+					}
+					return try base.delete(service: service, account: account)
+				}
+				func accounts(service: String) throws -> [String: VaultCliAccess] { try base.accounts(service: service) }
+				func cliAccess(service: String, account: String) throws -> VaultCliAccess { try base.cliAccess(service: service, account: account) }
+				func setCliAccess(service: String, account: String, access: VaultCliAccess) throws -> VaultCliAccess { try base.setCliAccess(service: service, account: account, access: access) }
+				func probe(service: String, account: String, openAccounts: [String]) -> KeychainProbeOutcome { base.probe(service: service, account: account, openAccounts: openAccounts) }
+			}
+
+			let selSvc = "dev.lpm.vault.cleanup-selective-delete"
+			let selVault = "proj-cleanup-selective"
+			let selProtAcct = try CompanionEngine.recordAccount(kind: "protection", vaultId: selVault)
+			let selMarkerAcct = try CompanionEngine.markerAccount(vaultId: selVault)
+			let selShared = SelectiveDeleteBlockBackend()
+			selShared.base.failPayloadAddOnce = true
+			selShared.blockOnAddFailure = true
+			selShared.blockedDeleteAccount = selProtAcct
+			let selBroker = TestBrokerKeychainBackend()
+			let selKC = KeychainService(testingService: selSvc, backend: selShared, brokerBackend: selBroker)
+			let selCoord = VaultPersistenceCoordinator(service: selKC)
+			let selPayload = VaultProtectedRestorePayload(
+				protection: ProtectionRecord(vaultId: selVault, generation: 1, public: [:], destinations: []),
+				brokerBindings: nil,
+				brokerCredentials: [],
+				backupRawEnvironments: ["default": ["A": "1"]]
+			)
+			let res4 = await selCoord.restoreProject(
+				.create(VaultProject(id: selVault, name: "SelectiveBlock", path: "", environments: ["default": ["A": "1"]]), listed: true),
+				protectedRestore: selPayload
+			)
+			guard case .failure(.transactionOutcomeIndeterminate) = res4 else {
+				Issue.record("Expected transactionOutcomeIndeterminate when protectionAccount delete fails, got \(res4)")
+				return
+			}
+			// Feature marker and broker protection MUST BOTH stay intact (never orphaned).
+			#expect(selShared.base.inner.data(selProtAcct) != nil)
+			#expect(selShared.base.inner.data(selMarkerAcct) != nil)
+			#expect(try selBroker.read(account: try BrokeredEngine.protectionAccount(vaultId: selVault)) != nil)
+			// Clear faults, run unlock maintenance, and verify retry succeeds.
+			selShared.blockedDeleteAccount = nil
+			selShared.base.failNextJournalWrites = 0
+			_ = try selKC.maintainCompanionStorage().get()
+			let retry4 = await selCoord.restoreProject(
+				.create(VaultProject(id: selVault, name: "SelectiveBlock", path: "", environments: ["default": ["A": "1"]]), listed: true),
+				protectedRestore: selPayload
+			)
+			guard case .written = retry4 else {
+				Issue.record("Expected retry after selective-delete recovery to succeed, got \(retry4)")
+				return
+			}
+
+			// Case 5: Blocking deletion of the committed cleanup transaction journal MUST report
+			// transactionOutcomeIndeterminate (never masked by direct fallback), and recovery allows retry.
+			let indetSvc = "dev.lpm.vault.cleanup-journal-indet"
+			let indetVault = "proj-cleanup-indet"
+			let indetPayload = VaultProtectedRestorePayload(
+				protection: ProtectionRecord(vaultId: indetVault, generation: 1, public: [:], destinations: []),
+				brokerBindings: nil,
+				brokerCredentials: [],
+				backupRawEnvironments: ["default": ["A": "1"]]
+			)
+			// Arm journal-delete blocking ONLY after Stage 3 add fails so Stage 1's marker transaction commits cleanly.
+			final class BlockJournalDeleteAfterAddFailBackend: KeychainStoreBackend, @unchecked Sendable {
+				let inner = RecordingSharedBackend()
+				private let lock = NSLock()
+				var failPayloadAddOnce = true
+				var blockJournalDelete = false
+				func read(service: String, account: String) throws -> Data? { try inner.read(service: service, account: account) }
+				func write(service: String, account: String, data: Data) throws { try inner.write(service: service, account: account, data: data) }
+				func write(service: String, account: String, data: Data, access: VaultCliAccess) throws { try inner.write(service: service, account: account, data: data, access: access) }
+				func add(service: String, account: String, data: Data) throws { try inner.add(service: service, account: account, data: data) }
+				func add(service: String, account: String, data: Data, access: VaultCliAccess) throws {
+					let shouldFail = lock.withLock { () -> Bool in
+						guard failPayloadAddOnce, !account.hasPrefix("__") else { return false }
+						failPayloadAddOnce = false
+						blockJournalDelete = true
+						return true
+					}
+					if shouldFail {
+						throw KeychainStoreError.status(operation: "add", code: errSecInteractionNotAllowed)
+					}
+					try inner.add(service: service, account: account, data: data, access: access)
+				}
+				@discardableResult
+				func delete(service: String, account: String) throws -> Bool {
+					if lock.withLock({ blockJournalDelete }), account == "__vault_transaction_v3__" {
+						throw KeychainStoreError.status(operation: "delete", code: errSecInteractionNotAllowed)
+					}
+					return try inner.delete(service: service, account: account)
+				}
+				func accounts(service: String) throws -> [String: VaultCliAccess] { try inner.accounts(service: service) }
+				func cliAccess(service: String, account: String) throws -> VaultCliAccess { try inner.cliAccess(service: service, account: account) }
+				func setCliAccess(service: String, account: String, access: VaultCliAccess) throws -> VaultCliAccess { try inner.setCliAccess(service: service, account: account, access: access) }
+				func probe(service: String, account: String, openAccounts: [String]) -> KeychainProbeOutcome { inner.probe(service: service, account: account, openAccounts: openAccounts) }
+			}
+			let jDelShared = BlockJournalDeleteAfterAddFailBackend()
+			let jDelBroker = TestBrokerKeychainBackend()
+			let jDelKC = KeychainService(testingService: indetSvc, backend: jDelShared, brokerBackend: jDelBroker)
+			let jDelCoord = VaultPersistenceCoordinator(service: jDelKC)
+			let res5 = await jDelCoord.restoreProject(
+				.create(VaultProject(id: indetVault, name: "JournalDelIndet", path: "", environments: ["default": ["A": "1"]]), listed: true),
+				protectedRestore: indetPayload
+			)
+			guard case .failure(.transactionOutcomeIndeterminate) = res5 else {
+				Issue.record("Expected transactionOutcomeIndeterminate when cleanup journal delete fails, got \(res5)")
+				return
+			}
+			#expect(jDelShared.inner.data("__vault_transaction_v3__") != nil)
+			jDelShared.blockJournalDelete = false
+			_ = try jDelKC.maintainCompanionStorage().get()
+			#expect(try jDelKC.listProjectMetadataResult().get().isEmpty)
+			let retry5 = await jDelCoord.restoreProject(
+				.create(VaultProject(id: indetVault, name: "JournalDelIndet", path: "", environments: ["default": ["A": "1"]]), listed: true),
+				protectedRestore: indetPayload
+			)
+			guard case .written = retry5 else {
+				Issue.record("Expected retry after cleanup journal recovery to succeed, got \(retry5)")
+				return
+			}
 		}
 	}
 }

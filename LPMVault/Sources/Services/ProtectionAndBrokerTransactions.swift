@@ -1221,24 +1221,30 @@ extension SharedKeychainStore {
 			var valuesCommitted = false
 			var valuesWriteAttempted = false
 
-			func runRollbackOp(_ op: () throws -> Void) -> Bool {
+			enum RollbackOpOutcome {
+				case succeeded
+				case failedPreCommit
+				case indeterminate
+			}
+
+			func runRollbackOp(_ op: () throws -> Void) -> RollbackOpOutcome {
 				for attempt in 0..<2 {
 					do {
 						try op()
-						return true
+						return .succeeded
 					} catch KeychainStoreError.transactionOutcomeIndeterminate {
-						return false
+						return .indeterminate
 					} catch {
-						if attempt == 1 { return false }
+						if attempt == 1 { return .failedPreCommit }
 					}
 				}
-				return false
+				return .failedPreCommit
 			}
 
 			func rollbackRestoreStages() -> Bool {
 				// If Stage 3 committed (or attempted creating a new project's values),
-				// roll values back FIRST before touching protection or marker so newly
-				// written secrets can never be left unprotected in the shared group.
+				// roll values back FIRST before touching broker items, protection, or
+				// marker so surviving values keep verifiable protection and broker state.
 				var valuesRolledBack = !valuesCommitted && !(valuesWriteAttempted && !existsLocally)
 				if valuesCommitted || (valuesWriteAttempted && !existsLocally) {
 					if existsLocally, let priorValuesData {
@@ -1253,18 +1259,18 @@ extension SharedKeychainStore {
 						}
 						if runRollbackOp({
 							try applyVaultTransaction(restoreValues, history: nil, allowOmittedHistoryForBrokerPurge: true)
-						}) {
+						}) == .succeeded {
 							clearHistoryScopeUnlocked(vaultId: vaultId)
 							valuesRolledBack = true
 						}
 					} else if !existsLocally {
-						let rolledBack: Bool
+						let outcome: RollbackOpOutcome
 						if valuesCommitted, let rollbackListedCreateIndexAndPayload {
-							rolledBack = runRollbackOp {
+							outcome = runRollbackOp {
 								try rollbackListedCreateIndexAndPayload()
 							}
 						} else {
-							rolledBack = runRollbackOp {
+							outcome = runRollbackOp {
 								try applyVaultTransaction(
 									[.delete(account: vaultId)],
 									history: nil,
@@ -1273,7 +1279,7 @@ extension SharedKeychainStore {
 							}
 						}
 						let deletedOk: Bool
-						if rolledBack {
+						if outcome == .succeeded {
 							do { deletedOk = (try readUnlocked(account: vaultId)) == nil } catch { deletedOk = false }
 						} else {
 							deletedOk = false
@@ -1286,36 +1292,37 @@ extension SharedKeychainStore {
 					}
 				}
 
+				// Keep broker items, protection, and marker intact if values rollback failed so
+				// secrets never fail open and surviving state remains verifiable for merge retry.
+				guard valuesRolledBack else { return false }
+
 				var brokerItemsRolledBack = true
 				if let brokerStore, hasBrokerItems {
 					if let priorBrokerBindingsRaw {
-						if !runRollbackOp({ try brokerStore.writeValidatedBindings(raw: priorBrokerBindingsRaw, vaultId: vaultId) }) {
+						if runRollbackOp({ try brokerStore.writeValidatedBindings(raw: priorBrokerBindingsRaw, vaultId: vaultId) }) != .succeeded {
 							brokerItemsRolledBack = false
 						}
 					} else {
-						if !runRollbackOp({ _ = try brokerStore.deleteBindings(vaultId: vaultId) }) {
+						if runRollbackOp({ _ = try brokerStore.deleteBindings(vaultId: vaultId) }) != .succeeded {
 							brokerItemsRolledBack = false
 						}
 					}
 					if let priorBrokerCredentials {
-						if !runRollbackOp({
+						if runRollbackOp({
 							try brokerStore.writeCredentials(
 								vaultId: vaultId,
 								record: priorBrokerCredentials,
 								access: priorBrokerCredentialsAccess
 							)
-						}) {
+						}) != .succeeded {
 							brokerItemsRolledBack = false
 						}
 					} else {
-						if !runRollbackOp({ _ = try brokerStore.deleteCredentials(vaultId: vaultId) }) {
+						if runRollbackOp({ _ = try brokerStore.deleteCredentials(vaultId: vaultId) }) != .succeeded {
 							brokerItemsRolledBack = false
 						}
 					}
 				}
-
-				// Keep protection and marker intact if values rollback failed so secrets never fail open.
-				guard valuesRolledBack else { return false }
 
 				var sharedRolledBack = true
 				if existsLocally {
@@ -1335,9 +1342,9 @@ extension SharedKeychainStore {
 					} else {
 						sharedRestore.append(.delete(account: brokeredMirrorAccount))
 					}
-					sharedRolledBack = runRollbackOp {
+					sharedRolledBack = runRollbackOp({
 						try applyVaultTransaction(sharedRestore, history: nil, allowOmittedHistoryForBrokerPurge: true)
-					}
+					}) == .succeeded
 				} else {
 					let createdSnapshot = accountsCreatedDuringRestore
 					let modifiedSnapshot = accountsModifiedDuringRestore
@@ -1348,12 +1355,19 @@ extension SharedKeychainStore {
 					}
 					if !createdToDelete.isEmpty {
 						let deletes = createdToDelete.sorted().map { VaultKeychainMutation.delete(account: $0) }
-						if !runRollbackOp({
+						switch runRollbackOp({
 							try applyVaultTransaction(deletes, history: nil, allowOmittedHistoryForBrokerPurge: true)
 						}) {
-							// If journaled cleanup itself could not commit (for example a blocked
-							// journal write), fall back to deleting only records this restore created,
-							// removing companion records before the feature marker.
+						case .succeeded:
+							break
+						case .indeterminate:
+							// Never mask an indeterminate journal outcome with direct deletes; keep
+							// broker protection intact and report indeterminate to the caller.
+							sharedRolledBack = false
+						case .failedPreCommit:
+							// Journaled cleanup failed before committing (e.g. blocked journal write).
+							// Fall back to ordered verified deletes of newly created records, stopping
+							// before deleting the feature marker if any companion delete fails.
 							let orderedDeletes = createdToDelete.sorted { lhs, rhs in
 								let lhsMarker = lhs == markerAccount
 								let rhsMarker = rhs == markerAccount
@@ -1361,8 +1375,9 @@ extension SharedKeychainStore {
 								return lhs < rhs
 							}
 							for account in orderedDeletes {
-								if !runRollbackOp({ try deleteVerifiedUnlocked(account: account) }) {
+								if runRollbackOp({ try deleteVerifiedUnlocked(account: account) }) != .succeeded {
 									sharedRolledBack = false
+									break
 								}
 							}
 						}
@@ -1371,7 +1386,7 @@ extension SharedKeychainStore {
 					if sharedRolledBack {
 						// Restore ONLY pre-existing vaultId-owned records that THIS restore actually modified.
 						for snap in preExistingCreateSnapshots where modifiedSnapshot.contains(snap.account) {
-							let ok = runRollbackOp {
+							let outcome = runRollbackOp {
 								let currentListing = try listingUnlocked()
 								let currentData = try readUnlocked(account: snap.account)
 								let currentAccess: VaultCliAccess? = {
@@ -1382,7 +1397,7 @@ extension SharedKeychainStore {
 									try writeVerifiedUnlocked(account: snap.account, data: snap.data, access: snap.access)
 								}
 							}
-							if !ok { sharedRolledBack = false }
+							if outcome != .succeeded { sharedRolledBack = false }
 						}
 					}
 				}
@@ -1393,14 +1408,14 @@ extension SharedKeychainStore {
 				var brokerProtectionRolledBack = true
 				if let brokerStore, payload.protection != nil {
 					if let priorBrokerProtectionRaw {
-						brokerProtectionRolledBack = runRollbackOp {
+						brokerProtectionRolledBack = runRollbackOp({
 							let account = try brokeredCall { try BrokeredEngine.protectionAccount(vaultId: vaultId) }
 							try brokerStore.backend.write(account: account, data: priorBrokerProtectionRaw, access: .automatic)
-						}
+						}) == .succeeded
 					} else {
-						brokerProtectionRolledBack = runRollbackOp {
+						brokerProtectionRolledBack = runRollbackOp({
 							_ = try brokerStore.deleteProtection(vaultId: vaultId)
-						}
+						}) == .succeeded
 					}
 				}
 				return brokerItemsRolledBack && brokerProtectionRolledBack

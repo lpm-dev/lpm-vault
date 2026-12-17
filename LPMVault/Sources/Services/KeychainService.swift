@@ -5616,58 +5616,74 @@ final class KeychainService: KeychainServiceProtocol, @unchecked Sendable {
 
 	private func rollbackListedCreateIndexAndPayloadThrowing(vaultId: String) throws {
 		var mutations: [VaultKeychainMutation] = [.delete(account: vaultId)]
-		if let markerData = try readItemThrowing(account: Self.projectIndexMarkerAccount) {
-			var state = try decodeProjectIndexMarker(markerData)
-			if let metadata = try readProjectMetadataRecordThrowing(vaultId: vaultId, state: state) {
-				guard let shardSnapshot = try readProjectDiscoveryShardThrowing(
-					shard: metadata.record.discoveryShard,
-					state: state
-				), shardSnapshot.envelope.ids.filter({ $0 == vaultId }).count == 1
-				else {
-					throw KeychainStoreError.status(
-						operation: "validate project discovery", code: errSecDecode)
+		guard let markerData = try readItemThrowing(account: Self.projectIndexMarkerAccount) else {
+			throw KeychainStoreError.transactionOutcomeIndeterminate
+		}
+		var state = try decodeProjectIndexMarker(markerData)
+		if let metadata = try readProjectMetadataRecordThrowing(vaultId: vaultId, state: state) {
+			guard let shardSnapshot = try readProjectDiscoveryShardThrowing(
+				shard: metadata.record.discoveryShard,
+				state: state
+			), shardSnapshot.envelope.ids.filter({ $0 == vaultId }).count == 1
+			else {
+				throw KeychainStoreError.status(
+					operation: "validate project discovery", code: errSecDecode)
+			}
+			let metadataAccount = projectMetadataAccount(
+				storageID: state.marker.storageId,
+				vaultId: vaultId
+			)
+			let shardAccount = projectDiscoveryAccount(
+				storageID: state.marker.storageId,
+				shard: metadata.record.discoveryShard
+			)
+			var updatedShard = shardSnapshot.envelope
+			updatedShard.ids.removeAll { $0 == vaultId }
+			let deactivatesShard = updatedShard.ids.isEmpty
+			let previousWritableShard = state.marker.writableShard
+			if deactivatesShard {
+				state.marker.activeShards.removeAll { $0 == metadata.record.discoveryShard }
+				if state.marker.writableShard == metadata.record.discoveryShard {
+					state.marker.writableShard = nil
 				}
-				let metadataAccount = projectMetadataAccount(
-					storageID: state.marker.storageId,
-					vaultId: vaultId
-				)
-				let shardAccount = projectDiscoveryAccount(
-					storageID: state.marker.storageId,
-					shard: metadata.record.discoveryShard
-				)
-				var updatedShard = shardSnapshot.envelope
-				updatedShard.ids.removeAll { $0 == vaultId }
-				let deactivatesShard = updatedShard.ids.isEmpty
-				let previousWritableShard = state.marker.writableShard
-				if deactivatesShard {
-					state.marker.activeShards.removeAll { $0 == metadata.record.discoveryShard }
-					if state.marker.writableShard == metadata.record.discoveryShard {
-						state.marker.writableShard = nil
-					}
-				} else if shardSnapshot.envelope.ids.count == Self.maximumProjectDiscoveryShardSize,
-					state.marker.writableShard == nil
-				{
-					state.marker.writableShard = metadata.record.discoveryShard
-				}
-				let markerChanged = deactivatesShard || state.marker.writableShard != previousWritableShard
-				mutations.append(.delete(account: metadataAccount))
-				if deactivatesShard {
-					mutations.append(.delete(account: shardAccount))
+			} else if shardSnapshot.envelope.ids.count == Self.maximumProjectDiscoveryShardSize,
+				state.marker.writableShard == nil
+			{
+				state.marker.writableShard = metadata.record.discoveryShard
+			}
+			let markerChanged = deactivatesShard || state.marker.writableShard != previousWritableShard
+			mutations.append(.delete(account: metadataAccount))
+			if deactivatesShard {
+				mutations.append(.delete(account: shardAccount))
+				mutations.append(.write(
+					account: Self.projectIndexMarkerAccount,
+					data: try JSONEncoder().encode(state.marker)
+				))
+			} else {
+				mutations.append(.write(
+					account: shardAccount,
+					data: try JSONEncoder().encode(updatedShard)
+				))
+				if markerChanged {
 					mutations.append(.write(
 						account: Self.projectIndexMarkerAccount,
 						data: try JSONEncoder().encode(state.marker)
 					))
-				} else {
-					mutations.append(.write(
-						account: shardAccount,
-						data: try JSONEncoder().encode(updatedShard)
-					))
-					if markerChanged {
-						mutations.append(.write(
-							account: Self.projectIndexMarkerAccount,
-							data: try JSONEncoder().encode(state.marker)
-						))
-					}
+				}
+			}
+		} else {
+			// If metadata is missing for a committed listed create, confirm that vaultId
+			// is also absent from every active discovery shard before deleting its payload;
+			// otherwise refuse payload-only deletion to avoid dangling discovery membership.
+			for shard in state.marker.activeShards {
+				guard let shardSnapshot = try readProjectDiscoveryShardThrowing(
+					shard: shard,
+					state: state
+				) else {
+					throw KeychainStoreError.transactionOutcomeIndeterminate
+				}
+				if shardSnapshot.envelope.ids.contains(vaultId) {
+					throw KeychainStoreError.transactionOutcomeIndeterminate
 				}
 			}
 		}
