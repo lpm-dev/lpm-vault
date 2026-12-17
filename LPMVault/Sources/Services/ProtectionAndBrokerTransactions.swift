@@ -1183,6 +1183,7 @@ extension SharedKeychainStore {
 				// roll values back FIRST before touching protection or marker so newly
 				// written secrets can never be left unprotected in the shared group.
 				var valuesRolledBack = !valuesCommitted && !(valuesWriteAttempted && !existsLocally)
+				var ranCreatedProjectRollback = false
 				if valuesCommitted || (valuesWriteAttempted && !existsLocally) {
 					if existsLocally, let priorValuesData {
 						var restoreValues: [VaultKeychainMutation] = [.write(account: vaultId, data: priorValuesData)]
@@ -1200,16 +1201,17 @@ extension SharedKeychainStore {
 						}
 					} else if !existsLocally {
 						var deletedOk = false
-						if let rollbackCreatedProject {
+						if valuesCommitted, let rollbackCreatedProject {
 							if (try? rollbackCreatedProject()) != nil {
 								do { deletedOk = (try readUnlocked(account: vaultId)) == nil } catch { deletedOk = false }
+								ranCreatedProjectRollback = deletedOk
 							}
 						}
 						if !deletedOk {
 							_ = try? applyVaultTransaction([.delete(account: vaultId)], history: nil, allowOmittedHistoryForBrokerPurge: true)
 							do { deletedOk = (try readUnlocked(account: vaultId)) == nil } catch { deletedOk = false }
 						}
-						if deletedOk {
+						if deletedOk && valuesCommitted {
 							clearHistoryScopeUnlocked(vaultId: vaultId)
 						}
 						valuesRolledBack = deletedOk
@@ -1248,7 +1250,7 @@ extension SharedKeychainStore {
 				guard valuesRolledBack else { return }
 
 				var sharedRestore: [VaultKeychainMutation] = []
-				if let localMarker {
+				if let localMarker, !ranCreatedProjectRollback {
 					sharedRestore.append(.write(account: markerAccount, data: localMarker))
 				} else {
 					sharedRestore.append(.delete(account: markerAccount))
@@ -1270,7 +1272,8 @@ extension SharedKeychainStore {
 					let deletes = sharedRestore.filter { $0.data == nil }
 					for mutation in writes {
 						if let data = mutation.data {
-							try? writeVerifiedUnlocked(account: mutation.account, data: data, access: .requireApproval)
+							let access: VaultCliAccess = (mutation.account == markerAccount) ? .automatic : .requireApproval
+							try? writeVerifiedUnlocked(account: mutation.account, data: data, access: access)
 						}
 					}
 					if !deletes.isEmpty {
@@ -1314,7 +1317,12 @@ extension SharedKeychainStore {
 
 					case .writeValues:
 						accountsWrittenDuringAdd.remove(vaultId)
-						valuesResult = try writeValues()
+						do {
+							valuesResult = try writeValues()
+						} catch {
+							valuesWriteAttempted = accountsWrittenDuringAdd.remove(vaultId) != nil
+							throw error
+						}
 						let payloadWrittenByAdd = accountsWrittenDuringAdd.remove(vaultId) != nil
 						switch valuesResult {
 						case .written:

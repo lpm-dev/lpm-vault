@@ -1465,6 +1465,16 @@ final class InMemoryKeychainBackend: KeychainStoreBackend, @unchecked Sendable {
 		}
 	}
 
+	func add(service: String, account: String, data: Data, access: VaultCliAccess) throws {
+		try lock.withLock {
+			guard items[service]?[account] == nil else {
+				throw KeychainStoreError.status(operation: "add", code: errSecDuplicateItem)
+			}
+			items[service, default: [:]][account] = data
+			approvals[service, default: [:]][account] = access
+		}
+	}
+
 	@discardableResult
 	func delete(service: String, account: String) throws -> Bool {
 		lock.withLock {

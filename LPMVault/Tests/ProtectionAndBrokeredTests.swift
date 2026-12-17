@@ -1675,10 +1675,11 @@ struct ProtectionAndBrokeredTests {
 			environments: ["default": ["OLD": "1"]],
 			source: VaultHistorySource(.set)
 		) else { Issue.record("create failed"); return }
-		// Delete ONLY the values item so index metadata remains orphaned.
+		// Delete ONLY the values item so index metadata and history remain orphaned.
 		_ = try sharedOrphan.delete(service: "dev.lpm.vault.orphan-meta", account: orphanVault)
 		let orphanMarker = try CompanionEngine.markerAccount(vaultId: orphanVault)
 		let priorOrphanMarker = sharedOrphan.data(orphanMarker)
+		let priorOrphanAccounts = try sharedOrphan.accounts(service: "dev.lpm.vault.orphan-meta")
 
 		let resOrphan = await coordinatorOrphan.restoreProject(
 			.create(VaultProject(id: orphanVault, name: "OrphanMeta", path: "", environments: ["default": ["BACKUP_SECRET": "must-not-linger"]]), listed: true),
@@ -1696,6 +1697,72 @@ struct ProtectionAndBrokeredTests {
 		#expect(sharedOrphan.data(orphanVault) == nil)
 		#expect(try keychainOrphan.protectionRecordResult(vaultId: orphanVault).get() == nil)
 		#expect(sharedOrphan.data(orphanMarker) == priorOrphanMarker)
+		// Every pre-existing orphan record (history, metadata, discovery shard, and automatic marker) MUST survive intact.
+		let afterOrphanAccounts = try sharedOrphan.accounts(service: "dev.lpm.vault.orphan-meta")
+		#expect(afterOrphanAccounts == priorOrphanAccounts)
+		#expect(afterOrphanAccounts[orphanMarker] == .automatic)
+
+		// 1b. Competing insertion between pre-check read and atomic add: rollback MUST NOT delete the competing writer's payload.
+		final class CompetingWriterOnAddBackend: KeychainStoreBackend, @unchecked Sendable {
+			let inner = RecordingSharedBackend()
+			let targetAccount: String
+			let competingPayload: Data
+			private let lock = NSLock()
+			var injected = false
+
+			init(targetAccount: String, competingPayload: Data) {
+				self.targetAccount = targetAccount
+				self.competingPayload = competingPayload
+			}
+
+			func read(service: String, account: String) throws -> Data? { try inner.read(service: service, account: account) }
+			func write(service: String, account: String, data: Data) throws { try inner.write(service: service, account: account, data: data) }
+			func write(service: String, account: String, data: Data, access: VaultCliAccess) throws { try inner.write(service: service, account: account, data: data, access: access) }
+			func add(service: String, account: String, data: Data) throws { try inner.add(service: service, account: account, data: data) }
+			func add(service: String, account: String, data: Data, access: VaultCliAccess) throws {
+				if account == targetAccount {
+					let shouldInject = lock.withLock { () -> Bool in
+						guard !injected else { return false }
+						injected = true
+						return true
+					}
+					if shouldInject {
+						try inner.add(service: service, account: account, data: competingPayload, access: .requireApproval)
+					}
+				}
+				try inner.add(service: service, account: account, data: data, access: access)
+			}
+			@discardableResult
+			func delete(service: String, account: String) throws -> Bool { try inner.delete(service: service, account: account) }
+			func accounts(service: String) throws -> [String: VaultCliAccess] { try inner.accounts(service: service) }
+			func cliAccess(service: String, account: String) throws -> VaultCliAccess { try inner.cliAccess(service: service, account: account) }
+			func setCliAccess(service: String, account: String, access: VaultCliAccess) throws -> VaultCliAccess { try inner.setCliAccess(service: service, account: account, access: access) }
+			func probe(service: String, account: String, openAccounts: [String]) -> KeychainProbeOutcome { inner.probe(service: service, account: account, openAccounts: openAccounts) }
+		}
+
+		let raceVault = "proj-competing-add"
+		let competingPayload = Data("{\"environments\":{\"default\":{\"WINNER\":\"competing-writer\"}}}".utf8)
+		let sharedRace = CompetingWriterOnAddBackend(targetAccount: raceVault, competingPayload: competingPayload)
+		let brokerRace = TestBrokerKeychainBackend()
+		let keychainRace = KeychainService(testingService: "dev.lpm.vault.competing-add", backend: sharedRace, brokerBackend: brokerRace)
+		let coordinatorRace = VaultPersistenceCoordinator(service: keychainRace)
+		let resRace = await coordinatorRace.restoreProject(
+			.create(VaultProject(id: raceVault, name: "RaceAdd", path: "", environments: ["default": ["LOSER": "backup"]]), listed: true),
+			protectedRestore: VaultProtectedRestorePayload(
+				protection: ProtectionRecord(vaultId: raceVault, generation: 1, public: [:], destinations: []),
+				brokerBindings: nil,
+				brokerCredentials: [],
+				backupRawEnvironments: ["default": ["LOSER": "backup"]]
+			)
+		)
+		guard case .failure(.duplicateItem) = resRace else {
+			Issue.record("Expected duplicateItem from competing writer add, got \(resRace)")
+			return
+		}
+		#expect(sharedRace.inner.data(raceVault) == competingPayload)
+		#expect(try keychainRace.protectionRecordResult(vaultId: raceVault).get() == nil)
+		let raceMarker = try CompanionEngine.markerAccount(vaultId: raceVault)
+		#expect(sharedRace.inner.data(raceMarker) == nil)
 
 		// 2. Pre-write auth failure on hidden-listing existing item: rollback MUST NOT delete existing payload.
 		final class HiddenListingFailFirstReadBackend: KeychainStoreBackend, @unchecked Sendable {
@@ -1872,8 +1939,8 @@ struct ProtectionAndBrokeredTests {
 				backupRawEnvironments: ["default": ["EXTRA": "safe"]]
 			)
 		)
-		guard case .failure = resWithRaw else {
-			Issue.record("Expected restore with wrong-vault local credentials (alias path) to fail closed, got \(resWithRaw)")
+		guard case .failure(.brokered(let aliasErrCode, _)) = resWithRaw, aliasErrCode == "backup.restore_refused" else {
+			Issue.record("Expected backup.restore_refused for wrong-vault local credentials (alias path), got \(resWithRaw)")
 			return
 		}
 		// 2. Preservation path (empty incoming raw + incoming broker item preserving local pg-1): also fails closed.
@@ -1890,8 +1957,8 @@ struct ProtectionAndBrokeredTests {
 				backupRawEnvironments: [:]
 			)
 		)
-		guard case .failure = resPreservationOnly else {
-			Issue.record("Expected restore with wrong-vault local credentials (preservation path) to fail closed, got \(resPreservationOnly)")
+		guard case .failure(.brokered(let preserveErrCode, _)) = resPreservationOnly, preserveErrCode == "brokered.invalid_credentials" else {
+			Issue.record("Expected brokered.invalid_credentials for wrong-vault local credentials (preservation path), got \(resPreservationOnly)")
 			return
 		}
 	}

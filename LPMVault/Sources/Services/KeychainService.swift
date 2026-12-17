@@ -906,6 +906,7 @@ protocol KeychainStoreBackend {
 	func readClaimingAccess(service: String, account: String) throws -> (data: Data, access: VaultCliAccess)?
 	func write(service: String, account: String, data: Data) throws
 	func add(service: String, account: String, data: Data) throws
+	func add(service: String, account: String, data: Data, access: VaultCliAccess) throws
 	@discardableResult
 	func delete(service: String, account: String) throws -> Bool
 	/// Every account of `service` with its CLI access, read from item
@@ -1042,6 +1043,16 @@ extension KeychainStoreBackend {
 			throw KeychainStoreError.status(operation: "preserve CLI approval", code: errSecUnimplemented)
 		}
 		try write(service: service, account: account, data: data)
+	}
+	func add(service: String, account: String, data: Data, access: VaultCliAccess) throws {
+		guard access == .automatic else {
+			guard try read(service: service, account: account) == nil else {
+				throw KeychainStoreError.status(operation: "add", code: errSecDuplicateItem)
+			}
+			try write(service: service, account: account, data: data, access: access)
+			return
+		}
+		try add(service: service, account: account, data: data)
 	}
 }
 
@@ -1464,6 +1475,21 @@ struct SecurityKeychainStoreBackend: KeychainStoreBackend, LPMHomeKeychain {
 		let status = SecItemAdd(query as CFDictionary, nil)
 		guard status == errSecSuccess else {
 			throw KeychainStoreError.status(operation: "add", code: status)
+		}
+	}
+
+	func add(service: String, account: String, data: Data, access: VaultCliAccess) throws {
+		guard access == .requireApproval else {
+			try add(service: service, account: account, data: data)
+			return
+		}
+		var query = Self.identityQuery(service: service, account: account)
+		query[kSecValueData as String] = data
+		let attributes = try Self.approvalAttributes(access)
+		query.merge(attributes) { _, replacement in replacement }
+		let status = SecItemAdd(query as CFDictionary, nil)
+		guard status == errSecSuccess else {
+			throw KeychainStoreError.status(operation: "add approved env", code: status)
 		}
 	}
 
@@ -2654,8 +2680,8 @@ final class SharedKeychainStore: @unchecked Sendable {
 				throw KeychainStoreError.status(operation: "add", code: errSecDuplicateItem)
 			}
 			forgetVersionUnlocked(account)
+			try backend.add(service: service, account: account, data: data, access: access)
 			accountsWrittenDuringAdd.insert(account)
-			try backend.write(service: service, account: account, data: data, access: access)
 			guard try backend.read(service: service, account: account) == data,
 				try backend.cliAccess(service: service, account: account) == access
 			else { throw KeychainStoreError.integrityValidationFailed }
