@@ -1702,6 +1702,84 @@ struct ProtectionAndBrokeredTests {
 		#expect(afterOrphanAccounts == priorOrphanAccounts)
 		#expect(afterOrphanAccounts[orphanMarker] == .automatic)
 
+		// 1a. Stage 4 rollback over orphan records (both listed and hidden restores):
+		//     inject failure on the 2nd broker bindings write so Stage 3 commits and Stage 4 fails.
+		//     Every pre-existing record (history key, head, part, marker, and for hidden also metadata + shard)
+		//     MUST survive with exact original bytes and access policy, while newly written payload & protection vanish.
+		final class FailSecondBindingsWriteBrokerBackend: BrokerKeychainItemBackend, @unchecked Sendable {
+			let inner = TestBrokerKeychainBackend()
+			private let lock = NSLock()
+			var bindingsWrites = 0
+
+			func read(account: String) throws -> Data? { try inner.read(account: account) }
+			func write(account: String, data: Data, access: VaultCliAccess) throws {
+				if account.hasPrefix("bindings:") {
+					let count = lock.withLock { () -> Int in
+						bindingsWrites += 1
+						return bindingsWrites
+					}
+					if count == 2 {
+						throw KeychainStoreError.status(operation: "write", code: errSecInteractionNotAllowed)
+					}
+				}
+				try inner.write(account: account, data: data, access: access)
+			}
+			@discardableResult
+			func delete(account: String) throws -> Bool { try inner.delete(account: account) }
+			func listing() throws -> [String: Result<VaultCliAccess, KeychainStoreError>] { try inner.listing() }
+			func cliAccess(account: String) throws -> VaultCliAccess { try inner.cliAccess(account: account) }
+			func setCliAccess(account: String, access: VaultCliAccess) throws -> VaultCliAccess { try inner.setCliAccess(account: account, access: access) }
+		}
+
+		for (caseName, listed, dropMetadata) in [("listed", true, true), ("hidden", false, false)] {
+			let svcName = "dev.lpm.vault.stage4-orphan-\(caseName)"
+			let sharedS4 = RecordingSharedBackend()
+			let brokerS4 = FailSecondBindingsWriteBrokerBackend()
+			let kcS4 = KeychainService(testingService: svcName, backend: sharedS4, brokerBackend: brokerS4)
+			let coordS4 = VaultPersistenceCoordinator(service: kcS4)
+			let vId = "proj-s4-orphan-\(caseName)"
+			guard case .success = kcS4.createEnvironments(
+				vaultId: vId, projectName: "Stage4Orphan", projectPath: "",
+				environments: ["default": ["ORIG": "1"]],
+				source: VaultHistorySource(.set)
+			) else { Issue.record("seed create failed"); return }
+			_ = try sharedS4.delete(service: svcName, account: vId)
+			if dropMetadata {
+				let allBeforeDrop = try sharedS4.accounts(service: svcName)
+				for acct in allBeforeDrop.keys where acct.hasPrefix(VaultKeychainRecordContract.projectMetadataPrefix) {
+					_ = try sharedS4.delete(service: svcName, account: acct)
+				}
+			}
+			let beforeAccess = try sharedS4.accounts(service: svcName)
+			var beforeBytes: [String: Data] = [:]
+			for acct in beforeAccess.keys {
+				beforeBytes[acct] = sharedS4.data(acct)
+			}
+
+			let incomingBinding = sampleHttpBinding(id: "http-s4", environment: "default", key: "API_KEY")
+			let incomingCred = Data(("sk_" + "test_stage4_orphan_123456").utf8).base64EncodedData().withUnsafeBytes { SecretBytes(copying: $0) }
+			let resS4 = await coordS4.restoreProject(
+				.create(VaultProject(id: vId, name: "Stage4Orphan", path: "", environments: ["default": ["NEW": "2"]]), listed: listed),
+				protectedRestore: VaultProtectedRestorePayload(
+					protection: ProtectionRecord(vaultId: vId, generation: 1, public: [:], destinations: []),
+					brokerBindings: ProjectBindingsRecord(vaultId: vId, generation: 1, projectLabel: "Stage4Orphan", bindings: [incomingBinding]),
+					brokerCredentials: [.init(vaultId: vId, bindingId: "http-s4", credential: incomingCred)],
+					backupRawEnvironments: ["default": ["NEW": "2"]]
+				)
+			)
+			guard case .failure = resS4 else {
+				Issue.record("Expected Stage 4 failure for \(caseName) orphan restore, got \(resS4)")
+				return
+			}
+			let afterAccess = try sharedS4.accounts(service: svcName)
+			#expect(afterAccess == beforeAccess)
+			for (acct, expectedData) in beforeBytes {
+				#expect(sharedS4.data(acct) == expectedData)
+			}
+			#expect(sharedS4.data(vId) == nil)
+			#expect(try kcS4.protectionRecordResult(vaultId: vId).get() == nil)
+		}
+
 		// 1b. Competing insertion between pre-check read and atomic add: rollback MUST NOT delete the competing writer's payload.
 		final class CompetingWriterOnAddBackend: KeychainStoreBackend, @unchecked Sendable {
 			let inner = RecordingSharedBackend()

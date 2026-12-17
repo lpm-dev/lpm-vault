@@ -1046,11 +1046,7 @@ extension KeychainStoreBackend {
 	}
 	func add(service: String, account: String, data: Data, access: VaultCliAccess) throws {
 		guard access == .automatic else {
-			guard try read(service: service, account: account) == nil else {
-				throw KeychainStoreError.status(operation: "add", code: errSecDuplicateItem)
-			}
-			try write(service: service, account: account, data: data, access: access)
-			return
+			throw KeychainStoreError.status(operation: "add approved env", code: errSecUnimplemented)
 		}
 		try add(service: service, account: account, data: data)
 	}
@@ -4642,9 +4638,6 @@ final class KeychainService: KeychainServiceProtocol, @unchecked Sendable {
 					let account = self.projectMetadataAccount(storageID: state.marker.storageId, vaultId: vaultId)
 					guard let data = try self.readItemThrowing(account: account) else { return nil }
 					return .write(account: account, data: data)
-				},
-				rollbackCreatedProject: {
-					try self.removeProjectRecordsThrowing(vaultId: vaultId, deletePayload: true)
 				}
 			)
 		} catch let error as KeychainStoreError {

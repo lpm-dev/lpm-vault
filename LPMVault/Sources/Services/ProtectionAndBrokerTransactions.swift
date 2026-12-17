@@ -790,8 +790,7 @@ extension SharedKeychainStore {
 		home: LPMHome = .current,
 		preflightValues: () throws -> VaultRestoreWriteResult?,
 		writeValues: () throws -> VaultRestoreWriteResult,
-		snapshotPriorMetadata: (() throws -> VaultKeychainMutation?)? = nil,
-		rollbackCreatedProject: (() throws -> Void)? = nil
+		snapshotPriorMetadata: (() throws -> VaultKeychainMutation?)? = nil
 	) throws -> VaultRestoreWriteResult {
 		try VaultKeychainTransactionLock.withLock {
 			try ensureRecoveredUnlocked()
@@ -1175,6 +1174,27 @@ extension SharedKeychainStore {
 			let priorSyncMetadataData: Data? = (existsLocally && listing[syncAccount] != nil)
 				? try readUnlocked(account: syncAccount)
 				: nil
+			let preExistingAccounts = Set(listing.keys)
+			var preExistingCreateSnapshots: [(account: String, data: Data, access: VaultCliAccess)] = []
+			if !existsLocally {
+				let encodedVaultId = Data(vaultId.utf8).base64EncodedString()
+					.replacingOccurrences(of: "+", with: "-")
+					.replacingOccurrences(of: "/", with: "_")
+					.replacingOccurrences(of: "=", with: "")
+				for (account, accessResult) in listing.sorted(by: { $0.key < $1.key }) {
+					let isRelevant = account == markerAccount
+						|| account == protectionAccount
+						|| account == brokeredMirrorAccount
+						|| account == syncAccount
+						|| account == VaultKeychainRecordContract.projectIndexMarkerAccount
+						|| account.hasPrefix(VaultKeychainRecordContract.projectMetadataPrefix)
+						|| account.hasPrefix(VaultKeychainRecordContract.projectDiscoveryPrefix)
+						|| (account.hasPrefix("__vault_companion_v1__:") && account.hasSuffix(":\(encodedVaultId)"))
+					if isRelevant, case .success(let access) = accessResult, let data = try readUnlocked(account: account) {
+						preExistingCreateSnapshots.append((account: account, data: data, access: access))
+					}
+				}
+			}
 			var valuesCommitted = false
 			var valuesWriteAttempted = false
 
@@ -1183,7 +1203,6 @@ extension SharedKeychainStore {
 				// roll values back FIRST before touching protection or marker so newly
 				// written secrets can never be left unprotected in the shared group.
 				var valuesRolledBack = !valuesCommitted && !(valuesWriteAttempted && !existsLocally)
-				var ranCreatedProjectRollback = false
 				if valuesCommitted || (valuesWriteAttempted && !existsLocally) {
 					if existsLocally, let priorValuesData {
 						var restoreValues: [VaultKeychainMutation] = [.write(account: vaultId, data: priorValuesData)]
@@ -1200,18 +1219,10 @@ extension SharedKeychainStore {
 							valuesRolledBack = true
 						}
 					} else if !existsLocally {
-						var deletedOk = false
-						if valuesCommitted, let rollbackCreatedProject {
-							if (try? rollbackCreatedProject()) != nil {
-								do { deletedOk = (try readUnlocked(account: vaultId)) == nil } catch { deletedOk = false }
-								ranCreatedProjectRollback = deletedOk
-							}
-						}
-						if !deletedOk {
-							_ = try? applyVaultTransaction([.delete(account: vaultId)], history: nil, allowOmittedHistoryForBrokerPurge: true)
-							do { deletedOk = (try readUnlocked(account: vaultId)) == nil } catch { deletedOk = false }
-						}
-						if deletedOk && valuesCommitted {
+						_ = try? applyVaultTransaction([.delete(account: vaultId)], history: nil, allowOmittedHistoryForBrokerPurge: true)
+						let deletedOk: Bool
+						do { deletedOk = (try readUnlocked(account: vaultId)) == nil } catch { deletedOk = false }
+						if deletedOk {
 							clearHistoryScopeUnlocked(vaultId: vaultId)
 						}
 						valuesRolledBack = deletedOk
@@ -1249,35 +1260,45 @@ extension SharedKeychainStore {
 				// Keep protection and marker intact if values rollback failed so secrets never fail open.
 				guard valuesRolledBack else { return }
 
-				var sharedRestore: [VaultKeychainMutation] = []
-				if let localMarker, !ranCreatedProjectRollback {
-					sharedRestore.append(.write(account: markerAccount, data: localMarker))
-				} else {
-					sharedRestore.append(.delete(account: markerAccount))
-				}
-				if let priorSharedProtectionRaw {
-					sharedRestore.append(.write(account: protectionAccount, data: priorSharedProtectionRaw))
-				} else {
-					sharedRestore.append(.delete(account: protectionAccount))
-				}
-				if let sharedMirrorRaw {
-					sharedRestore.append(.write(account: brokeredMirrorAccount, data: sharedMirrorRaw))
-				} else {
-					sharedRestore.append(.delete(account: brokeredMirrorAccount))
-				}
 				if existsLocally {
+					var sharedRestore: [VaultKeychainMutation] = []
+					if let localMarker {
+						sharedRestore.append(.write(account: markerAccount, data: localMarker))
+					} else {
+						sharedRestore.append(.delete(account: markerAccount))
+					}
+					if let priorSharedProtectionRaw {
+						sharedRestore.append(.write(account: protectionAccount, data: priorSharedProtectionRaw))
+					} else {
+						sharedRestore.append(.delete(account: protectionAccount))
+					}
+					if let sharedMirrorRaw {
+						sharedRestore.append(.write(account: brokeredMirrorAccount, data: sharedMirrorRaw))
+					} else {
+						sharedRestore.append(.delete(account: brokeredMirrorAccount))
+					}
 					try? applyVaultTransaction(sharedRestore, history: nil)
 				} else {
-					let writes = sharedRestore.filter { $0.data != nil }
-					let deletes = sharedRestore.filter { $0.data == nil }
-					for mutation in writes {
-						if let data = mutation.data {
-							let access: VaultCliAccess = (mutation.account == markerAccount) ? .automatic : .requireApproval
-							try? writeVerifiedUnlocked(account: mutation.account, data: data, access: access)
+					let currentListing = (try? listingUnlocked()) ?? [:]
+					// Restore pre-existing records (including marker, history, metadata, and discovery shards)
+					// to their exact original bytes and access policies before removing newly created records.
+					for snap in preExistingCreateSnapshots {
+						let currentData = try? readUnlocked(account: snap.account)
+						let currentAccess: VaultCliAccess? = {
+							if case .success(let acc) = currentListing[snap.account] { return acc }
+							return nil
+						}()
+						if currentAccess != snap.access || currentData != snap.data {
+							try? writeVerifiedUnlocked(account: snap.account, data: snap.data, access: snap.access)
 						}
 					}
-					if !deletes.isEmpty {
-						try? applyVaultTransaction(deletes, history: nil)
+					var createdAccounts = Set(currentListing.keys).subtracting(preExistingAccounts)
+					if !(valuesCommitted || valuesWriteAttempted) {
+						createdAccounts.remove(vaultId)
+					}
+					if !createdAccounts.isEmpty {
+						let deletes = createdAccounts.sorted().map { VaultKeychainMutation.delete(account: $0) }
+						try? applyVaultTransaction(deletes, history: nil, allowOmittedHistoryForBrokerPurge: true)
 					}
 				}
 			}
