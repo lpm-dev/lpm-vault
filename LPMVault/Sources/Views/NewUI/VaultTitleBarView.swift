@@ -16,6 +16,8 @@ struct VaultTitleBarView: View {
 	var showsPublishMenu: Binding<Bool> = .constant(false)
 	/// Opens the project's All Keys, from its name in the breadcrumb.
 	var onShowAllKeys: () -> Void = {}
+	/// Opens the Active Sessions & Approvals panel.
+	var onOpenSessions: () -> Void = {}
 
 	private var project: VaultProject? { store.selectedProject }
 
@@ -107,6 +109,8 @@ struct VaultTitleBarView: View {
 				VaultBarButton(systemImage: "link", title: "Connect CLI", borderless: true, active: isConnectSheetPresented, action: onConnectCLI)
 					.help("Connect \(project.name) to the LPM CLI")
 			}
+
+			sessionsControl
 
 			if let version = updateChecker.availableUpdateVersion {
 				VaultBarButton(
@@ -314,6 +318,35 @@ struct VaultTitleBarView: View {
 			.init(id: .pull, title: "Pull from lpm.dev…", detail: "⇧⌘L", detailIsShortcut: true),
 			.init(id: .push, title: isOrganization ? "Share with Organization…" : "Push to lpm.dev…", detail: "⇧⌘P", detailIsShortcut: true),
 		]
+	}
+
+	@ViewBuilder
+	private var sessionsControl: some View {
+		let unreadAlerts = store.agentSnapshot?.unacknowledgedAlertCount ?? 0
+		let activeSessions = store.agentSnapshot?.hasOpenApprovalsOrSessions == true
+		let dotColor: Color? = unreadAlerts > 0 ? VaultPalette.redText : (activeSessions ? VaultPalette.greenTintText : nil)
+		Button(action: onOpenSessions) {
+			HStack(spacing: 5) {
+				if let dotColor {
+					VaultStatusDot(color: dotColor)
+				} else {
+					Image(systemName: "shield.lefthalf.filled")
+						.font(.system(size: 11.5, weight: .medium))
+				}
+				Text("Sessions")
+					.font(.system(size: 12.5))
+			}
+			.foregroundStyle(VaultPalette.textSecondary)
+			.padding(.horizontal, 8)
+			.frame(height: 28)
+			.contentShape(Rectangle())
+		}
+		.buttonStyle(VaultPressStyle())
+		.help(unreadAlerts > 0
+			? "\(unreadAlerts.counted("unread security alert")) in Sessions"
+			: (activeSessions ? "Active CLI approvals or broker sessions are open" : "View active CLI approvals and broker sessions"))
+		.accessibilityLabel(unreadAlerts > 0 ? "Sessions, \(unreadAlerts) security alerts" : (activeSessions ? "Sessions, active" : "Sessions"))
+		.accessibilityIdentifier("vault-titlebar-sessions")
 	}
 
 	@ViewBuilder

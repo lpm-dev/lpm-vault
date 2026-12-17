@@ -18,6 +18,8 @@ struct VaultInspectorView: View {
 	var onOpenRules: (_ key: String) -> Void = { _ in }
 	/// Finds where the stored value of the key in an environment is used.
 	var onFindValue: (_ key: String, _ environment: String) -> Void = { _, _ in }
+	/// Opens the "Send through LPM" conversion / binding sheet.
+	var onSendThroughLPM: ((_ key: String, _ environment: String) -> Void)? = nil
 
 	var body: some View {
 		Group {
@@ -36,7 +38,8 @@ struct VaultInspectorView: View {
 					onAddElsewhere: onAddElsewhere,
 					onRenamed: onRenamed,
 					onOpenRules: onOpenRules,
-					onFindValue: onFindValue
+					onFindValue: onFindValue,
+					onSendThroughLPM: onSendThroughLPM
 				)
 				// Reveal and focus state belong to one key in one view of the project.
 				.id(VaultKeyEditor.Identity(projectID: project.id, key: key, environment: store.selectedEnvironment, singleEnvironment: singleEnvironment))
@@ -109,6 +112,7 @@ private struct VaultKeyEditor: View {
 	let onRenamed: (String, String) -> Void
 	let onOpenRules: (String) -> Void
 	let onFindValue: (String, String) -> Void
+	var onSendThroughLPM: ((String, String) -> Void)? = nil
 
 	@State private var revealedEnvironments: Set<String> = []
 	/// Whether the key looks secret, by its rules, its name and its stored
@@ -340,6 +344,23 @@ private struct VaultKeyEditor: View {
 					.lineLimit(1)
 			}
 			.foregroundStyle(VaultPalette.textTertiary)
+
+			if let badge = store.protectionBadge(for: key, in: store.selectedEnvironment, projectId: project.id) {
+				HStack(spacing: 8) {
+					VaultKeyProtectionBadge(kind: badge)
+					if let onSendThroughLPM, badge != .publicValue {
+						Button(badge == .throughLPM ? "Manage Binding…" : "Send Through LPM…") {
+							onSendThroughLPM(key, singleEnvironment ?? store.selectedEnvironment)
+						}
+						.buttonStyle(.plain)
+						.font(.system(size: 11.5, weight: .medium))
+						.foregroundStyle(VaultPalette.accentForeground)
+						.vaultPointingHand()
+					}
+					Spacer(minLength: 0)
+				}
+				.padding(.top, 8)
+			}
 		}
 		.padding(.leading, 16)
 		.padding(.trailing, 12)

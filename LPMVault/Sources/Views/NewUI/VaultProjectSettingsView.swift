@@ -63,7 +63,11 @@ struct VaultProjectSettingsView: View {
 						VaultHairline()
 						folderRow
 					}
-					section("SECURITY") { cliApprovalRow }
+					section("SECURITY") {
+						cliApprovalRow
+						VaultHairline()
+						secretHidingRow
+					}
 					section("HISTORY") { historyRow }
 					section("DANGER ZONE") { deleteRow }
 				}
@@ -77,7 +81,10 @@ struct VaultProjectSettingsView: View {
 			store.projectIcons.endDetailing(project.id)
 			chooseTask?.cancel()
 		}
-		.task(id: project.id) { await readHistory() }
+		.task(id: project.id) {
+			await readHistory()
+			await store.loadProtectionAndBrokerState(for: project.id)
+		}
 		.vaultConfirmation(isPresented: $confirmsHistoryOff) {
 			VaultConfirmation(
 				symbol: "clock.arrow.circlepath",
@@ -302,6 +309,34 @@ struct VaultProjectSettingsView: View {
 			.disabled(access == nil || store.isChangingCliAccess || !store.canUseLocalSecrets)
 			.help(VaultCliAccessPresentation(access: access).help)
 			.accessibilityValue(VaultCliAccessPresentation(access: access).accessibilityValue)
+		}
+	}
+
+	private var secretHidingRow: some View {
+		let isProtected = store.isProjectProtected(project.id)
+		let hasBindings = !store.brokerBindings(for: project.id).isEmpty
+		return row("Hide secrets from AI agents") {
+			VStack(alignment: .leading, spacing: 6) {
+				Text("Masks secret output and blocks raw reads from AI agents. Needs LPM CLI \(VaultStore.minimumProtectionCLIVersion) or newer.")
+				if isProtected, hasBindings {
+					Text("Remove brokered (Through LPM) bindings before turning hiding off.")
+						.foregroundStyle(VaultPalette.orangeTintText)
+				}
+				if let error = store.protectionActionError {
+					Text(error).foregroundStyle(VaultPalette.redText)
+				}
+			}
+		} controls: {
+			Toggle("Hide secrets from AI agents", isOn: Binding(
+				get: { isProtected },
+				set: { enabled in
+					Task { _ = await store.setProjectHidingEnabled(enabled, for: project) }
+				}
+			))
+			.toggleStyle(VaultSwitchStyle())
+			.controlSize(.small)
+			.disabled(store.isUpdatingProtection || !store.canUseLocalSecrets || (isProtected && hasBindings))
+			.accessibilityIdentifier("project-settings-hide-secrets")
 		}
 	}
 

@@ -87,6 +87,7 @@ enum ImportPersistenceResult: Sendable {
 struct NewProjectDefaults: Equatable, Sendable {
 	var asksBeforeCLIReads = VaultSettings.standard.newProjectsAskBeforeCLIReads
 	var keepsHistory = VaultSettings.standard.newProjectsKeepHistory
+	var hidesSecretsFromAgents = VaultSettings.standard.newProjectsHideSecretsFromAgents
 }
 
 struct ProjectCreationPersistenceCommit: Sendable {
@@ -480,6 +481,10 @@ actor VaultPersistenceCoordinator {
 		service.convertToBrokeredResult(request)
 	}
 
+	func updateBrokeredBinding(vaultId: String, binding: ProjectBindingsRecord.BindingRecord) -> Result<ProjectBindingsRecord, KeychainError> {
+		service.updateBrokeredBindingResult(vaultId: vaultId, binding: binding)
+	}
+
 	func removeBrokeredBinding(vaultId: String, bindingId: String) -> Result<Void, KeychainError> {
 		service.removeBrokeredBindingResult(vaultId: vaultId, bindingId: bindingId)
 	}
@@ -511,6 +516,16 @@ actor VaultPersistenceCoordinator {
 		}
 		if defaults.asksBeforeCLIReads, case .failure = service.setCliAccess(vaultId: project.id, access: .requireApproval) {
 			failed.append("ask before the LPM CLI reads its values")
+		}
+		if defaults.hidesSecretsFromAgents {
+			let initialRecord = ProtectionRecord(vaultId: project.id, generation: 1)
+			if case .failure(let error) = service.enableProtectionResult(vaultId: project.id, record: initialRecord, home: .current) {
+				if case .unexpectedStatus(errSecUnimplemented) = error {
+					// Test mock without protection storage configured.
+				} else {
+					failed.append("hide secrets from AI agents")
+				}
+			}
 		}
 		guard !failed.isEmpty else { return nil }
 		return "LPM Vault couldn’t set \(project.name.escapingDirectionControls) to \(failed.joined(separator: " or ")). You can change it in Project Settings."

@@ -778,6 +778,78 @@ extension SharedKeychainStore {
 		}
 	}
 
+	/// Updates an existing brokered binding's metadata (e.g. widening hosts,
+	/// path prefixes, placements, or TLS trust preset) while keeping its stored
+	/// credential bytes intact, bumping generation and updating the shared mirror.
+	func updateBrokeredBinding(
+		vaultId: String,
+		binding: ProjectBindingsRecord.BindingRecord
+	) throws -> ProjectBindingsRecord {
+		try VaultKeychainTransactionLock.withLock {
+			try ensureRecoveredUnlocked()
+			guard let brokerStore else {
+				throw KeychainStoreError.status(operation: "access broker Keychain group", code: errSecUnimplemented)
+			}
+			guard let existing = try brokerStore.readBindings(vaultId: vaultId),
+				let index = existing.record.bindings.firstIndex(where: { $0.id == binding.id })
+			else {
+				throw KeychainStoreError.brokered(
+					code: "brokered.binding_not_found",
+					message: "The brokered binding no longer exists."
+				)
+			}
+			guard let currentMarker = try markerUnlocked(vaultId) else {
+				throw KeychainStoreError.brokered(
+					code: "brokered.protection_required",
+					message: "Turn on secret hiding before editing brokered credentials."
+				)
+			}
+
+			var updated = existing.record
+			let nextGeneration = updated.generation + 1
+			var replacement = binding
+			replacement.generation = nextGeneration
+			updated.generation = nextGeneration
+			updated.bindings[index] = replacement
+
+			let updatedBindingsData = try brokeredCall { try updated.encoded() }
+			let validated = try brokeredCall {
+				try BrokeredEngine.validateBindings(vaultId: vaultId, bindings: updatedBindingsData)
+			}
+
+			var entries: [BrokeredEngine.CredentialEntry] = []
+			if let existingCreds = try brokerStore.readCredentials(vaultId: vaultId) {
+				let extracted = try brokeredCall { try BrokeredEngine.extractBase64Credentials(from: existingCreds) }
+				for entry in extracted {
+					let rawSecret = try brokeredCall { try BrokeredEngine.decodeBase64Secret(entry.base64) }
+					entries.append(.init(bindingId: entry.bindingId, secret: rawSecret))
+				}
+			}
+			let encodedCreds = try brokeredCall {
+				try BrokeredEngine.encodeCredentials(
+					vaultId: vaultId,
+					generation: nextGeneration,
+					bindings: updatedBindingsData,
+					entries: entries
+				)
+			}
+			let access = try verifiedValuesAccessUnlocked(vaultId: vaultId)
+			_ = try brokerStore.writeBindings(updated)
+			try brokerStore.writeCredentials(vaultId: vaultId, record: encodedCreds, access: access)
+
+			let txns = try brokeredCall {
+				try BrokeredEngine.planEnable(vaultId: vaultId, marker: currentMarker, mirror: validated.mirrorBytes)
+			}
+			for tx in txns {
+				let mutations: [VaultKeychainMutation] =
+					tx.writes.map { .write(account: $0.account, data: $0.bytes) }
+					+ tx.deletes.map { .delete(account: $0) }
+				try applyVaultTransaction(mutations, history: nil)
+			}
+			return updated
+		}
+	}
+
 	/// Executes the mandatory four-stage backup restore order enforced by
 	/// `lpm_env_backup_plan_restore` with full preflight, invariant validation,
 	/// local-binding preservation, stricter-policy merging, and rollback.

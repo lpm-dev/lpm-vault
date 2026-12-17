@@ -127,6 +127,10 @@ struct VaultContentView: View {
 	var foundValues: [String: Set<String>] = [:]
 	/// Finds where the stored value of a key in an environment is used.
 	var onFindValue: (_ key: String, _ environment: String) -> Void = { _, _ in }
+	/// Per-key protection badge when secret hiding is enabled for this project.
+	var protectionBadge: (_ key: String, _ environment: String) -> VaultKeyProtectionBadgeKind? = { _, _ in nil }
+	/// Opens the "Send through LPM" conversion / binding sheet for a key.
+	var onSendThroughLPM: ((_ key: String, _ environment: String) -> Void)? = nil
 
 	@State private var rawSelectedLineCount = 0
 	@State private var showsTransferMenu = false
@@ -550,6 +554,7 @@ struct VaultContentView: View {
 									isRevealed: isShown(key),
 									isPublic: shownPublicKeys.contains(key),
 									isEdited: editedKeys.contains(key),
+									protectionBadge: protectionBadge(key, selectedEnvironment),
 									checks: valueChecks,
 									found: foundValues[key] ?? [],
 									pinnedOffset: matrixScrollX,
@@ -563,7 +568,8 @@ struct VaultContentView: View {
 										}
 									},
 									onReveal: { toggleReveal(key) },
-									onFindValue: { onFindValue(key, $0) }
+									onFindValue: { onFindValue(key, $0) },
+									onSendThroughLPM: onSendThroughLPM.map { handler in { env in handler(key, env) } }
 								)
 								.overlay(alignment: .bottom) { VaultHairline(color: VaultPalette.rowDivider) }
 							}
@@ -678,6 +684,7 @@ struct VaultContentView: View {
 										isRevealed: isShown(key),
 										isPublic: shownPublicKeys.contains(key),
 										isEdited: editedKeys.contains(key),
+										protectionBadge: protectionBadge(key, selectedEnvironment),
 										problem: valueChecks.reason(for: key, in: selectedEnvironment),
 										defaultValue: valueChecks.defaultValue(of: key, in: selectedEnvironment),
 										isRequired: stored == nil && valueChecks.isRequiredAndUnset(key, in: selectedEnvironment),
@@ -696,7 +703,8 @@ struct VaultContentView: View {
 										onAdd: { onAddKey(key) },
 										canEdit: canEditValues,
 										isFound: foundValues[key]?.contains(selectedEnvironment) == true,
-										onFindValue: { onFindValue(key, selectedEnvironment) }
+										onFindValue: { onFindValue(key, selectedEnvironment) },
+										onSendThroughLPM: onSendThroughLPM.map { handler in { handler(key, selectedEnvironment) } }
 									)
 									.overlay(alignment: .bottom) { VaultHairline(color: VaultPalette.rowDivider) }
 								}
@@ -1262,6 +1270,7 @@ private struct VaultMatrixRow: View {
 	let isRevealed: Bool
 	let isPublic: Bool
 	let isEdited: Bool
+	var protectionBadge: VaultKeyProtectionBadgeKind? = nil
 	var checks: VaultValueCheckPresentation = .none
 	/// The environments where a value search found the key's value.
 	var found: Set<String> = []
@@ -1270,6 +1279,7 @@ private struct VaultMatrixRow: View {
 	let onSelect: () -> Void
 	let onReveal: () -> Void
 	var onFindValue: (_ environment: String) -> Void = { _ in }
+	var onSendThroughLPM: ((_ environment: String) -> Void)? = nil
 
 	@State private var hovering = false
 
@@ -1290,6 +1300,7 @@ private struct VaultMatrixRow: View {
 						.truncationMode(.middle)
 						.layoutPriority(1)
 					if isPublic { VaultPublicBadge(compact: true) }
+					else if let protectionBadge { VaultKeyProtectionBadge(kind: protectionBadge, compact: true) }
 					if isEdited { VaultUnsavedBadge() }
 					if !found.isEmpty { ValueSearchFoundBadge() }
 					Spacer(minLength: 0)
@@ -1345,7 +1356,14 @@ private struct VaultMatrixRow: View {
 				Button("Find where the \(VaultProject.displayName(for: environment)) value is used") { onFindValue(environment) }
 			}
 		}
-		.contextMenu { findValueMenu }
+		.contextMenu {
+			findValueMenu
+			if let onSendThroughLPM, let env = searchable.first {
+				Button(protectionBadge == .throughLPM ? "Edit LPM Binding…" : "Send Through LPM…") {
+					onSendThroughLPM(env)
+				}
+			}
+		}
 	}
 
 	@ViewBuilder
@@ -1423,6 +1441,7 @@ private struct VaultEnvironmentRow: View {
 	let isRevealed: Bool
 	let isPublic: Bool
 	let isEdited: Bool
+	var protectionBadge: VaultKeyProtectionBadgeKind? = nil
 	/// Why the value fails its rules, one reason per line.
 	var problem: String?
 	var defaultValue: String?
@@ -1437,6 +1456,7 @@ private struct VaultEnvironmentRow: View {
 	/// A value search found the value.
 	var isFound = false
 	var onFindValue: () -> Void = {}
+	var onSendThroughLPM: (() -> Void)? = nil
 
 	@State private var hovering = false
 
@@ -1492,6 +1512,9 @@ private struct VaultEnvironmentRow: View {
 			if value?.isEmpty == false {
 				Button("Find Where This Value Is Used", action: onFindValue)
 			}
+			if let onSendThroughLPM, value?.isEmpty == false || protectionBadge == .throughLPM {
+				Button(protectionBadge == .throughLPM ? "Edit LPM Binding…" : "Send Through LPM…", action: onSendThroughLPM)
+			}
 		}
 		.accessibilityElement(children: .contain)
 		.accessibilityLabel(accessibilityText)
@@ -1530,6 +1553,7 @@ private struct VaultEnvironmentRow: View {
 				.lineLimit(1)
 				.layoutPriority(1)
 			if isPublic { VaultPublicBadge(compact: true) }
+			else if let protectionBadge { VaultKeyProtectionBadge(kind: protectionBadge, compact: true) }
 			if isEdited {
 				if compact {
 					VaultStatusDot(color: VaultPalette.orange).help("Unsaved changes").accessibilityLabel("Unsaved changes")

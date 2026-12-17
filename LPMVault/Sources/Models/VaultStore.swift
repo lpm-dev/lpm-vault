@@ -1247,8 +1247,18 @@ final class VaultStore {
   /// The guard on revealing and copying values, which asks again and masks
   /// again as the Security settings say.
   @ObservationIgnored private(set) lazy var valueAccess = VaultValueAccess(
-    approval: { [settings] in settings.valueApproval },
-    rehide: { [settings] in settings.rehide },
+    approval: { [weak self, settings] in
+      if let self, let id = self.selectedProjectId, self.protectionRecords[id] != nil {
+        return .never
+      }
+      return settings.valueApproval
+    },
+    rehide: { [weak self, settings] in
+      if let self, let id = self.selectedProjectId, self.protectionRecords[id] != nil {
+        return .thirtySeconds
+      }
+      return settings.rehide
+    },
     confirm: { [weak self] reason in await self?.confirmSensitiveAction(reason: reason) ?? false },
     now: autoLockNow,
     sleep: autoLockSleep
@@ -1403,6 +1413,18 @@ final class VaultStore {
   private var cliAccessChangeAuthorization: CommitAuthorization?
   var isChangingCliAccess: Bool { cliAccessChangeID != nil }
 
+  // Secret hiding and Level-3 broker state
+  var protectionRecords: [String: ProtectionRecord] = [:]
+  var brokerBindingsByProject: [String: ProjectBindingsRecord] = [:]
+  var dismissedReviewKeysByProject: [String: Set<String>] = [:]
+  var agentSnapshot: AgentManageSnapshot?
+  var agentManageError: String?
+  var isRefreshingAgentState = false
+  var isUpdatingProtection = false
+  var protectionActionError: String?
+  @ObservationIgnored var agentManageClient: any AgentManaging = AgentManageClient.shared
+  @ObservationIgnored var protectionLoadTask: Task<Void, Never>?
+
   // Auth state
   var currentUser: LPMUser? {
     didSet {
@@ -1544,7 +1566,7 @@ final class VaultStore {
   // MARK: - Dependencies
 
   private let keychainService: KeychainServiceProtocol
-  private let persistence: VaultPersistenceCoordinator
+  let persistence: VaultPersistenceCoordinator
   let valueSearch = ValueSearchModel()
   /// Lends a value search each project's values, one at a time.
   @ObservationIgnored var valueSearchSource: any ValueSearchSource
@@ -2567,6 +2589,10 @@ final class VaultStore {
     selectedProjectCliAccess = nil
     cliAccessLoadTask?.cancel()
     cliAccessLoadTask = Task { [weak self] in await self?.refreshCliAccess() }
+    protectionLoadTask?.cancel()
+    if let projectID = selectedProjectId {
+      protectionLoadTask = Task { [weak self] in await self?.loadProtectionAndBrokerState(for: projectID) }
+    }
     selectedProjectLoadGeneration &+= 1
     let generation = selectedProjectLoadGeneration
     selectedProjectLoadTask?.cancel()
@@ -2679,6 +2705,15 @@ final class VaultStore {
     cliAccessChangeAuthorization = authorization
     cliAccessLoadTask?.cancel()
     cliAccessLoadGeneration &+= 1
+    protectionLoadTask?.cancel()
+    protectionLoadTask = nil
+    protectionRecords.removeAll(keepingCapacity: true)
+    brokerBindingsByProject.removeAll(keepingCapacity: true)
+    dismissedReviewKeysByProject.removeAll(keepingCapacity: true)
+    agentSnapshot = nil
+    agentManageError = nil
+    protectionActionError = nil
+    isUpdatingProtection = false
     defer {
       if cliAccessChangeID == requestID {
         cliAccessChangeID = nil
@@ -6742,6 +6777,15 @@ final class VaultStore {
     cancelCompanionWork()
     cliAccessLoadTask?.cancel()
     cliAccessLoadGeneration &+= 1
+    protectionLoadTask?.cancel()
+    protectionLoadTask = nil
+    protectionRecords.removeAll(keepingCapacity: true)
+    brokerBindingsByProject.removeAll(keepingCapacity: true)
+    dismissedReviewKeysByProject.removeAll(keepingCapacity: true)
+    agentSnapshot = nil
+    agentManageError = nil
+    protectionActionError = nil
+    isUpdatingProtection = false
     selectedProjectCliAccess = nil
     selectedProjectCliAccessContradicts = false
     projectCliAccess.removeAll(keepingCapacity: true)
@@ -6844,7 +6888,11 @@ final class VaultStore {
 
   /// What a project created or imported on this Mac starts with.
   private var newProjectDefaults: NewProjectDefaults {
-    NewProjectDefaults(asksBeforeCLIReads: settings.newProjectsAskBeforeCLIReads, keepsHistory: settings.newProjectsKeepHistory)
+    NewProjectDefaults(
+      asksBeforeCLIReads: settings.newProjectsAskBeforeCLIReads,
+      keepsHistory: settings.newProjectsKeepHistory,
+      hidesSecretsFromAgents: settings.newProjectsHideSecretsFromAgents
+    )
   }
 
   /// Applies a setting the running app acts on as soon as it changes.

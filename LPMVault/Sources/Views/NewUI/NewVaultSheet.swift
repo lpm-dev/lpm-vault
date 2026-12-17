@@ -269,6 +269,9 @@ struct NewVaultSheet: View {
 			VaultHairline()
 			optionRow("Local history", detail: "Keeps an encrypted record of value changes on this Mac, so you can see and roll them back.",
 				isOn: $draft.keepsHistory)
+			VaultHairline()
+			optionRow("Hide secrets from AI agents", detail: "Masks secret output and blocks raw reads from AI agents. Needs LPM CLI 0.91 or newer.",
+				isOn: $draft.hidesSecretsFromAgents)
 		}
 		.background(RoundedRectangle(cornerRadius: 10).fill(VaultPalette.card))
 		.overlay { RoundedRectangle(cornerRadius: 10).strokeBorder(VaultPalette.border, lineWidth: 1) }

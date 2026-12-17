@@ -167,7 +167,69 @@ struct VaultCLIStatusSettingsSection: View {
 	}
 }
 
-/// Whether new projects ask before the CLI reads their values.
+/// Status and registration controls for `LPM Vault Agent.app`.
+struct VaultAgentHelperSettingsSection: View {
+	@State private var status = AgentRegistrationService.shared.status
+	@State private var errorMessage: String?
+
+	var body: some View {
+		VaultSettingsRows {
+			VaultSettingsRow(
+				.agentHelper,
+				titleText: Text("LPM Vault Agent · \(status.statusLabel)").font(.system(size: 13, weight: .semibold)),
+				detail: detailText
+			) {
+				HStack(spacing: 8) {
+					if status == .requiresApproval {
+						VaultBarButton(title: "Open Login Items…", filled: true, height: 28) {
+							AgentRegistrationService.shared.openLoginItemsSettings()
+						}
+					} else if status == .notRegistered {
+						VaultBarButton(title: "Enable Helper", filled: true, height: 28) {
+							do {
+								status = try AgentRegistrationService.shared.registerIfNeeded()
+								errorMessage = nil
+							} catch {
+								errorMessage = error.localizedDescription
+							}
+						}
+					}
+					VaultBarButton(title: "Refresh", height: 28) {
+						status = AgentRegistrationService.shared.status
+					}
+				}
+			}
+			if AgentRegistrationService.shared.isUpdateReregistrationDeferred {
+				VaultHairline()
+				Text("Updating finishes when your open approvals end.")
+					.font(.system(size: 11.5))
+					.foregroundStyle(VaultPalette.orangeTintText)
+			}
+			if let errorMessage {
+				VaultHairline()
+				Text(errorMessage)
+					.font(.system(size: 11.5))
+					.foregroundStyle(VaultPalette.redText)
+			}
+		}
+		.onAppear { status = AgentRegistrationService.shared.status }
+	}
+
+	private var detailText: String {
+		switch status {
+		case .enabled:
+			"Runs on demand to hold temporary CLI approval windows and broker Level-3 database and API credentials."
+		case .requiresApproval:
+			"Turn on LPM Vault Agent in System Settings → General → Login Items & Extensions so CLI sessions can connect."
+		case .notRegistered:
+			"Enable the background helper to share approval windows across runs and broker database and API keys."
+		case .notFound:
+			"The background helper is bundled with release builds of LPM Vault."
+		}
+	}
+}
+
+/// Whether new projects ask before the CLI reads their values and hide secrets from AI agents.
 struct VaultCLIApprovalSettingsSection: View {
 	@Bindable var settings: VaultSettings
 
@@ -176,6 +238,16 @@ struct VaultCLIApprovalSettingsSection: View {
 			VaultSettingsRow(.cliApproval,
 				detail: "New and imported projects ask for Touch ID or your Mac password each time the LPM CLI reads their values. Each project’s own setting is in its Project Settings.") {
 				VaultSettingsSwitch(.cliApproval, isOn: $settings.newProjectsAskBeforeCLIReads)
+			}
+			VaultHairline()
+			VaultSettingsRow(.newProjectHideSecrets,
+				detail: "New projects hide secret values from AI agents and mask them in CLI output by default. Each project’s own switch is in its Project Settings.") {
+				VaultSettingsSwitch(.newProjectHideSecrets, isOn: $settings.newProjectsHideSecretsFromAgents)
+			}
+			VaultHairline()
+			VaultSettingsRow(.useMacTrustedCertificates,
+				detail: "Trust custom corporate roots installed on this Mac when proxying HTTPS API bindings.") {
+				VaultSettingsSwitch(.useMacTrustedCertificates, isOn: $settings.useMacTrustedCertificates)
 			}
 		}
 	}
