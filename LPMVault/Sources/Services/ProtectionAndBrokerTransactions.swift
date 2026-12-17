@@ -1246,8 +1246,13 @@ extension SharedKeychainStore {
 				// roll values back FIRST before touching broker items, protection, or
 				// marker so surviving values keep verifiable protection and broker state.
 				var valuesRolledBack = !valuesCommitted && !(valuesWriteAttempted && !existsLocally)
+				var existingSharedRolledBackWithValues = false
 				if valuesCommitted || (valuesWriteAttempted && !existsLocally) {
 					if existsLocally, let priorValuesData {
+						// Restore values AND prior shared marker/protection/mirror in ONE atomic
+						// transaction so even if journal deletion fails (indeterminate outcome),
+						// recovery restores values, mirror, and marker together in lockstep with
+						// the restored broker bindings and credentials.
 						var restoreValues: [VaultKeychainMutation] = [.write(account: vaultId, data: priorValuesData)]
 						if let priorMetadataMutation {
 							restoreValues.append(priorMetadataMutation)
@@ -1257,11 +1262,39 @@ extension SharedKeychainStore {
 						} else if listing[syncAccount] == nil {
 							restoreValues.append(.delete(account: syncAccount))
 						}
+						if Self.markerFeatureState(localMarker, named: "history") == nil,
+							let currentNames = try? projectNamesUnlocked(vaultId)
+						{
+							for name in currentNames.sorted()
+							where !preExistingAccounts.contains(name)
+								&& name != markerAccount
+								&& name != protectionAccount
+								&& name != brokeredMirrorAccount
+							{
+								restoreValues.append(.delete(account: name))
+							}
+						}
+						if let localMarker {
+							restoreValues.append(.write(account: markerAccount, data: localMarker))
+						} else {
+							restoreValues.append(.delete(account: markerAccount))
+						}
+						if let priorSharedProtectionRaw {
+							restoreValues.append(.write(account: protectionAccount, data: priorSharedProtectionRaw))
+						} else {
+							restoreValues.append(.delete(account: protectionAccount))
+						}
+						if let sharedMirrorRaw {
+							restoreValues.append(.write(account: brokeredMirrorAccount, data: sharedMirrorRaw))
+						} else {
+							restoreValues.append(.delete(account: brokeredMirrorAccount))
+						}
 						if runRollbackOp({
 							try applyVaultTransaction(restoreValues, history: nil, allowOmittedHistoryForBrokerPurge: true)
 						}) == .succeeded {
 							clearHistoryScopeUnlocked(vaultId: vaultId)
 							valuesRolledBack = true
+							existingSharedRolledBackWithValues = true
 						}
 					} else if !existsLocally {
 						let outcome: RollbackOpOutcome
@@ -1330,25 +1363,27 @@ extension SharedKeychainStore {
 
 				var sharedRolledBack = true
 				if existsLocally {
-					var sharedRestore: [VaultKeychainMutation] = []
-					if let localMarker {
-						sharedRestore.append(.write(account: markerAccount, data: localMarker))
-					} else {
-						sharedRestore.append(.delete(account: markerAccount))
+					if !existingSharedRolledBackWithValues {
+						var sharedRestore: [VaultKeychainMutation] = []
+						if let localMarker {
+							sharedRestore.append(.write(account: markerAccount, data: localMarker))
+						} else {
+							sharedRestore.append(.delete(account: markerAccount))
+						}
+						if let priorSharedProtectionRaw {
+							sharedRestore.append(.write(account: protectionAccount, data: priorSharedProtectionRaw))
+						} else {
+							sharedRestore.append(.delete(account: protectionAccount))
+						}
+						if let sharedMirrorRaw {
+							sharedRestore.append(.write(account: brokeredMirrorAccount, data: sharedMirrorRaw))
+						} else {
+							sharedRestore.append(.delete(account: brokeredMirrorAccount))
+						}
+						sharedRolledBack = runRollbackOp({
+							try applyVaultTransaction(sharedRestore, history: nil, allowOmittedHistoryForBrokerPurge: true)
+						}) == .succeeded
 					}
-					if let priorSharedProtectionRaw {
-						sharedRestore.append(.write(account: protectionAccount, data: priorSharedProtectionRaw))
-					} else {
-						sharedRestore.append(.delete(account: protectionAccount))
-					}
-					if let sharedMirrorRaw {
-						sharedRestore.append(.write(account: brokeredMirrorAccount, data: sharedMirrorRaw))
-					} else {
-						sharedRestore.append(.delete(account: brokeredMirrorAccount))
-					}
-					sharedRolledBack = runRollbackOp({
-						try applyVaultTransaction(sharedRestore, history: nil, allowOmittedHistoryForBrokerPurge: true)
-					}) == .succeeded
 				} else {
 					let createdSnapshot = accountsCreatedDuringRestore
 					let modifiedSnapshot = accountsModifiedDuringRestore

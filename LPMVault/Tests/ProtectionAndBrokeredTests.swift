@@ -3273,88 +3273,129 @@ struct ProtectionAndBrokeredTests {
 			func setCliAccess(account: String, access: VaultCliAccess) throws -> VaultCliAccess { try inner.setCliAccess(account: account, access: access) }
 		}
 
-		let svc = "dev.lpm.vault.merge-preserve-creds-indet"
-		let shared = BlockJournalDeleteOnRollbackBackend()
-		let broker = FailActivationBrokerBackend()
-		let kc = KeychainService(testingService: svc, backend: shared, brokerBackend: broker)
-		let coord = VaultPersistenceCoordinator(service: kc)
-
 		let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("lpm-v1-merge-indet-\(UUID().uuidString)", isDirectory: true)
 		try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
 		defer { try? FileManager.default.removeItem(at: tempDir) }
 		let home = try #require(LPMHome.at(tempDir.appendingPathComponent(".lpm"), userHome: tempDir))
 
-		let vaultId = "proj-merge-preserve"
 		let origSecretPlain = "sk_" + "live_original_credential_111111"
 		let replacementSecretPlain = "sk_" + "live_replacement_credential_222222"
 		let origBindingId = "http-orig-binding"
 
-		// Seed existing protected + converted project with original credential and active binding.
-		guard case .success = kc.createEnvironments(
-			vaultId: vaultId, projectName: "MergePreserve", projectPath: "",
-			environments: ["default": ["PLAIN_KEEP": "orig-val", "API_KEY": origSecretPlain]],
-			source: VaultHistorySource(.set)
-		) else { Issue.record("seed create failed"); return }
-		_ = try kc.enableProtectionResult(vaultId: vaultId, record: .empty(vaultId: vaultId), home: home).get()
-		_ = try kc.convertToBrokeredResult(VaultBrokerConversionRequest(
-			vaultId: vaultId,
-			projectLabel: "MergePreserve",
-			bindings: [sampleHttpBinding(id: origBindingId, environment: "default", key: "API_KEY")],
-			secrets: [.init(bindingId: origBindingId, secret: secret(origSecretPlain))],
-			purgeTokens: [secret(origSecretPlain)],
-			home: home
-		)).get()
+		for (variant, incomingDisabled) in [("active-replacement", false), ("all-disabled", true)] {
+			let svc = "dev.lpm.vault.merge-preserve-creds-\(variant)"
+			let shared = BlockJournalDeleteOnRollbackBackend()
+			let broker = FailActivationBrokerBackend()
+			let kc = KeychainService(testingService: svc, backend: shared, brokerBackend: broker)
+			let coord = VaultPersistenceCoordinator(service: kc)
+			let vaultId = "proj-merge-preserve-\(variant)"
 
-		// Arm Stage 4 activation failure AND block deletion of the values-rollback transaction journal.
-		broker.armed = true
-		broker.onActivationFailure = {
-			shared.blockJournalDelete = true
-		}
-
-		let replacementCredB64 = Data(replacementSecretPlain.utf8).base64EncodedData().withUnsafeBytes { SecretBytes(copying: $0) }
-		let mergeRes = await coord.restoreProject(
-			.merge(
+			// Seed existing protected + converted project with original credential and active binding.
+			guard case .success = kc.createEnvironments(
+				vaultId: vaultId, projectName: "MergePreserve", projectPath: "",
+				environments: ["default": ["PLAIN_KEEP": "orig-val", "API_KEY": origSecretPlain]],
+				source: VaultHistorySource(.set)
+			) else { Issue.record("seed create failed"); return }
+			_ = try kc.enableProtectionResult(vaultId: vaultId, record: .empty(vaultId: vaultId), home: home).get()
+			let converted = try kc.convertToBrokeredResult(VaultBrokerConversionRequest(
 				vaultId: vaultId,
-				expected: ["default": ["PLAIN_KEEP": "orig-val"]],
-				merged: ["default": ["PLAIN_KEEP": "merged-val", "NEW_KEY": "new-val"]]
-			),
-			protectedRestore: VaultProtectedRestorePayload(
-				protection: ProtectionRecord(vaultId: vaultId, generation: 1, public: [:], destinations: []),
-				brokerBindings: ProjectBindingsRecord(
+				projectLabel: "MergePreserve",
+				bindings: [sampleHttpBinding(id: origBindingId, environment: "default", key: "API_KEY")],
+				secrets: [.init(bindingId: origBindingId, secret: secret(origSecretPlain))],
+				purgeTokens: [secret(origSecretPlain)],
+				home: home
+			)).get()
+			let expectedGeneration = converted.bindings.generation
+
+			// Arm Stage 4 activation failure AND block deletion of the values-rollback transaction journal.
+			broker.armed = true
+			broker.onActivationFailure = {
+				shared.blockJournalDelete = true
+			}
+
+			var incomingBinding = sampleHttpBinding(id: origBindingId, environment: "default", key: "API_KEY")
+			if incomingDisabled {
+				incomingBinding.state = .disabled
+			}
+			let replacementCredB64 = Data(replacementSecretPlain.utf8).base64EncodedData().withUnsafeBytes { SecretBytes(copying: $0) }
+			let mergeRes = await coord.restoreProject(
+				.merge(
 					vaultId: vaultId,
-					generation: 1,
-					projectLabel: "MergePreserve",
-					bindings: [sampleHttpBinding(id: origBindingId, environment: "default", key: "API_KEY")]
+					expected: ["default": ["PLAIN_KEEP": "orig-val"]],
+					merged: ["default": ["PLAIN_KEEP": "merged-val", "NEW_KEY": "new-val"]]
 				),
-				brokerCredentials: [.init(vaultId: vaultId, bindingId: origBindingId, credential: replacementCredB64)],
-				backupRawEnvironments: ["default": ["NEW_KEY": "new-val"]]
+				protectedRestore: VaultProtectedRestorePayload(
+					protection: ProtectionRecord(vaultId: vaultId, generation: 1, public: [:], destinations: []),
+					brokerBindings: ProjectBindingsRecord(
+						vaultId: vaultId,
+						generation: 1,
+						projectLabel: "MergePreserve",
+						bindings: [incomingBinding]
+					),
+					brokerCredentials: [.init(vaultId: vaultId, bindingId: origBindingId, credential: replacementCredB64)],
+					backupRawEnvironments: ["default": ["NEW_KEY": "new-val"]]
+				)
 			)
-		)
-		guard case .failure(.transactionOutcomeIndeterminate) = mergeRes else {
-			Issue.record("Expected transactionOutcomeIndeterminate when values-rollback journal delete fails, got \(mergeRes)")
-			return
+			guard case .failure(.transactionOutcomeIndeterminate) = mergeRes else {
+				Issue.record("Expected transactionOutcomeIndeterminate for \(variant), got \(mergeRes)")
+				return
+			}
+			#expect(shared.journalDeleteBlockedCount > 0)
+			#expect(shared.inner.data("__vault_transaction_v3__") != nil)
+
+			// Clear fault and run unlock maintenance: committed rollback journal recovers
+			// original values, shared broker mirror, and feature marker in lockstep with
+			// the restored broker bindings and credentials!
+			shared.blockJournalDelete = false
+			_ = try kc.maintainCompanionStorage().get()
+
+			let restoredProject = try kc.getProjectResult(vaultId: vaultId).get()
+			#expect(restoredProject?.environments["default"] == ["PLAIN_KEEP": "orig-val"])
+
+			let brokerStore = BrokerKeychainStore(backend: broker.inner)
+			let survivingBindings = try #require(try brokerStore.readBindings(vaultId: vaultId))
+			#expect(survivingBindings.record.generation == expectedGeneration)
+			let survivingBinding = try #require(survivingBindings.record.bindings.first { $0.id == origBindingId })
+			#expect(survivingBinding.state == .active)
+
+			let survivingCreds = try #require(try brokerStore.readCredentials(vaultId: vaultId))
+			let extracted = try BrokeredEngine.extractBase64Credentials(from: survivingCreds)
+			let origEntry = try #require(extracted.first { $0.bindingId == origBindingId })
+			let origB64Data = origEntry.base64.withUnsafeBytes { Data($0) }
+			let decodedOrig = try #require(Data(base64Encoded: origB64Data))
+			#expect(String(decoding: decodedOrig, as: UTF8.self) == origSecretPlain)
+
+			// Shared brokered mirror MUST exist and match authoritative bindings (zero mirror_mismatch).
+			let mirrorAccount = try CompanionEngine.recordAccount(kind: ProtectionMarkerPlanner.brokeredKind, vaultId: vaultId)
+			let mirrorBytes = try #require(shared.inner.data(mirrorAccount))
+			let validated = try BrokeredEngine.validateBindings(vaultId: vaultId, bindings: survivingBindings.raw)
+			#expect(mirrorBytes == validated.mirrorBytes)
+
+			// Shared feature marker MUST still list both `protected` and `brokered`.
+			let markerAccount = try CompanionEngine.markerAccount(vaultId: vaultId)
+			let markerBytes = try #require(shared.inner.data(markerAccount))
+			let parsedMarker = try LPMConfigJSON(parsing: markerBytes, rejectDuplicateKeys: true)
+			if case .object(let features)? = parsedMarker["features"] {
+				#expect(features.contains { $0.key == ProtectionMarkerPlanner.featureName })
+				#expect(features.contains { $0.key == ProtectionMarkerPlanner.brokeredFeatureName })
+			} else {
+				Issue.record("Expected features object in restored marker for \(variant)")
+			}
+
+			// Subsequent ordinary edit MUST succeed cleanly without brokered.mirror_mismatch!
+			guard case .success = kc.applyVaultTransaction(
+				project: .update(
+					vaultId: vaultId,
+					environments: ["default": ["PLAIN_KEEP": "edited-after-recovery"]],
+					source: VaultHistorySource(.editKey)
+				),
+				data: []
+			) else {
+				Issue.record("Expected ordinary edit after recovery to succeed for \(variant)")
+				return
+			}
+			let afterEdit = try kc.getProjectResult(vaultId: vaultId).get()
+			#expect(afterEdit?.environments["default"] == ["PLAIN_KEEP": "edited-after-recovery"])
 		}
-		#expect(shared.journalDeleteBlockedCount > 0)
-		#expect(shared.inner.data("__vault_transaction_v3__") != nil)
-
-		// Clear fault and run unlock maintenance: committed values-rollback journal recovers,
-		// original values return, AND original active binding + original credential MUST survive!
-		shared.blockJournalDelete = false
-		_ = try kc.maintainCompanionStorage().get()
-
-		let restoredProject = try kc.getProjectResult(vaultId: vaultId).get()
-		#expect(restoredProject?.environments["default"] == ["PLAIN_KEEP": "orig-val"])
-
-		let brokerStore = BrokerKeychainStore(backend: broker.inner)
-		let survivingBindings = try #require(try brokerStore.readBindings(vaultId: vaultId))
-		let survivingBinding = try #require(survivingBindings.record.bindings.first { $0.id == origBindingId })
-		#expect(survivingBinding.state == .active)
-
-		let survivingCreds = try #require(try brokerStore.readCredentials(vaultId: vaultId))
-		let extracted = try BrokeredEngine.extractBase64Credentials(from: survivingCreds)
-		let origEntry = try #require(extracted.first { $0.bindingId == origBindingId })
-		let origB64Data = origEntry.base64.withUnsafeBytes { Data($0) }
-		let decodedOrig = try #require(Data(base64Encoded: origB64Data))
-		#expect(String(decoding: decodedOrig, as: UTF8.self) == origSecretPlain)
 	}
 }
