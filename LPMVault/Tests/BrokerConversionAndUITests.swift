@@ -1445,7 +1445,11 @@ struct BrokerConversionAndUITests {
 		_ = try EnvFileCommentCleaner.apply(crlfMatches)
 		let updatedCrlf = try String(contentsOf: crlfFile, encoding: .utf8)
 		#expect(!updatedCrlf.contains(longSharedPw))
-		#expect(updatedCrlf.contains("KEEP_AFTER=ok"))
+		#expect(updatedCrlf.contains("KEEP_AFTER=ok\r\n"))
+		#expect(updatedCrlf.hasPrefix("# CRLF_MULTI is hidden by LPM Vault: [hidden]\r\n"))
+		// Zero bare LF without preceding CR in the CRLF file.
+		let withoutCRLF = updatedCrlf.replacingOccurrences(of: "\r\n", with: "")
+		#expect(!withoutCRLF.contains("\n"))
 	}
 
 	@Test("standalone bare PostgreSQL password detection skips conflicting user companions, case-colliding hosts, and sibling environments with different PG URLs")
@@ -1533,6 +1537,51 @@ struct BrokerConversionAndUITests {
 		#expect(withHostAddrURI.credentialGroupKey != primary.credentialGroupKey)
 		#expect(withHostAddrKW.credentialGroupKey == withHostAddrURI.credentialGroupKey)
 
+		// Empty query port `?port=` conflicts with `:6543` in broker mode and resolves to 5432 in libpq recognition;
+		// leading-zero numeric `:5432?port=05432` matches port 5432 cleanly.
+		#expect(PostgresCredentialParser.parse("postgresql://app:sharedpw@primary.example.com:6543/app?port=") == nil)
+		let emptyQueryPort = try #require(PostgresCredentialParser.parse(
+			"postgresql://app:sharedpw@primary.example.com:6543/app?port=",
+			enforceBrokerPolicy: false
+		))
+		#expect(emptyQueryPort.port == 5432)
+		let leadingZeroPort = try #require(PostgresCredentialParser.parse(
+			"postgresql://app:sharedpw@primary.example.com:5432/app?port=05432"
+		))
+		#expect(leadingZeroPort.port == 5432)
+		#expect(leadingZeroPort.credentialGroupKey == primary.credentialGroupKey)
+
+		// Query credentials override authority credentials in recognition mode and reject conflicts in broker mode.
+		let queryUserOverride = try #require(PostgresCredentialParser.parse(
+			"postgresql://app@primary.example.com:5432/app?user=other&password=sharedpw",
+			enforceBrokerPolicy: false
+		))
+		#expect(queryUserOverride.username == "other")
+		#expect(queryUserOverride.credentialGroupKey != primary.credentialGroupKey)
+		#expect(PostgresCredentialParser.parse("postgresql://app:old@primary.example.com:5432/app?password=sharedpw") == nil)
+
+		// Default-socket, omitted-credential, bare `password=`, and `?host=` empty overrides all recognize with distinct groups.
+		let edgePgForms = [
+			"postgresql://app:sharedpw@:5433/app",
+			"postgresql://:sharedpw@other.internal/app",
+			"postgresql://app:@other.internal/app?password=sharedpw",
+			"password=sharedpw",
+			"postgresql://app:sharedpw@primary.example.com:5432/app?host=",
+		]
+		for form in edgePgForms {
+			let parsed = try #require(PostgresCredentialParser.parse(form, enforceBrokerPolicy: false))
+			#expect(parsed.password == "sharedpw")
+			#expect(parsed.credentialGroupKey != primary.credentialGroupKey)
+		}
+
+		// Multi-host Neon URL MUST NOT collapse into single-host Neon provider grouping.
+		let neonSingle = try #require(PostgresCredentialParser.parse("postgresql://app:sharedpw@ep-one.us-east-2.aws.neon.tech:5432/neondb"))
+		let neonMulti = try #require(PostgresCredentialParser.parse(
+			"postgresql://app:sharedpw@ep-one.us-east-2.aws.neon.tech,ep-two.us-east-2.aws.neon.tech:5432/neondb",
+			enforceBrokerPolicy: false
+		))
+		#expect(neonMulti.credentialGroupKey != neonSingle.credentialGroupKey)
+
 		// Supabase direct (5432) and pooler (6543) STILL group together via provider-specific project ref.
 		let supaDirect = try #require(PostgresCredentialParser.parse("postgresql://postgres:sharedpw@db.abc123def.supabase.co:5432/postgres"))
 		let supaPooler = try #require(PostgresCredentialParser.parse("postgresql://postgres.abc123def:sharedpw@aws-0-us-east-1.pooler.supabase.com:6543/postgres"))
@@ -1547,10 +1596,19 @@ struct BrokerConversionAndUITests {
 		defer { try? FileManager.default.removeItem(at: dir) }
 
 		let vaultId = "proj-schema-export"
+		let importedSchema = """
+		{
+		  "vars": {
+		    "IMPORTED_SCHEMA_SECRET": { "secret": true }
+		  }
+		}
+		"""
+		try importedSchema.write(to: dir.appendingPathComponent("shared-schema.json"), atomically: true, encoding: .utf8)
 		let lpmJson = """
 		{
 		  "vault": "\(vaultId)",
 		  "envSchema": {
+		    "extends": ["./shared-schema.json"],
 		    "vars": {
 		      "EXPLICIT_PUBLIC_SCHEMA_SECRET": { "secret": true }
 		    }
@@ -1572,6 +1630,7 @@ struct BrokerConversionAndUITests {
 			environments: [
 				"default": [
 					"EXPLICIT_PUBLIC_SCHEMA_SECRET": "must-stay-hidden-by-schema",
+					"IMPORTED_SCHEMA_SECRET": "must-stay-hidden-by-imported-schema",
 					"NEXT_PUBLIC_MIXED_LOWER": "100% ready: prod%2fsecret",
 					"NEXT_PUBLIC_STRAY_PCT": "postgres://u:my-pass_word%401@h/db?note=100%",
 					"NEXT_PUBLIC_SAFE": "clean-value",
@@ -1601,7 +1660,7 @@ struct BrokerConversionAndUITests {
 		#expect(store.keyDescriptions[project.id] == nil)
 
 		_ = await store.setProjectHidingEnabled(true, for: project)
-		_ = await store.setKeysPublic(["EXPLICIT_PUBLIC_SCHEMA_SECRET"], in: "default", for: project)
+		_ = await store.setKeysPublic(["EXPLICIT_PUBLIC_SCHEMA_SECRET", "IMPORTED_SCHEMA_SECRET"], in: "default", for: project)
 
 		let exportFile = dir.appendingPathComponent(".env.out")
 		_ = try await store.exportEnvironment(
@@ -1613,6 +1672,7 @@ struct BrokerConversionAndUITests {
 		let exported = try String(contentsOf: exportFile, encoding: .utf8)
 		#expect(exported.contains("NEXT_PUBLIC_SAFE=") && exported.contains("clean-value"))
 		#expect(!exported.contains("EXPLICIT_PUBLIC_SCHEMA_SECRET"))
+		#expect(!exported.contains("IMPORTED_SCHEMA_SECRET"))
 		#expect(!exported.contains("NEXT_PUBLIC_MIXED_LOWER"))
 		#expect(!exported.contains("NEXT_PUBLIC_STRAY_PCT"))
 

@@ -293,24 +293,22 @@ struct ParsedPostgresCredential: Equatable, Sendable {
 	/// grouping Supabase and Neon direct/pooler URLs while using a full SHA-256 digest
 	/// for generic targets so long hostnames never truncate port, hostaddr, or username.
 	var credentialGroupKey: String {
-		if provider == .supabase, recognitionHostAddr.isEmpty, recognitionPortSpec.isEmpty,
-			let projectRef = supabaseProjectRef
-		{
-			let baseRole = username.split(separator: ".").first.map(String.init) ?? username
-			let raw = "supabase.\(projectRef).\(baseRole)"
-			if raw.utf8.count <= 120 {
-				return Self.sanitizeIdentifier(raw)
+		if !host.contains(","), recognitionHostAddr.isEmpty, recognitionPortSpec.isEmpty {
+			if provider == .supabase, let projectRef = supabaseProjectRef {
+				let baseRole = username.split(separator: ".").first.map(String.init) ?? username
+				let raw = "supabase.\(projectRef).\(baseRole)"
+				if raw.utf8.count <= 120 {
+					return Self.sanitizeIdentifier(raw)
+				}
+				return "supabase.\(Self.shortDigest("\(projectRef)\0\(baseRole)"))"
 			}
-			return "supabase.\(Self.shortDigest("\(projectRef)\0\(baseRole)"))"
-		}
-		if provider == .neon, recognitionHostAddr.isEmpty, recognitionPortSpec.isEmpty,
-			let rootEndpoint = neonRootEndpointId
-		{
-			let raw = "neon.\(rootEndpoint).\(username)"
-			if raw.utf8.count <= 120 {
-				return Self.sanitizeIdentifier(raw)
+			if provider == .neon, let rootEndpoint = neonRootEndpointId {
+				let raw = "neon.\(rootEndpoint).\(username)"
+				if raw.utf8.count <= 120 {
+					return Self.sanitizeIdentifier(raw)
+				}
+				return "neon.\(Self.shortDigest("\(rootEndpoint)\0\(username)"))"
 			}
-			return "neon.\(Self.shortDigest("\(rootEndpoint)\0\(username)"))"
 		}
 		let effectivePort = recognitionPortSpec.isEmpty ? String(port) : recognitionPortSpec
 		let canonical = "\(host.lowercased())\0\(effectivePort)\0\(recognitionHostAddr.lowercased())\0\(username)"
@@ -440,7 +438,7 @@ enum PostgresCredentialParser {
 			return parseURI(trimmed, form: .uri, enforceBrokerPolicy: enforceBrokerPolicy)
 		}
 		if trimmed.contains("password") && trimmed.contains("=")
-			&& (trimmed.contains("host") || (!enforceBrokerPolicy && (trimmed.contains("dbname") || trimmed.contains("user") || trimmed.contains("port"))))
+			&& (!enforceBrokerPolicy || trimmed.contains("host"))
 		{
 			return parseKeywordValue(trimmed, enforceBrokerPolicy: enforceBrokerPolicy)
 		}
@@ -714,9 +712,9 @@ enum PostgresCredentialParser {
 		let rawDb = pathSlash.map { String(authorityAndPath[authorityAndPath.index(after: $0)...]) } ?? "postgres"
 		let database = percentDecode(rawDb).isEmpty ? "postgres" : percentDecode(rawDb)
 
+		var authorityUser: String?
+		var authorityPassword: String?
 		let hostPort: String
-		let username: String
-		let password: String
 		var ambiguous: [String] = []
 
 		if let atIndex = authority.lastIndex(of: "@") {
@@ -726,8 +724,8 @@ enum PostgresCredentialParser {
 			if userParts.count == 2 {
 				let rawUser = String(userParts[0])
 				let rawPassword = String(userParts[1])
-				username = percentDecode(rawUser)
-				password = percentDecode(rawPassword)
+				authorityUser = percentDecode(rawUser)
+				authorityPassword = percentDecode(rawPassword)
 				for ch in ambiguousSymbols {
 					if rawPassword.contains(ch) {
 						if ch == "%" {
@@ -737,76 +735,120 @@ enum PostgresCredentialParser {
 						}
 					}
 				}
-			} else if !enforceBrokerPolicy, let qp = queryPasswordParam, !qp.isEmpty {
-				username = percentDecode(userInfo)
+			} else {
+				authorityUser = percentDecode(userInfo)
+			}
+		} else {
+			hostPort = authority
+		}
+
+		// Resolve credentials following libpq precedence (query params override authority).
+		// Under enforceBrokerPolicy, reject conflicting authority vs query credentials.
+		let username: String
+		let password: String
+		if enforceBrokerPolicy {
+			if let authUser = authorityUser, let authPass = authorityPassword {
+				if let qu = queryUserParam, qu != authUser { return nil }
+				if let qp = queryPasswordParam, qp != authPass { return nil }
+				username = authUser
+				password = authPass
+			} else if form == .jdbc, let qu = queryUserParam, let qp = queryPasswordParam {
+				if let authUser = authorityUser, authUser != qu { return nil }
+				username = qu
 				password = qp
 			} else {
 				return nil
 			}
-		} else if (form == .jdbc || !enforceBrokerPolicy),
-			let qp = queryPasswordParam, !qp.isEmpty
-		{
-			hostPort = authority
-			if let qu = queryUserParam, !qu.isEmpty {
-				username = qu
-			} else if !enforceBrokerPolicy {
-				username = "<default-user>"
-			} else {
-				return nil
-			}
-			password = qp
+			guard !username.isEmpty, !password.isEmpty else { return nil }
+		} else {
+			let effUser = queryUserParam ?? authorityUser ?? ""
+			let effPass = queryPasswordParam ?? authorityPassword ?? ""
+			guard !effPass.isEmpty else { return nil }
+			username = effUser.isEmpty ? "<default-user>" : effUser
+			password = effPass
+		}
+		if queryUserParam != nil || queryPasswordParam != nil {
 			params.removeValue(forKey: "user")
 			params.removeValue(forKey: "username")
 			params.removeValue(forKey: "password")
-		} else {
-			return nil
 		}
 
-		guard !username.isEmpty, !password.isEmpty else { return nil }
 		let resolvedHost: String
 		var resolvedPort: UInt16 = 5432
 		var recognitionPortSpec = ""
 		let recognitionHostAddr = enforceBrokerPolicy ? "" : (queryHostAddrParam ?? "")
 
+		func resolveQueryPort(_ rawQPort: String) -> (port: UInt16?, spec: String?) {
+			if rawQPort.isEmpty {
+				return (5432, nil)
+			}
+			if let parsed = UInt16(rawQPort), parsed > 0 {
+				return (parsed, nil)
+			}
+			return (nil, rawQPort)
+		}
+
 		if hostPort.isEmpty {
 			guard !enforceBrokerPolicy else { return nil }
-			if let overrideHost = queryHostParam, !overrideHost.isEmpty {
-				resolvedHost = overrideHost
+			if let qHost = queryHostParam {
+				resolvedHost = qHost.isEmpty ? "<unix-socket>" : qHost
 			} else if !recognitionHostAddr.isEmpty {
 				resolvedHost = recognitionHostAddr
 			} else {
 				resolvedHost = "<unix-socket>"
 			}
-			if let rawQPort = queryPortParam, !rawQPort.isEmpty {
-				if let parsed = UInt16(rawQPort), parsed > 0 {
-					resolvedPort = parsed
-				} else {
-					recognitionPortSpec = rawQPort
-				}
+			if let rawQPort = queryPortParam {
+				let (parsed, spec) = resolveQueryPort(rawQPort)
+				if let parsed { resolvedPort = parsed }
+				if let spec { recognitionPortSpec = spec }
 			}
 		} else if hostPort.contains(",") {
 			guard !enforceBrokerPolicy else { return nil }
-			resolvedHost = queryHostParam ?? hostPort
-			if let rawQPort = queryPortParam, !rawQPort.isEmpty {
-				recognitionPortSpec = rawQPort
+			if let qHost = queryHostParam {
+				resolvedHost = qHost.isEmpty ? "<unix-socket>" : qHost
+			} else {
+				resolvedHost = hostPort
+			}
+			if let rawQPort = queryPortParam {
+				let (parsed, spec) = resolveQueryPort(rawQPort)
+				if let parsed { resolvedPort = parsed }
+				if let spec { recognitionPortSpec = spec }
 			}
 		} else {
-			guard let (host, explicitPort) = parseHostPort(hostPort), !host.isEmpty else { return nil }
-			resolvedHost = (queryHostParam?.isEmpty == false ? queryHostParam! : host)
-			if let explicitPort {
-				resolvedPort = explicitPort
-				if let rawQPort = queryPortParam, !rawQPort.isEmpty, rawQPort != String(explicitPort) {
-					if enforceBrokerPolicy { return nil }
-					recognitionPortSpec = "\(explicitPort);query=\(rawQPort)"
-				}
-			} else if let rawQPort = queryPortParam, !rawQPort.isEmpty {
-				if let parsed = UInt16(rawQPort), parsed > 0 {
-					resolvedPort = parsed
+			guard let (parsedHost, explicitPort) = parseHostPort(hostPort) else { return nil }
+			let effectiveHost: String
+			if let qHost = queryHostParam {
+				effectiveHost = qHost.isEmpty ? "<unix-socket>" : qHost
+			} else if parsedHost.isEmpty {
+				guard !enforceBrokerPolicy else { return nil }
+				effectiveHost = "<unix-socket>"
+			} else {
+				effectiveHost = parsedHost
+			}
+			resolvedHost = effectiveHost
+			if let rawQPort = queryPortParam {
+				let (parsedQPort, spec) = resolveQueryPort(rawQPort)
+				if let explicitPort {
+					if let parsedQPort {
+						if enforceBrokerPolicy && parsedQPort != explicitPort {
+							return nil
+						}
+						resolvedPort = parsedQPort
+					} else if enforceBrokerPolicy {
+						return nil
+					} else {
+						resolvedPort = explicitPort
+						recognitionPortSpec = spec ?? rawQPort
+					}
+				} else if let parsedQPort {
+					resolvedPort = parsedQPort
 				} else if enforceBrokerPolicy {
 					return nil
 				} else {
-					recognitionPortSpec = rawQPort
+					recognitionPortSpec = spec ?? rawQPort
 				}
+			} else if let explicitPort {
+				resolvedPort = explicitPort
 			}
 		}
 
@@ -956,21 +998,21 @@ enum PostgresCredentialParser {
 		let trust: ProjectBindingsRecord.PgUpstreamTrust
 		let mode: ProjectBindingsRecord.PgConnectionMode
 
-		if lowerHost.hasSuffix(".supabase.co") || lowerHost.hasSuffix(".pooler.supabase.com") {
+		if !lowerHost.contains(",") && (lowerHost.hasSuffix(".supabase.co") || lowerHost.hasSuffix(".pooler.supabase.com")) {
 			provider = .supabase
 			trust = .providerPreset(preset: .supabaseRoot2021)
 			mode = (port == 6543 || params["pgbouncer"] == "true")
 				? .transactionPooler
 				: (lowerHost.contains("pooler") ? .sessionPooler : .direct)
-		} else if lowerHost.hasSuffix(".neon.tech") {
+		} else if !lowerHost.contains(",") && lowerHost.hasSuffix(".neon.tech") {
 			provider = .neon
 			trust = .bundledRoots
 			mode = lowerHost.contains("-pooler.") ? .transactionPooler : .direct
-		} else if lowerHost.hasSuffix(".rds.amazonaws.com") {
+		} else if !lowerHost.contains(",") && lowerHost.hasSuffix(".rds.amazonaws.com") {
 			provider = .rds
 			trust = .providerPreset(preset: .rdsGlobalBundle)
 			mode = (params["pgbouncer"] == "true") ? .transactionPooler : .direct
-		} else if lowerHost.hasSuffix(".railway.app") || lowerHost.hasSuffix(".rlwy.net") {
+		} else if !lowerHost.contains(",") && (lowerHost.hasSuffix(".railway.app") || lowerHost.hasSuffix(".rlwy.net")) {
 			provider = .railway
 			trust = .bundledRoots
 			mode = (params["pgbouncer"] == "true") ? .transactionPooler : .direct
@@ -2122,7 +2164,10 @@ enum EnvFileCommentCleaner {
 				else {
 					continue
 				}
-				lines.replaceSubrange(startIdx...endIdx, with: [match.replacementComment])
+				let replacement = lines[endIdx].hasSuffix("\r")
+					? match.replacementComment + "\r"
+					: match.replacementComment
+				lines.replaceSubrange(startIdx...endIdx, with: [replacement])
 			}
 			let updatedData = Data(lines.joined(separator: "\n").utf8)
 			try updatedData.write(to: url, options: .atomic)

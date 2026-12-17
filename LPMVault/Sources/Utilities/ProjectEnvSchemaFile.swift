@@ -179,9 +179,29 @@ enum ProjectEnvSchemaFile {
 			let document = try parse(data)
 			try checkVault(of: document, is: vaultID)
 			schema = document["envSchema"]
-			let resolved = try RustSchemaEngine.resolve(schema ?? .object([]), inFolder: folder)
+			var pathBuffer = [CChar](repeating: 0, count: Int(MAXPATHLEN))
+			guard Darwin.fcntl(dirFD, F_GETPATH, &pathBuffer) == 0 else { throw .noFolder }
+			let pinnedFolderPath = String(
+				decoding: pathBuffer.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) },
+				as: UTF8.self
+			)
+			guard ProjectConfigFile.directoryIdentity(of: folderURL) == folderIdentity else { throw .changed }
+			let resolved = try RustSchemaEngine.resolve(schema ?? .object([]), inFolder: pinnedFolderPath)
 			guard try read(inDirectoryDescriptor: dirFD, name: "lpm.json") == data else { throw .changed }
 			try resolved.verify()
+			var afterStat = stat()
+			guard Darwin.fstat(dirFD, &afterStat) == 0,
+				afterStat.st_nlink > 0,
+				ProjectConfigFile.directoryIdentity(of: folderURL) == folderIdentity
+			else { throw .changed }
+			let pinnedPrefix = pinnedFolderPath.hasSuffix("/") ? pinnedFolderPath : pinnedFolderPath + "/"
+			for dep in resolved.dependencies where dep.path.hasPrefix(pinnedPrefix) {
+				let relativePath = String(dep.path.dropFirst(pinnedPrefix.count))
+				guard !relativePath.isEmpty,
+					let depData = try read(inDirectoryDescriptor: dirFD, name: relativePath),
+					Data(SHA256.hash(data: depData)) == dep.digest
+				else { throw .changed }
+			}
 			return Loaded(rules: .success(rules(fromEffective: resolved.effective)), schema: .loaded(ProjectEnvSchemaOverview(resolution: resolved), file: file),
 				rootSchema: schema == .null ? nil : schema, folderIdentity: folderIdentity,
 				dependencies: resolved.dependencies)
