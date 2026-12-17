@@ -1608,6 +1608,62 @@ struct BrokerConversionAndUITests {
 		let supaDirect = try #require(PostgresCredentialParser.parse("postgresql://postgres:sharedpw@db.abc123def.supabase.co:5432/postgres"))
 		let supaPooler = try #require(PostgresCredentialParser.parse("postgresql://postgres.abc123def:sharedpw@aws-0-us-east-1.pooler.supabase.com:6543/postgres"))
 		#expect(supaDirect.credentialGroupKey == supaPooler.credentialGroupKey)
+
+		// Valid libpq percent-encoded colons in authority hosts (`2001%3Adb8%3A%3A1:5432` and `%2Ftmp%2Fpg%3Adev`)
+		// MUST parse structural delimiters before decoding, keeping them isolated in BOTH alias detection and `.env` cleanup.
+		let longShared = "very-long-shared-password-1234567890"
+		let primaryLong = try #require(PostgresCredentialParser.parse("postgresql://app:\(longShared)@primary.example.com:5432/app"))
+		let ipv6EncodedURL = "postgresql://app:\(longShared)@2001%3Adb8%3A%3A1:5432/app"
+		let sockEncodedURL = "postgresql://app:\(longShared)@%2Ftmp%2Fpg%3Adev/app"
+		let parsedIPv6 = try #require(PostgresCredentialParser.parse(ipv6EncodedURL, enforceBrokerPolicy: false))
+		#expect(parsedIPv6.host == "2001:db8::1")
+		#expect(parsedIPv6.port == 5432)
+		#expect(parsedIPv6.credentialGroupKey != primaryLong.credentialGroupKey)
+		let parsedSock = try #require(PostgresCredentialParser.parse(sockEncodedURL, enforceBrokerPolicy: false))
+		#expect(parsedSock.host == "/tmp/pg:dev")
+		#expect(parsedSock.port == 5432)
+		#expect(parsedSock.credentialGroupKey != primaryLong.credentialGroupKey)
+		#expect(PostgresCredentialParser.parse(sockEncodedURL, enforceBrokerPolicy: true) == nil)
+
+		// Alias detection MUST NOT pull in `POSTGRES_PASSWORD` or either encoded-colon URL when converting `primaryLong`.
+		let encodedHostEnvs: [String: [String: String]] = [
+			"default": [
+				"DATABASE_URL": "postgresql://app:\(longShared)@primary.example.com:5432/app",
+			],
+			"ipv6-sibling": [
+				"DATABASE_URL": ipv6EncodedURL,
+				"POSTGRES_PASSWORD": longShared,
+			],
+			"sock-sibling": [
+				"DATABASE_URL": sockEncodedURL,
+				"POSTGRES_PASSWORD": longShared,
+			],
+		]
+		let encodedAliases = PostgresCredentialParser.findCredentialGroupAliasesAcrossEnvironments(
+			primaryEnvironment: "default",
+			primaryKey: "DATABASE_URL",
+			primary: primaryLong,
+			environments: encodedHostEnvs
+		)
+		#expect(encodedAliases.map { "\($0.environment):\($0.key)" } == ["default:DATABASE_URL"])
+
+		// `.env` cleanup MUST NOT select either unrelated encoded-colon URL entry through substring fallback.
+		let envDir = FileManager.default.temporaryDirectory.appendingPathComponent("lpm-enc-colon-\(UUID().uuidString)")
+		try FileManager.default.createDirectory(at: envDir, withIntermediateDirectories: true)
+		defer { try? FileManager.default.removeItem(at: envDir) }
+		let envContent = """
+		DATABASE_URL=postgresql://app:\(longShared)@primary.example.com:5432/app
+		IPV6_DATABASE_URL=\(ipv6EncodedURL)
+		SOCK_DATABASE_URL=\(sockEncodedURL)
+		"""
+		try envContent.write(to: envDir.appendingPathComponent(".env"), atomically: true, encoding: .utf8)
+		let envMatches = EnvFileCommentCleaner.scan(
+			projectFolder: envDir,
+			keysAndHiddenForms: ["DATABASE_URL": "[brokered]"],
+			secretValues: [longShared],
+			pgCredentialGroupKey: primaryLong.credentialGroupKey
+		)
+		#expect(envMatches.map(\.key) == ["DATABASE_URL"])
 	}
 
 	@Test("exportEnvironment enforces schema-secret rules even when keyDescriptions are unverified and catches mixed stray percent with lowercase escapes")
@@ -1706,15 +1762,25 @@ struct BrokerConversionAndUITests {
 		try lpmJson.write(to: swappedDir.appendingPathComponent("lpm.json"), atomically: true, encoding: .utf8)
 		let parkedOrig = FileManager.default.temporaryDirectory.appendingPathComponent("lpm-export-parked-\(UUID().uuidString)")
 		defer { try? FileManager.default.removeItem(at: parkedOrig) }
+		var swapMovedOriginal = false
+		var swapInstalledReplacement = false
 		let swappedLoaded = ProjectEnvSchemaFile.load(inFolder: dir.path, vaultID: vaultId) {
-			try? FileManager.default.moveItem(at: dir, to: parkedOrig)
-			try? FileManager.default.moveItem(at: swappedDir, to: dir)
+			do {
+				try FileManager.default.moveItem(at: dir, to: parkedOrig)
+				swapMovedOriginal = true
+				try FileManager.default.moveItem(at: swappedDir, to: dir)
+				swapInstalledReplacement = true
+			} catch {
+				Issue.record("Failed to install deterministic replacement folder during schema swap test: \(error)")
+			}
 		}
+		#expect(swapMovedOriginal)
+		#expect(swapInstalledReplacement)
 		if case .loaded = swappedLoaded.schema {
 			Issue.record("Expected deterministic folder retarget during composed-schema resolution to fail closed")
 		}
 		// Restore original folder before running the offline-folder export assertion.
-		try? FileManager.default.removeItem(at: dir)
+		try FileManager.default.removeItem(at: dir)
 		try FileManager.default.moveItem(at: parkedOrig, to: dir)
 
 		// Moving the configured project folder offline (or swapping it mid-verification) MUST fail closed

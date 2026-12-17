@@ -788,7 +788,7 @@ enum PostgresCredentialParser {
 		}
 
 		let decodedHostPort = percentDecode(hostPort)
-		if decodedHostPort.isEmpty {
+		if hostPort.isEmpty {
 			guard !enforceBrokerPolicy else { return nil }
 			if let qHost = queryHostParam {
 				resolvedHost = qHost.isEmpty ? "<unix-socket>" : qHost
@@ -802,7 +802,7 @@ enum PostgresCredentialParser {
 				if let parsed { resolvedPort = parsed }
 				if let spec { recognitionPortSpec = spec }
 			}
-		} else if decodedHostPort.contains(",") {
+		} else if hostPort.contains(",") || decodedHostPort.contains(",") {
 			guard !enforceBrokerPolicy else { return nil }
 			if let qHost = queryHostParam {
 				resolvedHost = qHost.isEmpty ? "<unix-socket>" : qHost
@@ -815,7 +815,7 @@ enum PostgresCredentialParser {
 				if let spec { recognitionPortSpec = spec }
 			}
 		} else {
-			guard let (parsedHost, explicitPort) = parseHostPort(decodedHostPort, allowEmptyPort: !enforceBrokerPolicy) else { return nil }
+			guard let (parsedHost, explicitPort) = parseHostPort(hostPort, allowEmptyPort: !enforceBrokerPolicy) else { return nil }
 			let effectiveHost: String
 			if let qHost = queryHostParam {
 				effectiveHost = qHost.isEmpty ? "<unix-socket>" : qHost
@@ -1162,34 +1162,36 @@ enum PostgresCredentialParser {
 	private static func parseHostPort(_ authority: String, allowEmptyPort: Bool = false) -> (String, UInt16?)? {
 		if authority.hasPrefix("[") {
 			guard let close = authority.firstIndex(of: "]") else { return nil }
-			let host = String(authority[authority.index(after: authority.startIndex)..<close])
+			let rawHost = String(authority[authority.index(after: authority.startIndex)..<close])
+			let host = percentDecode(rawHost)
 			let rest = authority[authority.index(after: close)...]
 			if rest.isEmpty {
 				return (host, nil)
 			}
 			guard rest.hasPrefix(":") else { return nil }
-			let portPart = rest.dropFirst()
-			if portPart.isEmpty {
+			let rawPortPart = String(rest.dropFirst())
+			if rawPortPart.isEmpty {
 				return allowEmptyPort ? (host, nil) : nil
 			}
-			guard let port = UInt16(portPart), port > 0 else {
+			guard let port = UInt16(percentDecode(rawPortPart)), port > 0 else {
 				return nil
 			}
 			return (host, port)
 		}
 		if let colon = authority.lastIndex(of: ":") {
-			let hostPart = String(authority[..<colon])
-			let portPart = String(authority[authority.index(after: colon)...])
-			guard !hostPart.contains(":") else { return nil }
-			if portPart.isEmpty {
-				return allowEmptyPort ? (hostPart, nil) : nil
+			let rawHostPart = String(authority[..<colon])
+			let rawPortPart = String(authority[authority.index(after: colon)...])
+			guard !rawHostPart.contains(":") else { return nil }
+			let host = percentDecode(rawHostPart)
+			if rawPortPart.isEmpty {
+				return allowEmptyPort ? (host, nil) : nil
 			}
-			guard let port = UInt16(portPart), port > 0 else {
+			guard let port = UInt16(percentDecode(rawPortPart)), port > 0 else {
 				return nil
 			}
-			return (hostPart, port)
+			return (host, port)
 		}
-		return (authority, nil)
+		return (percentDecode(authority), nil)
 	}
 
 	private static func percentDecode(_ value: String) -> String {
