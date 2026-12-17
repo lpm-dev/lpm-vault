@@ -2318,6 +2318,15 @@ final class SharedKeychainStore: @unchecked Sendable {
 		try writeVerifiedUnlocked(account: Self.transactionMarkerAccount, data: data)
 	}
 
+	func hasCommittedTransactionJournalUnlocked() -> Bool {
+		precondition(VaultKeychainTransactionLock.isHeld)
+		guard let markerData = try? backend.read(service: service, account: Self.transactionMarkerAccount),
+			markerData.count <= Self.maximumTransactionMarkerBytes,
+			let journal = try? decodeTransactionJournal(markerData)
+		else { return false }
+		return journal.state == .committed
+	}
+
 	private func decodeTransactionJournal(_ data: Data) throws -> VaultTransactionJournal {
 		let object = try jsonObject(data)
 		guard Set(object.keys) == ["schemaVersion", "transactionId", "state", "operations"],

@@ -1242,11 +1242,17 @@ extension SharedKeychainStore {
 			}
 
 			func rollbackRestoreStages() -> Bool {
+				// Discard any pending history queued by Stage 3 before touching Keychain so
+				// an indeterminate rollback can never let the outer lock flush history over
+				// a committed rollback journal or record failed merge values.
+				clearHistoryScopeUnlocked(vaultId: vaultId)
+
 				// If Stage 3 committed (or attempted creating a new project's values),
 				// roll values back FIRST before touching broker items, protection, or
 				// marker so surviving values keep verifiable protection and broker state.
 				var valuesRolledBack = !valuesCommitted && !(valuesWriteAttempted && !existsLocally)
 				var existingSharedRolledBackWithValues = false
+				var existingValuesRollbackOutcome: RollbackOpOutcome = .succeeded
 				if valuesCommitted || (valuesWriteAttempted && !existsLocally) {
 					if existsLocally, let priorValuesData {
 						// Restore values AND prior shared marker/protection/mirror in ONE atomic
@@ -1289,10 +1295,10 @@ extension SharedKeychainStore {
 						} else {
 							restoreValues.append(.delete(account: brokeredMirrorAccount))
 						}
-						if runRollbackOp({
+						existingValuesRollbackOutcome = runRollbackOp {
 							try applyVaultTransaction(restoreValues, history: nil, allowOmittedHistoryForBrokerPurge: true)
-						}) == .succeeded {
-							clearHistoryScopeUnlocked(vaultId: vaultId)
+						}
+						if existingValuesRollbackOutcome == .succeeded {
 							valuesRolledBack = true
 							existingSharedRolledBackWithValues = true
 						}
@@ -1319,23 +1325,28 @@ extension SharedKeychainStore {
 						}
 						if deletedOk {
 							accountsCreatedDuringRestore.remove(vaultId)
-							clearHistoryScopeUnlocked(vaultId: vaultId)
 						}
 						valuesRolledBack = deletedOk
 					}
 				}
 
-				// When merging into an existing converted project whose values rollback became
-				// indeterminate, still restore any pre-existing broker bindings and credentials
-				// before returning because memory holds the only copy of those prior credentials.
-				// Never delete newly staged broker items while values rollback has not succeeded.
+				// For an existing-project merge, if the atomic rollback transaction (values +
+				// shared marker/protection/mirror) is confirmed committed on disk, recovery is
+				// guaranteed to finish it — reconcile broker bindings, credentials, AND broker
+				// protection now so maintenance never reinstates the failed merge's policy.
+				let existingRollbackConfirmed = existsLocally && (
+					valuesRolledBack
+						|| (existingValuesRollbackOutcome == .indeterminate && hasCommittedTransactionJournalUnlocked())
+				)
+				let canDeleteStagedBrokerItems = valuesRolledBack || existingRollbackConfirmed
+
 				var brokerItemsRolledBack = true
 				if let brokerStore, hasBrokerItems {
 					if let priorBrokerBindingsRaw {
 						if runRollbackOp({ try brokerStore.writeValidatedBindings(raw: priorBrokerBindingsRaw, vaultId: vaultId) }) != .succeeded {
 							brokerItemsRolledBack = false
 						}
-					} else if valuesRolledBack {
+					} else if canDeleteStagedBrokerItems {
 						if runRollbackOp({ _ = try brokerStore.deleteBindings(vaultId: vaultId) }) != .succeeded {
 							brokerItemsRolledBack = false
 						}
@@ -1350,16 +1361,28 @@ extension SharedKeychainStore {
 						}) != .succeeded {
 							brokerItemsRolledBack = false
 						}
-					} else if valuesRolledBack {
+					} else if canDeleteStagedBrokerItems {
 						if runRollbackOp({ _ = try brokerStore.deleteCredentials(vaultId: vaultId) }) != .succeeded {
 							brokerItemsRolledBack = false
 						}
 					}
 				}
 
-				// Keep protection and marker intact if values rollback failed so secrets never
-				// fail open and surviving state remains verifiable for recovery or merge retry.
-				guard valuesRolledBack else { return false }
+				if !valuesRolledBack {
+					if existingRollbackConfirmed, let brokerStore, payload.protection != nil {
+						if let priorBrokerProtectionRaw {
+							_ = runRollbackOp {
+								let account = try brokeredCall { try BrokeredEngine.protectionAccount(vaultId: vaultId) }
+								try brokerStore.backend.write(account: account, data: priorBrokerProtectionRaw, access: .automatic)
+							}
+						} else {
+							_ = runRollbackOp {
+								_ = try brokerStore.deleteProtection(vaultId: vaultId)
+							}
+						}
+					}
+					return false
+				}
 
 				var sharedRolledBack = true
 				if existsLocally {
@@ -1507,8 +1530,10 @@ extension SharedKeychainStore {
 							valuesWriteAttempted = true
 							valuesCommitted = true
 						case .failure(.transactionOutcomeIndeterminate):
-							// Keep protection, marker, and staged broker items intact when
-							// the values transaction outcome is indeterminate.
+							// Discard pending history so the outer lock never flushes over an
+							// unresolved values transaction journal, and keep protection, marker,
+							// and staged broker items intact.
+							clearHistoryScopeUnlocked(vaultId: vaultId)
 							return valuesResult
 						case .changedSinceReview:
 							valuesWriteAttempted = payloadWrittenByAdd
