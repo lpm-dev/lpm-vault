@@ -726,6 +726,8 @@ struct AgentCoreAndSecurityTests {
 				}
 			}
 
+			var onWriteHook: (@Sendable (String) -> Void)?
+
 			func writeItem(
 				group: String,
 				service: String,
@@ -738,14 +740,16 @@ struct AgentCoreAndSecurityTests {
 				defaultRequireApproval: Bool
 			) throws(AgentKeychainError) -> Bool {
 				let k = key(group: group, service: service, account: account)
-				return lock.withLock {
+				let (applied, hook) = lock.withLock { () -> (Bool, (@Sendable (String) -> Void)?) in
 					let exists = items[k] != nil
-					if addOnly && exists { return false }
-					if updateOnly && !exists { return false }
+					if addOnly && exists { return (false, nil) }
+					if updateOnly && !exists { return (false, nil) }
 					let access: AgentKeychainAccessClass = accessIntent == .requireApproval ? .requireApproval : .automatic
 					items[k] = (secret.copiedData(), access, "2026-12-17T00:01:00.000Z")
-					return true
+					return (true, onWriteHook)
 				}
+				if applied { hook?(account) }
+				return applied
 			}
 
 			func deleteItem(
@@ -1092,6 +1096,179 @@ struct AgentCoreAndSecurityTests {
 		#expect(lockedOvAfterValuesMutation["ok"] as? Bool == false)
 		#expect((lockedOvAfterValuesMutation["error"] as? [String: Any])?["code"] as? String == "mac_locked")
 		_ = try service.core.handleSystemEvent(event: AgentSystemLifecycleEvent.screenUnlocked.rawValue, nowMs: nowMs + 550)
+
+		// 8. Production-only overrides add after dev delete MUST NOT resurrect deleted dev overrides in locked cache.
+		let rewarmDevOvResp = service.processKeychainBatchForTesting([
+			"type": "keychain_batch",
+			"home": ["homeDigest": homeDigest],
+			"vaultId": vaultId,
+			"mode": "normal",
+			"operations": [devReadOp, devOverridesReadOp],
+		], identity: identity)
+		#expect(rewarmDevOvResp["ok"] as? Bool == true)
+		let delDevOvResp = service.processKeychainBatchForTesting([
+			"type": "keychain_batch",
+			"home": ["homeDigest": homeDigest],
+			"vaultId": vaultId,
+			"mode": "normal",
+			"operations": [
+				[
+					"op": "delete",
+					"account": overridesAccount,
+					"operation_id": "op-del-ov-resurrect-1",
+					"environments": ["kind": "all_project_environments"],
+				],
+			],
+		], identity: identity)
+		#expect(delDevOvResp["ok"] as? Bool == true)
+		let addProdOnlyOvResp = service.processKeychainBatchForTesting([
+			"type": "keychain_batch",
+			"home": ["homeDigest": homeDigest],
+			"vaultId": vaultId,
+			"mode": "normal",
+			"operations": [
+				[
+					"op": "add",
+					"account": overridesAccount,
+					"operation_id": "op-add-ov-prodonly-1",
+					"data": newOverridesJSON.base64EncodedString(),
+					"access": "automatic",
+					"environments": ["kind": "named", "names": ["production"]],
+				],
+			],
+		], identity: identity)
+		#expect(addProdOnlyOvResp["ok"] as? Bool == true)
+		_ = try service.core.handleSystemEvent(event: AgentSystemLifecycleEvent.screenLocked.rawValue, nowMs: nowMs + 600)
+		let lockedDevAfterProdAdd = service.processKeychainBatchForTesting([
+			"type": "keychain_batch",
+			"home": ["homeDigest": homeDigest],
+			"vaultId": vaultId,
+			"mode": "locked_screen_cache_only",
+			"operations": [devOverridesReadOp],
+		], identity: identity)
+		#expect(lockedDevAfterProdAdd["ok"] as? Bool == false)
+		#expect((lockedDevAfterProdAdd["error"] as? [String: Any])?["code"] as? String == "mac_locked")
+		_ = try service.core.handleSystemEvent(event: AgentSystemLifecycleEvent.screenUnlocked.rawValue, nowMs: nowMs + 650)
+
+		// 9. Interleaved mutation on unrelated vault B during vault A's partial overrides-add batch
+		//    MUST NOT defeat vault A's locked-cache invalidation.
+		let vaultB = "fedcba9876543210fedcba9876543210"
+		let protB = try JSONSerialization.data(withJSONObject: [
+			"schemaVersion": 1, "vaultId": vaultB, "generation": 1, "public": [:], "destinations": [],
+		])
+		let valsB = try JSONSerialization.data(withJSONObject: ["environments": ["default": ["B_KEY": "1"]]])
+		fakeKeychain.put(group: AgentKeychainGroup.broker, service: brokerService, account: AgentKeychainGroup.protectionAccount(vaultId: vaultB), data: protB)
+		fakeKeychain.put(group: AgentKeychainGroup.shared, service: sharedService, account: vaultB, data: valsB)
+		// Clear vault A overrides and re-warm vault A with `.absent` overrides.
+		_ = try fakeKeychain.deleteItem(group: AgentKeychainGroup.shared, service: sharedService, account: overridesAccount, authContext: nil)
+		fakeKeychain.put(group: AgentKeychainGroup.shared, service: sharedService, account: vaultId, data: valuesJSON)
+		let warmAResp = service.processKeychainBatchForTesting([
+			"type": "keychain_batch",
+			"home": ["homeDigest": homeDigest],
+			"vaultId": vaultId,
+			"mode": "normal",
+			"operations": [devReadOp],
+		], identity: identity)
+		#expect(warmAResp["ok"] as? Bool == true)
+
+		let valsB2 = try JSONSerialization.data(withJSONObject: ["environments": ["default": ["B_KEY": "2"]]])
+		fakeKeychain.onWriteHook = { writtenAccount in
+			guard writtenAccount == overridesAccount else { return }
+			fakeKeychain.onWriteHook = nil
+			_ = service.processKeychainBatchForTesting([
+				"type": "keychain_batch",
+				"home": ["homeDigest": homeDigest],
+				"vaultId": vaultB,
+				"mode": "normal",
+				"operations": [
+					[
+						"op": "update",
+						"account": vaultB,
+						"operation_id": "op-upd-b-interleave-1",
+						"data": valsB2.base64EncodedString(),
+						"access": "automatic",
+						"environments": ["kind": "all_project_environments"],
+					],
+				],
+			], identity: identity)
+		}
+		fakeKeychain.failAccountReads = [vaultId]
+		let partialInterleavedResp = service.processKeychainBatchForTesting([
+			"type": "keychain_batch",
+			"home": ["homeDigest": homeDigest],
+			"vaultId": vaultId,
+			"mode": "normal",
+			"operations": [
+				[
+					"op": "add",
+					"account": overridesAccount,
+					"operation_id": "op-add-a-interleave-1",
+					"data": newOverridesJSON.base64EncodedString(),
+					"access": "automatic",
+					"environments": ["kind": "all_project_environments"],
+				],
+				devReadOp,
+			],
+		], identity: identity)
+		#expect(partialInterleavedResp["ok"] as? Bool == false)
+		fakeKeychain.failAccountReads = []
+		fakeKeychain.onWriteHook = nil
+
+		_ = try service.core.handleSystemEvent(event: AgentSystemLifecycleEvent.screenLocked.rawValue, nowMs: nowMs + 700)
+		let lockedAAfterInterleave = service.processKeychainBatchForTesting([
+			"type": "keychain_batch",
+			"home": ["homeDigest": homeDigest],
+			"vaultId": vaultId,
+			"mode": "locked_screen_cache_only",
+			"operations": [devReadOp],
+		], identity: identity)
+		#expect(lockedAAfterInterleave["ok"] as? Bool == false)
+		#expect((lockedAAfterInterleave["error"] as? [String: Any])?["code"] as? String == "mac_locked")
+		_ = try service.core.handleSystemEvent(event: AgentSystemLifecycleEvent.screenUnlocked.rawValue, nowMs: nowMs + 750)
+
+		// 10. Transient broker protection-read failure during a values update MUST still invalidate cached state.
+		fakeKeychain.put(group: AgentKeychainGroup.shared, service: sharedService, account: overridesAccount, data: devOverridesJSON)
+		let rewarmForProtFail = service.processKeychainBatchForTesting([
+			"type": "keychain_batch",
+			"home": ["homeDigest": homeDigest],
+			"vaultId": vaultId,
+			"mode": "normal",
+			"operations": [devReadOp, devOverridesReadOp],
+		], identity: identity)
+		#expect(rewarmForProtFail["ok"] as? Bool == true)
+
+		let protAccountA = AgentKeychainGroup.protectionAccount(vaultId: vaultId)
+		fakeKeychain.failAccountReads = [protAccountA]
+		let updateDuringProtFail = service.processKeychainBatchForTesting([
+			"type": "keychain_batch",
+			"home": ["homeDigest": homeDigest],
+			"vaultId": vaultId,
+			"mode": "normal",
+			"operations": [
+				[
+					"op": "update",
+					"account": vaultId,
+					"operation_id": "op-upd-val-protfail-1",
+					"data": updatedValuesJSON.base64EncodedString(),
+					"access": "automatic",
+					"environments": ["kind": "all_project_environments"],
+				],
+			],
+		], identity: identity)
+		#expect(updateDuringProtFail["ok"] as? Bool == true)
+		fakeKeychain.failAccountReads = []
+
+		_ = try service.core.handleSystemEvent(event: AgentSystemLifecycleEvent.screenLocked.rawValue, nowMs: nowMs + 800)
+		let lockedOvAfterProtFailUpdate = service.processKeychainBatchForTesting([
+			"type": "keychain_batch",
+			"home": ["homeDigest": homeDigest],
+			"vaultId": vaultId,
+			"mode": "locked_screen_cache_only",
+			"operations": [devOverridesReadOp],
+		], identity: identity)
+		#expect(lockedOvAfterProtFailUpdate["ok"] as? Bool == false)
+		#expect((lockedOvAfterProtFailUpdate["error"] as? [String: Any])?["code"] as? String == "mac_locked")
+		_ = try service.core.handleSystemEvent(event: AgentSystemLifecycleEvent.screenUnlocked.rawValue, nowMs: nowMs + 850)
 	}
 
 	@Test func failedCompanionRefreshOverwritesStaleOverridesPresenceWithUnknown() throws {

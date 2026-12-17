@@ -124,7 +124,12 @@ final class AgentService: @unchecked Sendable {
 	private var seenAlertIds: Set<String> = []
 	private var lastPersistedState: Data?
 	private var cachedProjects: [String: CachedProjectState] = [:]
-	private var cacheEpoch: UInt64 = 0
+	private struct CacheEpochToken: Equatable {
+		let global: UInt64
+		let vault: UInt64
+	}
+	private var globalCacheEpoch: UInt64 = 0
+	private var cacheEpochByVault: [String: UInt64] = [:]
 
 	let agentVersion: String
 
@@ -956,9 +961,7 @@ final class AgentService: @unchecked Sendable {
 										nonInteractive: !valuesRequireApproval || authContext == nil
 									)
 								} catch {
-									if projectMeta.isProtected {
-										markOverridesPresenceUnknown(key: cacheKey, expectedEpoch: capturedCacheEpoch)
-									}
+									markOverridesPresenceUnknown(key: cacheKey)
 									throw error
 								}
 								companionOverrides = ovRead?.data
@@ -1101,38 +1104,17 @@ final class AgentService: @unchecked Sendable {
 						defaultRequireApproval: valuesRequireApproval
 					)
 					if account == overridesAccount {
-						if projectMeta.isProtected {
-							markOverridesPresenceUnknown(key: cacheKey, expectedEpoch: capturedCacheEpoch)
-						}
+						clearLockedCacheForVault(vaultId: vaultId, nowMs: nowMs)
 						if applied {
 							loadedOverridesBlobForTaint = secret
 							observedOverridesPresence = .cached
-							if projectMeta.isProtected {
-								for cls in requiredClasses.sorted() {
-									putLockedCacheIfEpochMatches(
-										expectedEpoch: capturedCacheEpoch,
-										homeObj: homeObj,
-										vaultId: vaultId,
-										envClass: cls,
-										generation: generation,
-										account: overridesAccount,
-										windowId: windowIdsByClass[cls],
-										approvalMode: valuesRequireApproval ? "require_window" : "approval_off",
-										payload: secret,
-										identity: identity,
-										nowMs: nowMs
-									)
-								}
-							}
 						} else {
 							loadedOverridesBlobForTaint = nil
 							observedOverridesPresence = .unknown
 						}
 					} else if account == vaultId {
 						loadedValuesBlobForTaint = applied ? secret : nil
-						if projectMeta.isProtected {
-							clearLockedCacheForVault(vaultId: vaultId, nowMs: nowMs)
-						}
+						clearLockedCacheForVault(vaultId: vaultId, nowMs: nowMs)
 					}
 					let entry: [String: Any] = ["kind": "written", "applied": applied]
 					recordReplayOutcome(homeDigest: homeDigest, vaultId: vaultId, operationId: operationId, result: entry, nowMs: nowMs)
@@ -1153,14 +1135,10 @@ final class AgentService: @unchecked Sendable {
 					if account == overridesAccount {
 						loadedOverridesBlobForTaint = nil
 						observedOverridesPresence = .absent
-						if projectMeta.isProtected {
-							markOverridesPresenceUnknown(key: cacheKey, expectedEpoch: capturedCacheEpoch)
-						}
+						clearLockedCacheForVault(vaultId: vaultId, nowMs: nowMs)
 					} else if account == vaultId {
 						loadedValuesBlobForTaint = nil
-						if projectMeta.isProtected {
-							clearLockedCacheForVault(vaultId: vaultId, nowMs: nowMs)
-						}
+						clearLockedCacheForVault(vaultId: vaultId, nowMs: nowMs)
 					}
 					let entry: [String: Any] = ["kind": "deleted", "existed": existed]
 					recordReplayOutcome(homeDigest: homeDigest, vaultId: vaultId, operationId: operationId, result: entry, nowMs: nowMs)
@@ -1170,8 +1148,8 @@ final class AgentService: @unchecked Sendable {
 					return Self.makeErrorResponse(type: "keychain_batch", code: "operation_forbidden", message: "Unsupported operation: \(opKind)")
 				}
 			} catch {
-				if projectMeta.isProtected, (op["account"] as? String) == overridesAccount {
-					markOverridesPresenceUnknown(key: cacheKey, expectedEpoch: capturedCacheEpoch)
+				if (op["account"] as? String) == overridesAccount {
+					markOverridesPresenceUnknown(key: cacheKey)
 				}
 				return mapKeychainError(type: "keychain_batch", error: error)
 			}
@@ -2443,12 +2421,18 @@ final class AgentService: @unchecked Sendable {
 		"\(sharedService)\0\(vaultId)"
 	}
 
-	private func currentCacheEpoch(vaultId: String) -> UInt64 {
-		stateLock.withLock { cacheEpoch }
+	private func currentCacheEpoch(vaultId: String) -> CacheEpochToken {
+		stateLock.withLock {
+			CacheEpochToken(global: globalCacheEpoch, vault: cacheEpochByVault[vaultId] ?? 0)
+		}
+	}
+
+	private func epochMatchesUnlocked(vaultId: String, expected: CacheEpochToken) -> Bool {
+		globalCacheEpoch == expected.global && (cacheEpochByVault[vaultId] ?? 0) == expected.vault
 	}
 
 	private func putLockedCacheIfEpochMatches(
-		expectedEpoch: UInt64,
+		expectedEpoch: CacheEpochToken,
 		homeObj: [String: Any],
 		vaultId: String,
 		envClass: String,
@@ -2461,7 +2445,7 @@ final class AgentService: @unchecked Sendable {
 		nowMs: UInt64
 	) {
 		stateLock.withLock {
-			guard cacheEpoch == expectedEpoch else { return }
+			guard epochMatchesUnlocked(vaultId: vaultId, expected: expectedEpoch) else { return }
 			putLockedCache(
 				homeObj: homeObj,
 				vaultId: vaultId,
@@ -2480,7 +2464,7 @@ final class AgentService: @unchecked Sendable {
 	private func updateCachedProject(
 		key: String,
 		vaultId: String,
-		expectedEpoch: UInt64,
+		expectedEpoch: CacheEpochToken,
 		metadata: ProjectMetadata,
 		valuesRequireApproval: Bool,
 		accessByAccount: [String: AgentKeychainAccessClass],
@@ -2488,7 +2472,7 @@ final class AgentService: @unchecked Sendable {
 		overridesPresence: CachedCompanionPresence?
 	) {
 		stateLock.withLock {
-			guard cacheEpoch == expectedEpoch else {
+			guard epochMatchesUnlocked(vaultId: vaultId, expected: expectedEpoch) else {
 				return
 			}
 			var existing = cachedProjects[key] ?? CachedProjectState(
@@ -2515,9 +2499,9 @@ final class AgentService: @unchecked Sendable {
 		}
 	}
 
-	private func markOverridesPresenceUnknown(key: String, expectedEpoch: UInt64) {
+	private func markOverridesPresenceUnknown(key: String) {
 		stateLock.withLock {
-			guard cacheEpoch == expectedEpoch, var existing = cachedProjects[key] else {
+			guard var existing = cachedProjects[key] else {
 				return
 			}
 			existing.overridesPresence = .unknown
@@ -2573,14 +2557,14 @@ final class AgentService: @unchecked Sendable {
 	private func invalidateCachedProject(vaultId: String) {
 		let suffix = "\0\(vaultId)"
 		stateLock.withLock {
-			cacheEpoch &+= 1
+			cacheEpochByVault[vaultId, default: 0] &+= 1
 			cachedProjects = cachedProjects.filter { !$0.key.hasSuffix(suffix) }
 		}
 	}
 
 	private func invalidateAllCachedProjects() {
 		stateLock.withLock {
-			cacheEpoch &+= 1
+			globalCacheEpoch &+= 1
 			cachedProjects.removeAll()
 		}
 	}
