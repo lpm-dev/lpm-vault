@@ -649,18 +649,52 @@ enum AgentBlobProjector {
 
 	private static let urlUnreservedCharacters = CharacterSet(charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~")
 
+	/// Decodes valid `%XX` hex triplets leniently (case-insensitive) while leaving
+	/// stray `%` literals intact, so mixed strings like `100% pass%2fword` still match.
+	private static func lenientPercentDecode(_ raw: String) -> String {
+		guard raw.contains("%") else { return raw }
+		let bytes = Array(raw.utf8)
+		var out: [UInt8] = []
+		out.reserveCapacity(bytes.count)
+		var i = 0
+		while i < bytes.count {
+			if bytes[i] == 0x25, i + 2 < bytes.count,
+				let hi = hexNibble(bytes[i + 1]),
+				let lo = hexNibble(bytes[i + 2])
+			{
+				out.append((hi << 4) | lo)
+				i += 3
+			} else {
+				out.append(bytes[i])
+				i += 1
+			}
+		}
+		return String(decoding: out, as: UTF8.self)
+	}
+
+	private static func hexNibble(_ byte: UInt8) -> UInt8? {
+		switch byte {
+		case 0x30...0x39: return byte - 0x30
+		case 0x41...0x46: return byte - 0x41 + 10
+		case 0x61...0x66: return byte - 0x61 + 10
+		default: return nil
+		}
+	}
+
 	private static func matchesAnyExcludedSecret(_ candidate: String, secrets: [String]) -> Bool {
-		let candidateDecoded = candidate.removingPercentEncoding
+		let candidateDecoded = lenientPercentDecode(candidate)
+		let candidateLower = candidate.contains("%") ? candidate.lowercased() : nil
 		for secret in secrets {
 			if matchesSingleSecret(candidate, secret: secret) {
 				return true
 			}
-			if let candidateDecoded, candidateDecoded != candidate, matchesSingleSecret(candidateDecoded, secret: secret) {
+			if candidateDecoded != candidate, matchesSingleSecret(candidateDecoded, secret: secret) {
 				return true
 			}
-			if let encoded = secret.addingPercentEncoding(withAllowedCharacters: urlUnreservedCharacters),
+			if let candidateLower,
+				let encoded = secret.addingPercentEncoding(withAllowedCharacters: urlUnreservedCharacters),
 				encoded != secret,
-				matchesSingleSecret(candidate, secret: encoded)
+				matchesSingleSecret(candidateLower, secret: encoded.lowercased())
 			{
 				return true
 			}
@@ -669,7 +703,7 @@ enum AgentBlobProjector {
 	}
 
 	private static func matchesSingleSecret(_ candidate: String, secret: String) -> Bool {
-		if secret.unicodeScalars.count <= 8 {
+		if secret.utf8.count <= 8 {
 			return containsAtWordBoundary(haystack: candidate, needle: secret)
 		}
 		return candidate.contains(secret)

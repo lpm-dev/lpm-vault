@@ -58,6 +58,7 @@ final class AgentApprovalCoordinator: @unchecked Sendable {
 	}
 
 	private let core: AgentCoreEngine
+	private let nowProvider: @Sendable () -> UInt64
 	private let lock = NSLock()
 	private var activePrompts: [String: ActivePrompt] = [:]
 	private var promptByWaiterId: [String: String] = [:]
@@ -67,8 +68,12 @@ final class AgentApprovalCoordinator: @unchecked Sendable {
 	private var cancelledWaiterIds: Set<String> = []
 	private var cancelledWaiterOrder: [String] = []
 
-	init(core: AgentCoreEngine) {
+	init(
+		core: AgentCoreEngine,
+		nowProvider: @escaping @Sendable () -> UInt64 = { UInt64(Date().timeIntervalSince1970 * 1000) }
+	) {
 		self.core = core
+		self.nowProvider = nowProvider
 	}
 
 	func context(forWindowId windowId: String) -> LAContext? {
@@ -184,10 +189,18 @@ final class AgentApprovalCoordinator: @unchecked Sendable {
 		let cleaned = raw.unicodeScalars.compactMap { scalar -> Character? in
 			let v = scalar.value
 			if v == 0x00AD
+				|| v == 0x034F
+				|| v == 0x061C
+				|| v == 0x115F
+				|| v == 0x1160
 				|| (v >= 0x200B && v <= 0x200F)
 				|| (v >= 0x2028 && v <= 0x202E)
 				|| (v >= 0x2060 && v <= 0x206F)
+				|| v == 0x3164
+				|| (v >= 0xFE00 && v <= 0xFE0F)
 				|| v == 0xFEFF
+				|| v == 0xFFA0
+				|| (v >= 0xE0000 && v <= 0xE007F)
 			{
 				return nil
 			}
@@ -409,7 +422,7 @@ final class AgentApprovalCoordinator: @unchecked Sendable {
 					boxedCtx.raw.invalidate()
 					return
 				}
-				let nowMs = max(requestNowMs, UInt64(Date().timeIntervalSince1970 * 1000))
+				let nowMs = max(requestNowMs, self.nowProvider())
 				if success {
 					if let data = try? self.core.resolvePrompt(promptId: promptId, approved: true, nowMs: nowMs),
 						let parsed = try? JSONSerialization.jsonObject(with: data) as? [String: Any],

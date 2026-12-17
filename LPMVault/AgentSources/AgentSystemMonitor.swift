@@ -45,10 +45,10 @@ final class AgentSystemMonitor: @unchecked Sendable {
 		}
 		guard shouldStart else { return }
 		queue.sync {
-			seedInitialScreenLockState()
 			registerPowerNotifications()
 			registerScreenAndSessionNotifications()
 			registerTerminationSignal()
+			seedInitialScreenLockState()
 		}
 	}
 

@@ -380,8 +380,8 @@ struct AgentCoreAndSecurityTests {
 
 	@Test func approvalCoordinatorCoalescesWaitersAndPrunesExpiredWindowContexts() throws {
 		let engine = try AgentCoreEngine()
-		let coordinator = AgentApprovalCoordinator(core: engine)
 		let nowMs: UInt64 = 1_800_000_000_000
+		let coordinator = AgentApprovalCoordinator(core: engine, nowProvider: { nowMs + 50 })
 		let homeDigest = String(repeating: "d", count: 64)
 		let vaultId = "0123456789abcdef0123456789abcdef"
 
@@ -493,10 +493,10 @@ struct AgentCoreAndSecurityTests {
 
 	@Test func disconnectedWaiterNeverEvaluatesTouchIDAndSystemCancelDoesNotStartCooldown() throws {
 		let engine = try AgentCoreEngine()
-		let coordinator = AgentApprovalCoordinator(core: engine)
+		let nowMs: UInt64 = 1_800_000_000_000
+		let coordinator = AgentApprovalCoordinator(core: engine, nowProvider: { nowMs + 250 })
 		let homeDigest = String(repeating: "e", count: 64)
 		let vaultId = "0123456789abcdef0123456789abcdef"
-		let nowMs: UInt64 = 1_800_000_000_000
 
 		final class Flag: @unchecked Sendable {
 			let lock = NSLock()
@@ -638,6 +638,7 @@ struct AgentCoreAndSecurityTests {
 		  "environments": {
 		    "development": {
 		      "ENCODED_CONN": "https://user:sec%2Fret%2B99%3D%21@example.com/db",
+		      "MIXED_STRAY_PERCENT": "100% ready: sec%2fret%2b99%3d%21",
 		      "SAFE_VAR": "hello"
 		    },
 		    "production": {
@@ -653,15 +654,32 @@ struct AgentCoreAndSecurityTests {
 				allowedClasses: ["development"]
 			)
 		)
-		#expect(projected.crossClassTaintedKeys == [["development", "ENCODED_CONN"]])
+		#expect(projected.crossClassTaintedKeys == [["development", "ENCODED_CONN"], ["development", "MIXED_STRAY_PERCENT"]])
+	}
+
+	@Test func failedCompanionRefreshOverwritesStaleOverridesPresenceWithUnknown() throws {
+		let service = try AgentService(agentVersion: "1.3.1")
+		let vaultId = "0123456789abcdef0123456789abcdef"
+		let sharedService = "dev.lpm.vault.test-companion-refresh"
+
+		// Initial warming observes `.absent`; an unrelated update (`nil`) preserves `.absent`.
+		#expect(service.applyCompanionPresenceUpdate(sharedService: sharedService, vaultId: vaultId, overridesPresence: .absent) == .absent)
+		#expect(service.applyCompanionPresenceUpdate(sharedService: sharedService, vaultId: vaultId, overridesPresence: nil) == .absent)
+
+		// A failed companion refresh passes explicit `.unknown` and MUST invalidate `.absent`.
+		#expect(service.applyCompanionPresenceUpdate(sharedService: sharedService, vaultId: vaultId, overridesPresence: .unknown) == .unknown)
+
+		// Same transition from `.cached` -> failed refresh -> `.unknown`.
+		#expect(service.applyCompanionPresenceUpdate(sharedService: sharedService, vaultId: vaultId, overridesPresence: .cached) == .cached)
+		#expect(service.applyCompanionPresenceUpdate(sharedService: sharedService, vaultId: vaultId, overridesPresence: .unknown) == .unknown)
 	}
 
 	@Test func cancellingLeaderBeforeEvaluateStillEvaluatesForSurvivingCoalescedFollower() throws {
 		let engine = try AgentCoreEngine()
-		let coordinator = AgentApprovalCoordinator(core: engine)
+		let nowMs: UInt64 = 1_800_000_000_000
+		let coordinator = AgentApprovalCoordinator(core: engine, nowProvider: { nowMs + 50 })
 		let homeDigest = String(repeating: "f", count: 64)
 		let vaultId = "0123456789abcdef0123456789abcdef"
-		let nowMs: UInt64 = 1_800_000_000_000
 
 		let leaderRegistered = DispatchSemaphore(value: 0)
 		let allowLeaderCancel = DispatchSemaphore(value: 0)
@@ -750,10 +768,10 @@ struct AgentCoreAndSecurityTests {
 
 	@Test func leaderPromptTimeoutCancelsFollowerInCoreSoNextAcquirePromptsCleanly() throws {
 		let engine = try AgentCoreEngine()
-		let coordinator = AgentApprovalCoordinator(core: engine)
+		let nowMs: UInt64 = 1_800_000_000_000
+		let coordinator = AgentApprovalCoordinator(core: engine, nowProvider: { nowMs + 600 })
 		let homeDigest = String(repeating: "1", count: 64)
 		let vaultId = "0123456789abcdef0123456789abcdef"
-		let nowMs: UInt64 = 1_800_000_000_000
 
 		let evalEntered = DispatchSemaphore(value: 0)
 		let followerJoined = DispatchSemaphore(value: 0)
@@ -780,10 +798,11 @@ struct AgentCoreAndSecurityTests {
 				currentGeneration: 1,
 				nowMs: nowMs,
 				waiterId: "leader-timeout",
-				promptTimeoutSeconds: 0.15,
+				promptTimeoutSeconds: 0.08,
 				evaluate: { _, _, _ in
-					// Simulate stalled Touch ID prompt that never replies.
+					// Gate timeout start until the follower has coalesced onto the prompt.
 					evalEntered.signal()
+					_ = followerJoined.wait(timeout: .now() + .seconds(5))
 				}
 			)
 			box.lock.withLock { box.leaderOutcome = out }
@@ -817,7 +836,6 @@ struct AgentCoreAndSecurityTests {
 			group.leave()
 		}
 
-		#expect(followerJoined.wait(timeout: .now() + .seconds(5)) == .success)
 		#expect(group.wait(timeout: .now() + .seconds(5)) == .success)
 
 		let outcomes = box.lock.withLock { (box.leaderOutcome, box.followerOutcome) }
@@ -847,10 +865,10 @@ struct AgentCoreAndSecurityTests {
 
 	@Test func authenticationFailedStartsDeclineCooldown() throws {
 		let engine = try AgentCoreEngine()
-		let coordinator = AgentApprovalCoordinator(core: engine)
+		let nowMs: UInt64 = 1_800_000_000_000
+		let coordinator = AgentApprovalCoordinator(core: engine, nowProvider: { nowMs + 10 })
 		let homeDigest = String(repeating: "2", count: 64)
 		let vaultId = "0123456789abcdef0123456789abcdef"
-		let nowMs: UInt64 = 1_800_000_000_000
 
 		let first = coordinator.acquireWindow(
 			homeDigest: homeDigest,
