@@ -680,6 +680,8 @@ struct AgentCoreAndSecurityTests {
 				}
 			}
 
+			var onReadHook: (@Sendable (String) -> Void)?
+
 			func readItem(
 				group: String,
 				service: String,
@@ -687,11 +689,16 @@ struct AgentCoreAndSecurityTests {
 				authContext: LAContext?,
 				nonInteractive: Bool
 			) throws(AgentKeychainError) -> (data: AgentSecretBytes, access: AgentKeychainAccessClass, mdat: String)? {
-				let shouldFail = lock.withLock { failAccountReads.contains(account) }
+				let (shouldFail, entry, hook) = lock.withLock { () -> (Bool, (data: Data, access: AgentKeychainAccessClass, mdat: String)?, (@Sendable (String) -> Void)?) in
+					let h = onReadHook
+					if failAccountReads.contains(account) { return (true, nil, h) }
+					return (false, items[key(group: group, service: service, account: account)], h)
+				}
 				if shouldFail {
 					throw .accessDenied
 				}
-				guard let entry = lock.withLock({ items[key(group: group, service: service, account: account)] }) else {
+				hook?(account)
+				guard let entry else {
 					return nil
 				}
 				return (AgentSecretBytes(copying: entry.data), entry.access, entry.mdat)
@@ -1269,6 +1276,60 @@ struct AgentCoreAndSecurityTests {
 		#expect(lockedOvAfterProtFailUpdate["ok"] as? Bool == false)
 		#expect((lockedOvAfterProtFailUpdate["error"] as? [String: Any])?["code"] as? String == "mac_locked")
 		_ = try service.core.handleSystemEvent(event: AgentSystemLifecycleEvent.screenUnlocked.rawValue, nowMs: nowMs + 850)
+
+		// 11. Interleaved read ordering: if a later overrides read fails while an older read is still in flight,
+		//     bumping the per-vault epoch in `markOverridesPresenceUnknown` ensures the older read finishing last
+		//     cannot overwrite `.unknown` back to `.absent`.
+		_ = try fakeKeychain.deleteItem(group: AgentKeychainGroup.shared, service: sharedService, account: overridesAccount, authContext: nil)
+		fakeKeychain.put(group: AgentKeychainGroup.shared, service: sharedService, account: vaultId, data: valuesJSON)
+		let warmOrderResp = service.processKeychainBatchForTesting([
+			"type": "keychain_batch",
+			"home": ["homeDigest": homeDigest],
+			"vaultId": vaultId,
+			"mode": "normal",
+			"operations": [devReadOp],
+		], identity: identity)
+		#expect(warmOrderResp["ok"] as? Bool == true)
+
+		fakeKeychain.onReadHook = { readAccount in
+			guard readAccount == overridesAccount else { return }
+			fakeKeychain.onReadHook = nil
+			fakeKeychain.failAccountReads = [overridesAccount]
+			_ = service.processKeychainBatchForTesting([
+				"type": "keychain_batch",
+				"home": ["homeDigest": homeDigest],
+				"vaultId": vaultId,
+				"mode": "normal",
+				"operations": [[
+					"op": "read_data",
+					"account": vaultId,
+					"include_access": true,
+					"environments": ["kind": "named", "names": ["development"]],
+				]],
+			], identity: identity)
+			fakeKeychain.failAccountReads = []
+		}
+		let olderReadFinishedLastResp = service.processKeychainBatchForTesting([
+			"type": "keychain_batch",
+			"home": ["homeDigest": homeDigest],
+			"vaultId": vaultId,
+			"mode": "normal",
+			"operations": [devReadOp],
+		], identity: identity)
+		#expect(olderReadFinishedLastResp["ok"] as? Bool == true)
+		fakeKeychain.onReadHook = nil
+
+		_ = try service.core.handleSystemEvent(event: AgentSystemLifecycleEvent.screenLocked.rawValue, nowMs: nowMs + 900)
+		let lockedAfterOlderReadOvertookFailure = service.processKeychainBatchForTesting([
+			"type": "keychain_batch",
+			"home": ["homeDigest": homeDigest],
+			"vaultId": vaultId,
+			"mode": "locked_screen_cache_only",
+			"operations": [devReadOp],
+		], identity: identity)
+		#expect(lockedAfterOlderReadOvertookFailure["ok"] as? Bool == false)
+		#expect((lockedAfterOlderReadOvertookFailure["error"] as? [String: Any])?["code"] as? String == "mac_locked")
+		_ = try service.core.handleSystemEvent(event: AgentSystemLifecycleEvent.screenUnlocked.rawValue, nowMs: nowMs + 950)
 	}
 
 	@Test func failedCompanionRefreshOverwritesStaleOverridesPresenceWithUnknown() throws {

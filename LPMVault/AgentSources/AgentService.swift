@@ -961,7 +961,7 @@ final class AgentService: @unchecked Sendable {
 										nonInteractive: !valuesRequireApproval || authContext == nil
 									)
 								} catch {
-									markOverridesPresenceUnknown(key: cacheKey)
+									markOverridesPresenceUnknown(key: cacheKey, vaultId: vaultId)
 									throw error
 								}
 								companionOverrides = ovRead?.data
@@ -1149,7 +1149,7 @@ final class AgentService: @unchecked Sendable {
 				}
 			} catch {
 				if (op["account"] as? String) == overridesAccount {
-					markOverridesPresenceUnknown(key: cacheKey)
+					markOverridesPresenceUnknown(key: cacheKey, vaultId: vaultId)
 				}
 				return mapKeychainError(type: "keychain_batch", error: error)
 			}
@@ -2499,8 +2499,9 @@ final class AgentService: @unchecked Sendable {
 		}
 	}
 
-	private func markOverridesPresenceUnknown(key: String) {
+	private func markOverridesPresenceUnknown(key: String, vaultId: String) {
 		stateLock.withLock {
+			cacheEpochByVault[vaultId, default: 0] &+= 1
 			guard var existing = cachedProjects[key] else {
 				return
 			}
