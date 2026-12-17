@@ -1959,6 +1959,7 @@ final class SharedKeychainStore: @unchecked Sendable {
 	var activeRestorePreExistingAccounts: Set<String>?
 	var accountsCreatedDuringRestore: Set<String> = []
 	var accountsModifiedDuringRestore: Set<String> = []
+	private(set) var lastTransactionCommitWasVerified = false
 
 	private static func isExcludedFromRestoreCreationTracking(_ account: String) -> Bool {
 		account == transactionMarkerAccount
@@ -2095,6 +2096,7 @@ final class SharedKeychainStore: @unchecked Sendable {
 
 	private func applyVaultTransactionUnlocked(_ mutations: [VaultKeychainMutation]) throws {
 		try VaultKeychainTransactionLock.withLock {
+			lastTransactionCommitWasVerified = false
 			try ensureRecoveredUnlocked()
 			guard !mutations.isEmpty,
 				mutations.count <= Self.maximumTransactionOperations,
@@ -2151,6 +2153,7 @@ final class SharedKeychainStore: @unchecked Sendable {
 				journal.state = .committed
 				try writeJournalUnlocked(journal)
 				commitWasVerified = true
+				lastTransactionCommitWasVerified = true
 				try rollForwardVaultTransactionUnlocked(journal, liveMutations: mutations)
 			} catch {
 				let operationError = error
@@ -2316,15 +2319,6 @@ final class SharedKeychainStore: @unchecked Sendable {
 			throw KeychainStoreError.integrityValidationFailed
 		}
 		try writeVerifiedUnlocked(account: Self.transactionMarkerAccount, data: data)
-	}
-
-	func hasCommittedTransactionJournalUnlocked() -> Bool {
-		precondition(VaultKeychainTransactionLock.isHeld)
-		guard let markerData = try? backend.read(service: service, account: Self.transactionMarkerAccount),
-			markerData.count <= Self.maximumTransactionMarkerBytes,
-			let journal = try? decodeTransactionJournal(markerData)
-		else { return false }
-		return journal.state == .committed
 	}
 
 	private func decodeTransactionJournal(_ data: Data) throws -> VaultTransactionJournal {

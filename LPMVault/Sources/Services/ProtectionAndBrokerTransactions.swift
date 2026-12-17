@@ -1253,6 +1253,7 @@ extension SharedKeychainStore {
 				var valuesRolledBack = !valuesCommitted && !(valuesWriteAttempted && !existsLocally)
 				var existingSharedRolledBackWithValues = false
 				var existingValuesRollbackOutcome: RollbackOpOutcome = .succeeded
+				var existingValuesRollbackCommitted = false
 				if valuesCommitted || (valuesWriteAttempted && !existsLocally) {
 					if existsLocally, let priorValuesData {
 						// Restore values AND prior shared marker/protection/mirror in ONE atomic
@@ -1301,6 +1302,9 @@ extension SharedKeychainStore {
 						if existingValuesRollbackOutcome == .succeeded {
 							valuesRolledBack = true
 							existingSharedRolledBackWithValues = true
+							existingValuesRollbackCommitted = true
+						} else if existingValuesRollbackOutcome == .indeterminate {
+							existingValuesRollbackCommitted = lastTransactionCommitWasVerified
 						}
 					} else if !existsLocally {
 						let outcome: RollbackOpOutcome
@@ -1330,14 +1334,10 @@ extension SharedKeychainStore {
 					}
 				}
 
-				// For an existing-project merge, if the atomic rollback transaction (values +
-				// shared marker/protection/mirror) is confirmed committed on disk, recovery is
-				// guaranteed to finish it — reconcile broker bindings, credentials, AND broker
-				// protection now so maintenance never reinstates the failed merge's policy.
-				let existingRollbackConfirmed = existsLocally && (
-					valuesRolledBack
-						|| (existingValuesRollbackOutcome == .indeterminate && hasCommittedTransactionJournalUnlocked())
-				)
+				// For an existing-project merge, if THIS rollback transaction's commit was
+				// verified in memory, recovery is guaranteed to finish it — reconcile broker
+				// bindings, credentials, AND broker protection now without any fallible read.
+				let existingRollbackConfirmed = existsLocally && (valuesRolledBack || existingValuesRollbackCommitted)
 				let canDeleteStagedBrokerItems = valuesRolledBack || existingRollbackConfirmed
 
 				var brokerItemsRolledBack = true
