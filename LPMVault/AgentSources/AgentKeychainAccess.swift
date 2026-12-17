@@ -86,9 +86,52 @@ struct AgentKeychainAttributes: Equatable, Sendable {
 	let mdatFingerprint: String
 }
 
+protocol AgentKeychainAccessing: Sendable {
+	func readItem(
+		group: String,
+		service: String,
+		account: String,
+		authContext: LAContext?,
+		nonInteractive: Bool
+	) throws(AgentKeychainError) -> (data: AgentSecretBytes, access: AgentKeychainAccessClass, mdat: String)?
+
+	func readAttributes(
+		group: String,
+		service: String,
+		account: String,
+		authContext: LAContext?
+	) throws(AgentKeychainError) -> AgentKeychainAttributes?
+
+	func listAccounts(
+		group: String,
+		service: String,
+		matchingAccounts: Set<String>?,
+		authContext: LAContext?
+	) throws(AgentKeychainError) -> [(String, AgentKeychainAccessClass)]
+
+	func writeItem(
+		group: String,
+		service: String,
+		account: String,
+		secret: AgentSecretBytes,
+		accessIntent: AgentWriteAccessIntent,
+		authContext: LAContext?,
+		addOnly: Bool,
+		updateOnly: Bool,
+		defaultRequireApproval: Bool
+	) throws(AgentKeychainError) -> Bool
+
+	func deleteItem(
+		group: String,
+		service: String,
+		account: String,
+		authContext: LAContext?
+	) throws(AgentKeychainError) -> Bool
+}
+
 /// Explicit-group Data Protection Keychain accessor for `LPM Vault Agent.app`.
 /// Every `SecItem*` call names its exact `kSecAttrAccessGroup` (`.broker` or `.shared`).
-final class AgentKeychainAccess: @unchecked Sendable {
+final class AgentKeychainAccess: AgentKeychainAccessing, @unchecked Sendable {
 	func readItem(
 		group: String,
 		service: String,
@@ -681,9 +724,38 @@ enum AgentBlobProjector {
 		}
 	}
 
+	/// Uppercases only the two hex digits of valid `%XX` escapes while preserving
+	/// the exact case of all literal characters.
+	private static func normalizePercentEscapesUppercase(_ raw: String) -> String {
+		guard raw.contains("%") else { return raw }
+		let bytes = Array(raw.utf8)
+		var out: [UInt8] = []
+		out.reserveCapacity(bytes.count)
+		var i = 0
+		while i < bytes.count {
+			if bytes[i] == 0x25, i + 2 < bytes.count,
+				hexNibble(bytes[i + 1]) != nil,
+				hexNibble(bytes[i + 2]) != nil
+			{
+				out.append(0x25)
+				out.append(asciiUppercaseHex(bytes[i + 1]))
+				out.append(asciiUppercaseHex(bytes[i + 2]))
+				i += 3
+			} else {
+				out.append(bytes[i])
+				i += 1
+			}
+		}
+		return String(decoding: out, as: UTF8.self)
+	}
+
+	private static func asciiUppercaseHex(_ byte: UInt8) -> UInt8 {
+		(byte >= 0x61 && byte <= 0x66) ? (byte - 0x20) : byte
+	}
+
 	private static func matchesAnyExcludedSecret(_ candidate: String, secrets: [String]) -> Bool {
 		let candidateDecoded = lenientPercentDecode(candidate)
-		let candidateLower = candidate.contains("%") ? candidate.lowercased() : nil
+		let candidateNormalizedEscapes = candidate.contains("%") ? normalizePercentEscapesUppercase(candidate) : nil
 		for secret in secrets {
 			if matchesSingleSecret(candidate, secret: secret) {
 				return true
@@ -691,10 +763,10 @@ enum AgentBlobProjector {
 			if candidateDecoded != candidate, matchesSingleSecret(candidateDecoded, secret: secret) {
 				return true
 			}
-			if let candidateLower,
+			if let candidateNormalizedEscapes,
 				let encoded = secret.addingPercentEncoding(withAllowedCharacters: urlUnreservedCharacters),
 				encoded != secret,
-				matchesSingleSecret(candidateLower, secret: encoded.lowercased())
+				matchesSingleSecret(candidateNormalizedEscapes, secret: encoded)
 			{
 				return true
 			}

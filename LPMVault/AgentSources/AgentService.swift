@@ -80,7 +80,7 @@ final class AgentService: @unchecked Sendable {
 	private static let maxConcurrentWorkers = 16
 
 	let core: AgentCoreEngine
-	let keychain: AgentKeychainAccess
+	let keychain: any AgentKeychainAccessing
 	let approvals: AgentApprovalCoordinator
 	let listeners: AgentListenerManager
 	private var relayClient: AgentRelayClient!
@@ -128,10 +128,13 @@ final class AgentService: @unchecked Sendable {
 
 	let agentVersion: String
 
-	init(agentVersion: String = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "1.3.1") throws(AgentCoreError) {
+	init(
+		agentVersion: String = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "1.3.1",
+		keychain: any AgentKeychainAccessing = AgentKeychainAccess()
+	) throws(AgentCoreError) {
 		self.agentVersion = agentVersion
 		self.core = try AgentCoreEngine()
-		self.keychain = AgentKeychainAccess()
+		self.keychain = keychain
 		self.approvals = AgentApprovalCoordinator(core: core)
 		self.listeners = AgentListenerManager()
 		self.relayClient = AgentRelayClient(
@@ -837,7 +840,7 @@ final class AgentService: @unchecked Sendable {
 				return Self.makeErrorResponse(type: "keychain_batch", code: "operation_forbidden", message: "Missing op kind.")
 			}
 
-			do {
+			do throws(AgentKeychainError) {
 				switch opKind {
 				case "read_data":
 					guard let account = op["account"] as? String else {
@@ -942,14 +945,22 @@ final class AgentService: @unchecked Sendable {
 						var companionValues: AgentSecretBytes? = loadedValuesBlobForTaint
 						var companionOverrides: AgentSecretBytes? = loadedOverridesBlobForTaint
 						if opAllowedClasses.count < 2 {
-							if account == vaultId && observedOverridesPresence == nil {
-								let ovRead = try keychain.readItem(
-									group: AgentKeychainGroup.shared,
-									service: sharedService,
-									account: overridesAccount,
-									authContext: authContext,
-									nonInteractive: !valuesRequireApproval || authContext == nil
-								)
+							if account == vaultId && (observedOverridesPresence == nil || observedOverridesPresence == .unknown) {
+								let ovRead: (data: AgentSecretBytes, access: AgentKeychainAccessClass, mdat: String)?
+								do throws(AgentKeychainError) {
+									ovRead = try keychain.readItem(
+										group: AgentKeychainGroup.shared,
+										service: sharedService,
+										account: overridesAccount,
+										authContext: authContext,
+										nonInteractive: !valuesRequireApproval || authContext == nil
+									)
+								} catch {
+									if projectMeta.isProtected {
+										markOverridesPresenceUnknown(key: cacheKey, expectedEpoch: capturedCacheEpoch)
+									}
+									throw error
+								}
 								companionOverrides = ovRead?.data
 								loadedOverridesBlobForTaint = companionOverrides
 								if let ovRead {
@@ -1089,8 +1100,33 @@ final class AgentService: @unchecked Sendable {
 						updateOnly: opKind == "update",
 						defaultRequireApproval: valuesRequireApproval
 					)
-					if applied && account == overridesAccount {
-						observedOverridesPresence = .unknown
+					if account == overridesAccount {
+						if applied {
+							loadedOverridesBlobForTaint = secret
+							observedOverridesPresence = .cached
+							if projectMeta.isProtected {
+								for cls in requiredClasses.sorted() {
+									putLockedCacheIfEpochMatches(
+										expectedEpoch: capturedCacheEpoch,
+										homeObj: homeObj,
+										vaultId: vaultId,
+										envClass: cls,
+										generation: generation,
+										account: overridesAccount,
+										windowId: windowIdsByClass[cls],
+										approvalMode: valuesRequireApproval ? "require_window" : "approval_off",
+										payload: secret,
+										identity: identity,
+										nowMs: nowMs
+									)
+								}
+							}
+						} else {
+							loadedOverridesBlobForTaint = nil
+							observedOverridesPresence = .unknown
+						}
+					} else if account == vaultId {
+						loadedValuesBlobForTaint = applied ? secret : nil
 					}
 					let entry: [String: Any] = ["kind": "written", "applied": applied]
 					recordReplayOutcome(homeDigest: homeDigest, vaultId: vaultId, operationId: operationId, result: entry, nowMs: nowMs)
@@ -1109,7 +1145,13 @@ final class AgentService: @unchecked Sendable {
 						authContext: authContext
 					)
 					if account == overridesAccount {
+						loadedOverridesBlobForTaint = nil
 						observedOverridesPresence = .absent
+						if projectMeta.isProtected {
+							markOverridesPresenceUnknown(key: cacheKey, expectedEpoch: capturedCacheEpoch)
+						}
+					} else if account == vaultId {
+						loadedValuesBlobForTaint = nil
 					}
 					let entry: [String: Any] = ["kind": "deleted", "existed": existed]
 					recordReplayOutcome(homeDigest: homeDigest, vaultId: vaultId, operationId: operationId, result: entry, nowMs: nowMs)
@@ -1119,6 +1161,9 @@ final class AgentService: @unchecked Sendable {
 					return Self.makeErrorResponse(type: "keychain_batch", code: "operation_forbidden", message: "Unsupported operation: \(opKind)")
 				}
 			} catch {
+				if projectMeta.isProtected, (op["account"] as? String) == overridesAccount {
+					markOverridesPresenceUnknown(key: cacheKey, expectedEpoch: capturedCacheEpoch)
+				}
 				return mapKeychainError(type: "keychain_batch", error: error)
 			}
 		}
@@ -2133,7 +2178,9 @@ final class AgentService: @unchecked Sendable {
 					secret: secret,
 					accessIntent: .automatic,
 					authContext: nil,
-					addOnly: false
+					addOnly: false,
+					updateOnly: false,
+					defaultRequireApproval: false
 				)
 				self.stateLock.withLock {
 					self.lastPersistedState = exported
@@ -2454,6 +2501,23 @@ final class AgentService: @unchecked Sendable {
 			}
 			cachedProjects[key] = existing
 		}
+	}
+
+	private func markOverridesPresenceUnknown(key: String, expectedEpoch: UInt64) {
+		stateLock.withLock {
+			guard cacheEpoch == expectedEpoch, var existing = cachedProjects[key] else {
+				return
+			}
+			existing.overridesPresence = .unknown
+			cachedProjects[key] = existing
+		}
+	}
+
+	func processKeychainBatchForTesting(
+		_ root: [String: Any],
+		identity: AgentPeerIdentity
+	) -> [String: Any] {
+		handleKeychainBatch(root, state: PeerConnectionState(isManageChannel: false), identity: identity)
 	}
 
 	func applyCompanionPresenceUpdate(

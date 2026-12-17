@@ -639,10 +639,13 @@ struct AgentCoreAndSecurityTests {
 		    "development": {
 		      "ENCODED_CONN": "https://user:sec%2Fret%2B99%3D%21@example.com/db",
 		      "MIXED_STRAY_PERCENT": "100% ready: sec%2fret%2b99%3d%21",
+		      "MIXED_CASE_MATCH": "100% North%2fWest",
+		      "WRONG_LITERAL_CASE": "north%2Fwest",
 		      "SAFE_VAR": "hello"
 		    },
 		    "production": {
-		      "PROD_TOKEN": "sec/ret+99=!"
+		      "PROD_TOKEN": "sec/ret+99=!",
+		      "CASE_TOKEN": "North/West"
 		    }
 		  }
 		}
@@ -654,7 +657,267 @@ struct AgentCoreAndSecurityTests {
 				allowedClasses: ["development"]
 			)
 		)
-		#expect(projected.crossClassTaintedKeys == [["development", "ENCODED_CONN"], ["development", "MIXED_STRAY_PERCENT"]])
+		#expect(projected.crossClassTaintedKeys == [
+			["development", "ENCODED_CONN"],
+			["development", "MIXED_CASE_MATCH"],
+			["development", "MIXED_STRAY_PERCENT"],
+		])
+	}
+
+	@Test func keychainBatchInvalidatesCompanionPresenceOnReadFailureAndRefreshesTaintAcrossOverridesMutations() throws {
+		final class FakeAgentKeychain: AgentKeychainAccessing, @unchecked Sendable {
+			private let lock = NSLock()
+			var items: [String: (data: Data, access: AgentKeychainAccessClass, mdat: String)] = [:]
+			var failAccountReads: Set<String> = []
+
+			private func key(group: String, service: String, account: String) -> String {
+				"\(group)\0\(service)\0\(account)"
+			}
+
+			func put(group: String, service: String, account: String, data: Data, access: AgentKeychainAccessClass = .automatic, mdat: String = "2026-12-17T00:00:00.000Z") {
+				lock.withLock {
+					items[key(group: group, service: service, account: account)] = (data, access, mdat)
+				}
+			}
+
+			func readItem(
+				group: String,
+				service: String,
+				account: String,
+				authContext: LAContext?,
+				nonInteractive: Bool
+			) throws(AgentKeychainError) -> (data: AgentSecretBytes, access: AgentKeychainAccessClass, mdat: String)? {
+				let shouldFail = lock.withLock { failAccountReads.contains(account) }
+				if shouldFail {
+					throw .accessDenied
+				}
+				guard let entry = lock.withLock({ items[key(group: group, service: service, account: account)] }) else {
+					return nil
+				}
+				return (AgentSecretBytes(copying: entry.data), entry.access, entry.mdat)
+			}
+
+			func readAttributes(
+				group: String,
+				service: String,
+				account: String,
+				authContext: LAContext?
+			) throws(AgentKeychainError) -> AgentKeychainAttributes? {
+				guard let entry = lock.withLock({ items[key(group: group, service: service, account: account)] }) else {
+					return nil
+				}
+				return AgentKeychainAttributes(access: entry.access, mdatFingerprint: entry.mdat)
+			}
+
+			func listAccounts(
+				group: String,
+				service: String,
+				matchingAccounts: Set<String>?,
+				authContext: LAContext?
+			) throws(AgentKeychainError) -> [(String, AgentKeychainAccessClass)] {
+				let prefix = "\(group)\0\(service)\0"
+				return lock.withLock {
+					items.compactMap { k, v in
+						guard k.hasPrefix(prefix) else { return nil }
+						let acct = String(k.dropFirst(prefix.count))
+						if let matchingAccounts, !matchingAccounts.contains(acct) { return nil }
+						return (acct, v.access)
+					}
+				}
+			}
+
+			func writeItem(
+				group: String,
+				service: String,
+				account: String,
+				secret: AgentSecretBytes,
+				accessIntent: AgentWriteAccessIntent,
+				authContext: LAContext?,
+				addOnly: Bool,
+				updateOnly: Bool,
+				defaultRequireApproval: Bool
+			) throws(AgentKeychainError) -> Bool {
+				let k = key(group: group, service: service, account: account)
+				return lock.withLock {
+					let exists = items[k] != nil
+					if addOnly && exists { return false }
+					if updateOnly && !exists { return false }
+					let access: AgentKeychainAccessClass = accessIntent == .requireApproval ? .requireApproval : .automatic
+					items[k] = (secret.copiedData(), access, "2026-12-17T00:01:00.000Z")
+					return true
+				}
+			}
+
+			func deleteItem(
+				group: String,
+				service: String,
+				account: String,
+				authContext: LAContext?
+			) throws(AgentKeychainError) -> Bool {
+				let k = key(group: group, service: service, account: account)
+				return lock.withLock { items.removeValue(forKey: k) != nil }
+			}
+		}
+
+		let fakeKeychain = FakeAgentKeychain()
+		let vaultId = "0123456789abcdef0123456789abcdef"
+		let homeDigest = String(repeating: "a", count: 64)
+		let sharedService = AgentKeychainGroup.sharedService(credentialScope: nil)
+		let brokerService = AgentKeychainGroup.brokerService(credentialScope: nil)
+		let overridesAccount = AgentKeychainGroup.sharedRecordAccount(kind: "overrides", vaultId: vaultId)
+
+		let protectionJSON = try JSONSerialization.data(withJSONObject: [
+			"schemaVersion": 1,
+			"vaultId": vaultId,
+			"generation": 1,
+			"public": [:],
+			"destinations": [],
+		])
+		fakeKeychain.put(
+			group: AgentKeychainGroup.broker,
+			service: brokerService,
+			account: AgentKeychainGroup.protectionAccount(vaultId: vaultId),
+			data: protectionJSON
+		)
+
+		let valuesJSON = try JSONSerialization.data(withJSONObject: [
+			"environments": [
+				"development": [
+					"DEV_LEAK": "contains-mutated-prod-override-secret",
+					"PORT": "3000",
+				],
+				"production": [
+					"PROD_PLAIN": "safe-other",
+				],
+			]
+		])
+		fakeKeychain.put(group: AgentKeychainGroup.shared, service: sharedService, account: vaultId, data: valuesJSON)
+
+		let service = try AgentService(agentVersion: "1.3.1", keychain: fakeKeychain)
+		let identity = AgentPeerIdentity(
+			pid: 1234,
+			auditSessionId: 100001,
+			desktopSessionId: "501-100001",
+			isGraphicalDesktopSession: true,
+			signedClientVersion: "0.91.0",
+			appLabel: "Terminal",
+			agentQualifier: "Claude Code"
+		)
+
+		let devReadOp: [String: Any] = [
+			"op": "read_data",
+			"account": vaultId,
+			"include_access": true,
+			"environments": ["kind": "named", "names": ["development"]],
+		]
+
+		// 1. Initial read warms cache with overrides absent -> succeeds with no taint,
+		//    and locked-screen cache-only mode succeeds while companion presence is `.absent`.
+		let initialResp = service.processKeychainBatchForTesting([
+			"type": "keychain_batch",
+			"home": ["homeDigest": homeDigest],
+			"vaultId": vaultId,
+			"mode": "normal",
+			"operations": [devReadOp],
+		], identity: identity)
+		#expect(initialResp["ok"] as? Bool == true)
+		let initialResults = try #require(initialResp["results"] as? [[String: Any]])
+		#expect(initialResults.first?["cross_class_tainted_keys"] == nil)
+
+		let nowMs = UInt64(Date().timeIntervalSince1970 * 1000)
+		_ = try service.core.handleSystemEvent(event: AgentSystemLifecycleEvent.screenLocked.rawValue, nowMs: nowMs)
+		let lockedBeforeFailureResp = service.processKeychainBatchForTesting([
+			"type": "keychain_batch",
+			"home": ["homeDigest": homeDigest],
+			"vaultId": vaultId,
+			"mode": "locked_screen_cache_only",
+			"operations": [devReadOp],
+		], identity: identity)
+		#expect(lockedBeforeFailureResp["ok"] as? Bool == true)
+		_ = try service.core.handleSystemEvent(event: AgentSystemLifecycleEvent.screenUnlocked.rawValue, nowMs: nowMs + 50)
+
+		// 2. Subsequent batch fails reading overrides companion -> MUST invalidate cached `.absent`
+		//    to `.unknown` so locked-screen batch fails closed with `mac_locked`.
+		fakeKeychain.failAccountReads = [overridesAccount]
+		let failedCompanionResp = service.processKeychainBatchForTesting([
+			"type": "keychain_batch",
+			"home": ["homeDigest": homeDigest],
+			"vaultId": vaultId,
+			"mode": "normal",
+			"operations": [devReadOp],
+		], identity: identity)
+		#expect(failedCompanionResp["ok"] as? Bool == false)
+
+		_ = try service.core.handleSystemEvent(event: AgentSystemLifecycleEvent.screenLocked.rawValue, nowMs: nowMs + 100)
+		let lockedResp = service.processKeychainBatchForTesting([
+			"type": "keychain_batch",
+			"home": ["homeDigest": homeDigest],
+			"vaultId": vaultId,
+			"mode": "locked_screen_cache_only",
+			"operations": [devReadOp],
+		], identity: identity)
+		#expect(lockedResp["ok"] as? Bool == false)
+		#expect((lockedResp["error"] as? [String: Any])?["code"] as? String == "mac_locked")
+		_ = try service.core.handleSystemEvent(event: AgentSystemLifecycleEvent.screenUnlocked.rawValue, nowMs: nowMs + 150)
+		fakeKeychain.failAccountReads = []
+
+		// 3. Mixed batch: write overrides containing a production secret, then read values in development ->
+		//    MUST use newly written overrides for taint projection!
+		let newOverridesJSON = try JSONSerialization.data(withJSONObject: [
+			"schemaVersion": 2,
+			"vaultId": vaultId,
+			"environments": [
+				"production": ["set": ["PROD_OV": "mutated-prod-override-secret"], "unset": []],
+			],
+		])
+		let writeThenReadResp = service.processKeychainBatchForTesting([
+			"type": "keychain_batch",
+			"home": ["homeDigest": homeDigest],
+			"vaultId": vaultId,
+			"mode": "normal",
+			"operations": [
+				[
+					"op": "add",
+					"account": overridesAccount,
+					"operation_id": "op-add-ov-1",
+					"data": newOverridesJSON.base64EncodedString(),
+					"access": "automatic",
+					"environments": ["kind": "all_project_environments"],
+				],
+				devReadOp,
+			],
+		], identity: identity)
+		#expect(writeThenReadResp["ok"] as? Bool == true)
+		let wtrResults = try #require(writeThenReadResp["results"] as? [[String: Any]])
+		let wtrTainted = wtrResults[1]["cross_class_tainted_keys"] as? [[String]]
+		#expect(wtrTainted == [["development", "DEV_LEAK"]])
+
+		// 4. Mixed batch: read overrides, delete overrides, then read values in development ->
+		//    MUST clear `loadedOverridesBlobForTaint` so deleted secret no longer taints!
+		let readDeleteReadResp = service.processKeychainBatchForTesting([
+			"type": "keychain_batch",
+			"home": ["homeDigest": homeDigest],
+			"vaultId": vaultId,
+			"mode": "normal",
+			"operations": [
+				[
+					"op": "read_data",
+					"account": overridesAccount,
+					"include_access": false,
+					"environments": ["kind": "named", "names": ["development"]],
+				],
+				[
+					"op": "delete",
+					"account": overridesAccount,
+					"operation_id": "op-del-ov-1",
+					"environments": ["kind": "all_project_environments"],
+				],
+				devReadOp,
+			],
+		], identity: identity)
+		#expect(readDeleteReadResp["ok"] as? Bool == true)
+		let rdrResults = try #require(readDeleteReadResp["results"] as? [[String: Any]])
+		#expect(rdrResults[2]["cross_class_tainted_keys"] == nil)
 	}
 
 	@Test func failedCompanionRefreshOverwritesStaleOverridesPresenceWithUnknown() throws {
