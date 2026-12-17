@@ -197,9 +197,10 @@ struct BackupRestorePlan: Sendable {
 						writeGeneration: nil
 					)
 				}
-				let expectedIds = Set(bindings.bindings.map(\.id))
+				let allBindingIds = Set(bindings.bindings.map(\.id))
+				let requiredIds = Set(bindings.bindings.filter { $0.state != .disabled }.map(\.id))
 				let carriedIds = Set(backupCreds.map(\.bindingId))
-				if expectedIds != carriedIds {
+				if !requiredIds.isSubset(of: carriedIds) || !carriedIds.isSubset(of: allBindingIds) {
 					return Project(
 						backup: backup,
 						status: .unusable(reason: BackupEngine.RestorePlanFailure.inconsistentProject(vaultId: backup.vaultId).message),

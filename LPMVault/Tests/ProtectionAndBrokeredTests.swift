@@ -1162,4 +1162,279 @@ struct ProtectionAndBrokeredTests {
 		#expect(Set(bindingsAfterMerge.bindings.map(\.id)) == Set(["pg-local-only", "http-backup"]))
 		#expect(bindingsAfterMerge.bindings.allSatisfy { $0.state == .active })
 	}
+
+	@Test("conversion refuses cross-environment secret duplicates before staging, ignores PG companion values, and succeeds with history off")
+	func conversionPreflightRefusesDuplicatesPreservesCompanionsAndHandlesHistoryOff() throws {
+		let shared = RecordingSharedBackend()
+		let broker = TestBrokerKeychainBackend()
+		let service = KeychainService(testingService: "dev.lpm.vault.preflight", backend: shared, brokerBackend: broker)
+		let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("lpm-v1-pf-\(UUID().uuidString)", isDirectory: true)
+		try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+		defer { try? FileManager.default.removeItem(at: tempDir) }
+		let home = try #require(LPMHome.at(tempDir.appendingPathComponent(".lpm"), userHome: tempDir))
+
+		// 1. Duplicate secret in another environment must be refused BEFORE staging any broker records:
+		let dupVault = "proj-dup-env"
+		guard case .success = service.createEnvironments(
+			vaultId: dupVault,
+			projectName: "DupEnv",
+			projectPath: "",
+			environments: [
+				"default": ["DATABASE_URL": "postgres://u:supersecretpw@db.example.com/app"],
+				"test": ["DATABASE_URL": "postgres://u:supersecretpw@db.example.com/app"],
+			],
+			source: VaultHistorySource(.set)
+		) else { Issue.record("create failed"); return }
+		_ = try service.enableProtectionResult(vaultId: dupVault, record: .empty(vaultId: dupVault), home: home).get()
+		let dupResult = service.convertToBrokeredResult(VaultBrokerConversionRequest(
+			vaultId: dupVault,
+			projectLabel: "DupEnv",
+			bindings: [samplePostgresBinding(id: "pg-dup", environment: "default", key: "DATABASE_URL")],
+			secrets: [.init(bindingId: "pg-dup", secret: secret("supersecretpw"))],
+			purgeTokens: [secret("supersecretpw")],
+			home: home
+		))
+		guard case .failure(.brokered(let dupCode, _)) = dupResult else {
+			Issue.record("expected secret_still_in_values refusal before staging"); return
+		}
+		#expect(dupCode == "brokered.secret_still_in_values")
+		#expect(try service.brokerBindingsResult(vaultId: dupVault).get() == nil)
+		#expect(broker.data(SharedKeychainStore.pendingConversionAccount(vaultId: dupVault)) == nil)
+
+		// 2. Discrete PG companion values (PGHOST=localhost, PGPORT=5432) must NOT trigger value purge
+		//    against unrelated keys or fail conversion when history is turned off:
+		let compVault = "proj-pg-companion"
+		guard case .success = service.createEnvironments(
+			vaultId: compVault,
+			projectName: "PGCompanion",
+			projectPath: "",
+			environments: [
+				"default": [
+					"PGPASSWORD": "unique_pg_secret_99",
+					"PGHOST": "localhost",
+					"PGPORT": "5432",
+					"PGUSER": "postgres",
+					"PGDATABASE": "app",
+				],
+				"staging": ["CACHE_HOST": "localhost", "CACHE_PORT": "5432"],
+			],
+			source: VaultHistorySource(.set)
+		) else { Issue.record("create failed"); return }
+		_ = try service.setHistoryEnabledResult(vaultId: compVault, enabled: false).get()
+		_ = try service.enableProtectionResult(vaultId: compVault, record: .empty(vaultId: compVault), home: home).get()
+		var discreteBinding = samplePostgresBinding(id: "pg-discrete", environment: "default", key: "PGPASSWORD")
+		if case .postgresql(var pgSpec) = discreteBinding.spec {
+			pgSpec.urlSyntax = .discreteVars
+			pgSpec.discreteKeys = .init(hostKey: "PGHOST", portKey: "PGPORT", userKey: "PGUSER", databaseKey: "PGDATABASE")
+			discreteBinding.spec = .postgresql(pgSpec)
+		}
+		let convResult = try service.convertToBrokeredResult(VaultBrokerConversionRequest(
+			vaultId: compVault,
+			projectLabel: "PGCompanion",
+			bindings: [discreteBinding],
+			secrets: [.init(bindingId: "pg-discrete", secret: secret("unique_pg_secret_99"))],
+			purgeTokens: [secret("unique_pg_secret_99")],
+			home: home
+		)).get()
+		#expect(convResult.bindings.bindings.count == 1)
+		let projectAfter = try #require(try service.getProjectResult(vaultId: compVault).get())
+		#expect(projectAfter.environments["staging"]?["CACHE_HOST"] == "localhost")
+		#expect(projectAfter.environments["default"]?["PGHOST"] == nil)
+		#expect(projectAfter.environments["default"]?["PGPASSWORD"] == nil)
+
+		// 3. Protection update attempting to make an active brokered key public must be refused:
+		let badProt = ProtectionRecord(vaultId: compVault, generation: 2, public: ["default": ["PGPASSWORD"]], destinations: [])
+		let badProtResult = service.enableProtectionResult(vaultId: compVault, record: badProt, home: home)
+		guard case .failure(.brokered(let protCode, _)) = badProtResult else {
+			Issue.record("expected brokered_key_in_public_list refusal"); return
+		}
+		#expect(protCode == "brokered.brokered_key_in_public_list")
+	}
+
+	@Test("unlock reconcile restores broker protection when shared marker is tampered to removing without broker disable intent")
+	func unlockReconcileRestoresTamperedRemovingMarker() throws {
+		let shared = RecordingSharedBackend()
+		let broker = TestBrokerKeychainBackend()
+		let service = KeychainService(testingService: "dev.lpm.vault.tamper-removing", backend: shared, brokerBackend: broker)
+		let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("lpm-v1-tr-\(UUID().uuidString)", isDirectory: true)
+		try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+		defer { try? FileManager.default.removeItem(at: tempDir) }
+		let home = try #require(LPMHome.at(tempDir.appendingPathComponent(".lpm"), userHome: tempDir))
+
+		let vaultId = "proj-tamper"
+		guard case .success = service.createEnvironments(
+			vaultId: vaultId, projectName: "Tamper", projectPath: "",
+			environments: ["default": ["API_KEY": "secret"]],
+			source: VaultHistorySource(.set)
+		) else { Issue.record("create failed"); return }
+		let initial = ProtectionRecord(vaultId: vaultId, generation: 2, public: [:], destinations: [])
+		_ = try service.enableProtectionResult(vaultId: vaultId, record: initial, home: home).get()
+
+		// Tamper only the shared marker to protected.state = "removing" without a Vault broker disable-intent:
+		let markerAccount = try CompanionEngine.markerAccount(vaultId: vaultId)
+		let tamperedMarker = try ProtectionMarkerPlanner.markerBytes(
+			vaultId: vaultId,
+			existingMarker: shared.data(markerAccount),
+			protectedState: "removing"
+		)
+		try shared.write(service: "dev.lpm.vault.tamper-removing", account: markerAccount, data: tamperedMarker, access: .automatic)
+
+		let maintenance = try service.maintainCompanionStorage().get()
+		#expect(maintenance.restoredProtectionProjects == [vaultId])
+		let restored = try #require(try service.protectionRecordResult(vaultId: vaultId).get())
+		#expect(restored == initial)
+	}
+
+	@Test("restore refuses URL aliases of brokered credentials, rolls back values on stage 4 failure, and validates pairing allowances strictly")
+	func restoreAliasRefusalRollbackAndPairingAllowanceValidation() async throws {
+		let shared = RecordingSharedBackend()
+		let broker = TestBrokerKeychainBackend()
+		let keychain = KeychainService(testingService: "dev.lpm.vault.restore-alias", backend: shared, brokerBackend: broker)
+		let coordinator = VaultPersistenceCoordinator(service: keychain)
+		let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("lpm-v1-ra-\(UUID().uuidString)", isDirectory: true)
+		try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+		defer { try? FileManager.default.removeItem(at: tempDir) }
+		let home = try #require(LPMHome.at(tempDir.appendingPathComponent(".lpm"), userHome: tempDir))
+
+		let vaultId = "proj-alias-restore"
+		guard case .success = keychain.createEnvironments(
+			vaultId: vaultId, projectName: "AliasRestore", projectPath: "",
+			environments: ["default": ["DATABASE_URL": "postgres://u:p%40ss123@db.example.com/app", "PLAIN": "ok"]],
+			source: VaultHistorySource(.set)
+		) else { Issue.record("create failed"); return }
+		_ = try keychain.enableProtectionResult(vaultId: vaultId, record: .empty(vaultId: vaultId), home: home).get()
+		_ = try keychain.convertToBrokeredResult(VaultBrokerConversionRequest(
+			vaultId: vaultId,
+			projectLabel: "AliasRestore",
+			bindings: [samplePostgresBinding(id: "pg-alias", environment: "default", key: "DATABASE_URL")],
+			secrets: [.init(bindingId: "pg-alias", secret: secret("p@ss123"))],
+			purgeTokens: [secret("p@ss123")],
+			home: home
+		)).get()
+
+		// Attempting to restore DIRECT_URL containing the same percent-encoded PG password must be refused:
+		let aliasMerge = await coordinator.restoreProject(
+			.merge(
+				vaultId: vaultId,
+				expected: ["default": ["PLAIN": "ok"]],
+				merged: ["default": ["PLAIN": "ok", "DIRECT_URL": "postgresql://u:p%40ss123@db.example.com/app"]]
+			),
+			protectedRestore: VaultProtectedRestorePayload(
+				protection: ProtectionRecord(vaultId: vaultId, generation: 2),
+				brokerBindings: nil,
+				brokerCredentials: [],
+				backupRawEnvironments: ["default": ["DIRECT_URL": "postgresql://u:p%40ss123@db.example.com/app"]]
+			)
+		)
+		guard case .failure(.brokered(let aliasCode, _)) = aliasMerge else {
+			Issue.record("expected restore refusal for URL alias of brokered credential"); return
+		}
+		#expect(aliasCode == "backup.restore_refused")
+
+		// Pairing allowance must reject lowercase codes and non-canonical origins:
+		let validExpiry = UInt64(Date().timeIntervalSince1970) + 300
+		if case .success = keychain.writePairingAllowanceResult(code: "abc123", principal: "usr_1", origin: "https://lpm.dev", expiresAt: validExpiry) {
+			Issue.record("lowercase pairing code should be rejected")
+		}
+		if case .success = keychain.writePairingAllowanceResult(code: "ABC123", principal: "usr_1", origin: "https://lpm.dev/", expiresAt: validExpiry) {
+			Issue.record("trailing-slash origin should be rejected")
+		}
+		_ = try keychain.writePairingAllowanceResult(code: "ABC123", principal: "usr_1", origin: "https://lpm.dev", expiresAt: validExpiry).get()
+
+		// BrokeredEngine decodes omitted bindings and spaced credentials JSON:
+		let omittedBindings = Data(#"{"schemaVersion":1,"vaultId":"proj-1","generation":1,"projectLabel":"P"}"#.utf8)
+		#expect(try ProjectBindingsRecord.decode(omittedBindings).bindings.isEmpty)
+		let spacedCreds = secret(#"{"schemaVersion":1,"vaultId":"proj-1","generation":1,"credentials": {"b1": "c2VjcmV0"}}"#)
+		let extracted = try BrokeredEngine.extractBase64Credentials(from: spacedCreds)
+		#expect(extracted.count == 1 && extracted[0].bindingId == "b1")
+	}
+
+	@Test("failed stage 4 restore rolls back stage 3 values so newly restored secrets are never left unprotected")
+	func failedStageFourRestoreRollsBackValuesWrite() async throws {
+		final class FailSecondBindingsWriteBroker: BrokerKeychainItemBackend, @unchecked Sendable {
+			let inner = TestBrokerKeychainBackend()
+			var bindingsWrites = 0
+			func read(account: String) throws -> Data? { try inner.read(account: account) }
+			func readSecret(account: String) throws -> SecretBytes? { try inner.readSecret(account: account) }
+			func write(account: String, data: Data, access: VaultCliAccess) throws {
+				if account.hasPrefix("bindings:") {
+					bindingsWrites += 1
+					if bindingsWrites == 2 {
+						throw KeychainStoreError.status(operation: "activate bindings", code: errSecIO)
+					}
+				}
+				try inner.write(account: account, data: data, access: access)
+			}
+			func writeSecret(account: String, secret: SecretBytes, access: VaultCliAccess) throws {
+				try inner.writeSecret(account: account, secret: secret, access: access)
+			}
+			@discardableResult
+			func delete(account: String) throws -> Bool { try inner.delete(account: account) }
+			func cliAccess(account: String) throws -> VaultCliAccess { try inner.cliAccess(account: account) }
+			@discardableResult
+			func setCliAccess(account: String, access: VaultCliAccess) throws -> VaultCliAccess {
+				try inner.setCliAccess(account: account, access: access)
+			}
+			func setCliAccessIfPresent(account: String, access: VaultCliAccess) throws -> Bool {
+				try inner.setCliAccessIfPresent(account: account, access: access)
+			}
+			func listing() throws -> [String: Result<VaultCliAccess, KeychainStoreError>] { try inner.listing() }
+			func probe(account: String, openAccounts: [String]) -> KeychainProbeOutcome {
+				inner.probe(account: account, openAccounts: openAccounts)
+			}
+		}
+
+		// Case 1: New protected project fails in Stage 4 -> Stage 3 raw values item is deleted cleanly:
+		let sharedNew = RecordingSharedBackend()
+		let failingBrokerNew = FailSecondBindingsWriteBroker()
+		let keychainNew = KeychainService(testingService: "dev.lpm.vault.rb-new", backend: sharedNew, brokerBackend: failingBrokerNew)
+		let coordinatorNew = VaultPersistenceCoordinator(service: keychainNew)
+		let newVault = "proj-rb-new"
+		let binding = sampleHttpBinding(id: "http-1", environment: "default", key: "STRIPE_SECRET_KEY")
+		let credB64 = Data(("sk_" + "test_rb_1234567890abcdef").utf8).base64EncodedData().withUnsafeBytes { SecretBytes(copying: $0) }
+		let payloadNew = VaultProtectedRestorePayload(
+			protection: ProtectionRecord(vaultId: newVault, generation: 1, public: [:], destinations: []),
+			brokerBindings: ProjectBindingsRecord(vaultId: newVault, generation: 1, projectLabel: "RBNew", bindings: [binding]),
+			brokerCredentials: [.init(vaultId: newVault, bindingId: "http-1", credential: credB64)],
+			backupRawEnvironments: ["default": ["SECRET_RAW": "must-not-leak"]]
+		)
+		let resNew = await coordinatorNew.restoreProject(
+			.create(VaultProject(id: newVault, name: "RBNew", path: "", environments: ["default": ["SECRET_RAW": "must-not-leak"]]), listed: true),
+			protectedRestore: payloadNew
+		)
+		guard case .failure = resNew else { Issue.record("expected stage 4 failure"); return }
+		#expect(sharedNew.data(newVault) == nil)
+		#expect(try keychainNew.protectionRecordResult(vaultId: newVault).get() == nil)
+		#expect(try keychainNew.brokerBindingsResult(vaultId: newVault).get() == nil)
+
+		// Case 2: Merge into existing unprotected project fails in Stage 4 -> incoming API_KEY is rolled back:
+		let sharedMerge = RecordingSharedBackend()
+		let failingBrokerMerge = FailSecondBindingsWriteBroker()
+		let keychainMerge = KeychainService(testingService: "dev.lpm.vault.rb-merge", backend: sharedMerge, brokerBackend: failingBrokerMerge)
+		let coordinatorMerge = VaultPersistenceCoordinator(service: keychainMerge)
+		let mergeVault = "proj-rb-merge"
+		guard case .success = keychainMerge.createEnvironments(
+			vaultId: mergeVault, projectName: "RBMerge", projectPath: "",
+			environments: ["default": ["EXISTING": "keep"]],
+			source: VaultHistorySource(.set)
+		) else { Issue.record("create failed"); return }
+		let payloadMerge = VaultProtectedRestorePayload(
+			protection: ProtectionRecord(vaultId: mergeVault, generation: 1, public: [:], destinations: []),
+			brokerBindings: ProjectBindingsRecord(vaultId: mergeVault, generation: 1, projectLabel: "RBMerge", bindings: [binding]),
+			brokerCredentials: [.init(vaultId: mergeVault, bindingId: "http-1", credential: credB64)],
+			backupRawEnvironments: ["default": ["EXISTING": "keep", "INCOMING_SECRET": "do-not-keep"]]
+		)
+		let resMerge = await coordinatorMerge.restoreProject(
+			.merge(
+				vaultId: mergeVault,
+				expected: ["default": ["EXISTING": "keep"]],
+				merged: ["default": ["EXISTING": "keep", "INCOMING_SECRET": "do-not-keep"]]
+			),
+			protectedRestore: payloadMerge
+		)
+		guard case .failure = resMerge else { Issue.record("expected stage 4 merge failure"); return }
+		let projectAfterFail = try #require(try keychainMerge.getProjectResult(vaultId: mergeVault).get())
+		#expect(projectAfterFail.environments["default"] == ["EXISTING": "keep"])
+		#expect(try keychainMerge.protectionRecordResult(vaultId: mergeVault).get() == nil)
+	}
 }

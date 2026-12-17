@@ -944,6 +944,19 @@ struct ProjectBindingsRecord: Equatable, Sendable, Codable {
 		self.bindings = bindings
 	}
 
+	private enum CodingKeys: String, CodingKey {
+		case schemaVersion, vaultId, generation, projectLabel, bindings
+	}
+
+	init(from decoder: Decoder) throws {
+		let container = try decoder.container(keyedBy: CodingKeys.self)
+		schemaVersion = try container.decode(UInt8.self, forKey: .schemaVersion)
+		vaultId = try container.decode(String.self, forKey: .vaultId)
+		generation = try container.decode(UInt64.self, forKey: .generation)
+		projectLabel = try container.decode(String.self, forKey: .projectLabel)
+		bindings = try container.decodeIfPresent([BindingRecord].self, forKey: .bindings) ?? []
+	}
+
 	var hasExposedBindings: Bool {
 		bindings.contains(where: \.isExposedInMirror)
 	}
@@ -1205,11 +1218,11 @@ enum BrokeredEngine {
 				guard !bytes.contains(UInt8(ascii: "\\")) else {
 					throw .init(code: "brokered.invalid_credentials", message: "The broker credentials record must be canonical unescaped JSON.")
 				}
-				let marker = Array(#""credentials":{"#.utf8)
-				guard let startOffset = findSubsequence(marker, in: bytes) else {
+				let keyMarker = Array(#""credentials""#.utf8)
+				guard let startOffset = findSubsequence(keyMarker, in: bytes) else {
 					throw .init(code: "brokered.invalid_credentials", message: "The broker credentials record is missing its credentials map.")
 				}
-				var index = startOffset + marker.count
+				var index = startOffset + keyMarker.count
 				func isSpace(_ byte: UInt8) -> Bool {
 					switch byte {
 					case 0x20, 0x09, 0x0A, 0x0D: true
@@ -1219,6 +1232,16 @@ enum BrokeredEngine {
 				func skipSpaces() {
 					while index < bytes.count, isSpace(bytes[index]) { index += 1 }
 				}
+				skipSpaces()
+				guard index < bytes.count, bytes[index] == UInt8(ascii: ":") else {
+					throw .init(code: "brokered.invalid_credentials", message: "The broker credentials record is missing its credentials map.")
+				}
+				index += 1
+				skipSpaces()
+				guard index < bytes.count, bytes[index] == UInt8(ascii: "{") else {
+					throw .init(code: "brokered.invalid_credentials", message: "The broker credentials record is missing its credentials map.")
+				}
+				index += 1
 				func readQuotedRange() throws(Failure) -> Range<Int> {
 					skipSpaces()
 					guard index < bytes.count, bytes[index] == UInt8(ascii: "\"") else {
@@ -1423,7 +1446,7 @@ enum BrokeredEngine {
 		}
 		guard try Array(take(magic.count)) == magic, try take(1)[0] == frameVersion else { throw unreadable }
 		let count = try length()
-		guard count >= 1, count <= 1 + (bytes.count - offset) / 4 else { throw unreadable }
+		guard count >= 1, count <= (bytes.count - offset) / 4 else { throw unreadable }
 		let json = Data(try take(try length()))
 		var blobs: [SecretBytes] = []
 		blobs.reserveCapacity(count - 1)

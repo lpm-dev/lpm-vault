@@ -105,8 +105,10 @@ struct BrokerKeychainBackend: BrokerKeychainItemBackend {
 		guard let cfData = result as? NSData else {
 			throw KeychainStoreError.status(operation: "read broker item", code: errSecInternalComponent)
 		}
-		let raw = UnsafeRawBufferPointer(start: cfData.bytes, count: cfData.length)
-		return SecretBytes(copying: raw)
+		return withExtendedLifetime(cfData) {
+			let raw = UnsafeRawBufferPointer(start: cfData.bytes, count: cfData.length)
+			return SecretBytes(copying: raw)
+		}
 	}
 
 	func writeSecret(account: String, secret: SecretBytes, access: VaultCliAccess) throws {
@@ -374,6 +376,8 @@ struct BrokerKeychainStore: Sendable {
 		for account in accounts {
 			_ = try backend.delete(account: account)
 		}
+		_ = try backend.delete(account: SharedKeychainStore.pendingConversionAccount(vaultId: vaultId))
+		_ = try backend.delete(account: SharedKeychainStore.pendingDisableProtectionAccount(vaultId: vaultId))
 	}
 
 	func listing() throws -> [String: Result<VaultCliAccess, KeychainStoreError>] {

@@ -1084,6 +1084,7 @@ actor VaultPersistenceCoordinator {
 		binding: SyncPrincipalBinding
 	) -> SyncPersistenceCommit? {
 		guard
+			case .success(false) = service.hasBrokeredBindingsResult(vaultId: pushedProject.id),
 			case .success(let loadedProject) = service.getProjectResult(vaultId: pushedProject.id),
 			let durableProject = loadedProject,
 			case .success(let metadata) = loadSyncMetadataRecordSnapshotResult(
