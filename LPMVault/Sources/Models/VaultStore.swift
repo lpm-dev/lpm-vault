@@ -6641,16 +6641,15 @@ final class VaultStore {
       guard approved else { throw CancellationError() }
     }
     var verifiedSchemaSecrets = Set<String>()
+    var verifiedFolder = ""
     if isProtected && !includeHiddenValues {
-      let folder = self.projectFolder(for: initialProject)
-      if !folder.isEmpty {
-        let loaded = await ProjectEnvSchemaFile.loadRules(inFolder: folder, vaultID: projectId)
+      verifiedFolder = self.projectFolder(for: initialProject)
+      if !verifiedFolder.isEmpty {
+        let loaded = await ProjectEnvSchemaFile.loadRules(inFolder: verifiedFolder, vaultID: projectId)
         switch loaded.schema {
         case .loaded(let overview, _):
           verifiedSchemaSecrets = overview.secretKeys
-        case .noFolder:
-          verifiedSchemaSecrets = []
-        case .unreadable:
+        case .noFolder, .unreadable:
           throw VaultSyncError("Couldn’t verify lpm.json rules while exporting with secret hiding enabled.")
         }
       }
@@ -6659,7 +6658,8 @@ final class VaultStore {
       session == vaultSessionGeneration,
       selectedProjectId == projectId,
       selectedEnvironment == environment,
-      let project = selectedProject
+      let project = selectedProject,
+      !(isProtected && !includeHiddenValues) || self.projectFolder(for: project) == verifiedFolder
     else { throw CancellationError() }
 
     let requestId = UUID()

@@ -505,8 +505,9 @@ enum PostgresCredentialParser {
 	]
 
 	/// Matches standalone PostgreSQL password keys (e.g. docker-compose `POSTGRES_PASSWORD`)
-	/// ONLY when no `<PREFIX>HOST` companion points at another database and no `<PREFIX>USER`
-	/// companion contradicts `primary.username`.
+	/// ONLY when no `<PREFIX>HOST` companion points at another database, no `<PREFIX>USER` /
+	/// `<PREFIX>USERNAME` companion contradicts `primary.username`, and no PostgreSQL URL in
+	/// the same environment reuses the password for a different credential group.
 	private static func isStandaloneBarePostgresPasswordKey(
 		_ key: String,
 		primary: ParsedPostgresCredential,
@@ -520,22 +521,27 @@ enum PostgresCredentialParser {
 		} else {
 			prefix = String(upper.dropLast("PASSWORD".count))
 		}
-		let lookup = Dictionary(
-			environmentValues.keys.map { ($0.uppercased(), $0) },
-			uniquingKeysWith: { min($0, $1) }
-		)
-		if let hostKey = lookup["\(prefix)HOST"],
-			let hostVal = environmentValues[hostKey]?.trimmingCharacters(in: .whitespacesAndNewlines),
-			!hostVal.isEmpty
-		{
-			return false
-		}
-		if let userKey = lookup["\(prefix)USER"] ?? lookup["\(prefix)USERNAME"],
-			let userVal = environmentValues[userKey]?.trimmingCharacters(in: .whitespacesAndNewlines),
-			!userVal.isEmpty,
-			userVal != primary.username
-		{
-			return false
+		let hostName = "\(prefix)HOST"
+		let userName = "\(prefix)USER"
+		let usernameName = "\(prefix)USERNAME"
+		for (candidateKey, candidateValue) in environmentValues {
+			let candidateUpper = candidateKey.uppercased()
+			let trimmed = candidateValue.trimmingCharacters(in: .whitespacesAndNewlines)
+			if candidateUpper == hostName, !trimmed.isEmpty {
+				return false
+			}
+			if (candidateUpper == userName || candidateUpper == usernameName),
+				!trimmed.isEmpty,
+				trimmed != primary.username
+			{
+				return false
+			}
+			if let otherPG = PostgresCredentialParser.parse(candidateValue),
+				otherPG.password == primary.password,
+				otherPG.credentialGroupKey != primary.credentialGroupKey
+			{
+				return false
+			}
 		}
 		return true
 	}
@@ -563,35 +569,51 @@ enum PostgresCredentialParser {
 			return nil
 		}
 
+		let hostMatches = environmentValues
+			.filter { $0.key.uppercased() == "\(prefix)HOST" }
+			.compactMap { (key, value) -> (String, String)? in
+				let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+				return trimmed.isEmpty ? nil : (key, trimmed)
+			}
+			.sorted { $0.0 < $1.0 }
+		guard let firstHost = hostMatches.first,
+			Set(hostMatches.map(\.1)).count == 1
+		else {
+			return nil
+		}
+		let hostKey = firstHost.0
+		let companionHost = firstHost.1
+
+		let userMatches = environmentValues
+			.filter {
+				let u = $0.key.uppercased()
+				return u == "\(prefix)USER" || u == "\(prefix)USERNAME"
+			}
+			.compactMap { (key, value) -> (String, String)? in
+				let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+				return trimmed.isEmpty ? nil : (key, trimmed)
+			}
+			.sorted { $0.0 < $1.0 }
+		if Set(userMatches.map(\.1)).count > 1 {
+			return nil
+		}
+		let userKey = userMatches.first?.0
+		let companionUser = userMatches.first?.1 ?? primary.username
+
 		let lookup = Dictionary(
 			environmentValues.keys.map { ($0.uppercased(), $0) },
 			uniquingKeysWith: { min($0, $1) }
 		)
-		let hostKey = lookup["\(prefix)HOST"]
 		let existingPortKey = lookup["\(prefix)PORT"]
 		let effectivePortKey = existingPortKey ?? "\(prefix)PORT"
-		let userKey = lookup["\(prefix)USER"] ?? lookup["\(prefix)USERNAME"]
 		let dbKey = lookup["\(prefix)DATABASE"] ?? lookup["\(prefix)DB"] ?? lookup["\(prefix)NAME"]
 
-		guard let hostKey,
-			let companionHost = environmentValues[hostKey]?.trimmingCharacters(in: .whitespacesAndNewlines),
-			!companionHost.isEmpty
-		else {
-			return nil
-		}
 		let companionPort: UInt16 = {
 			guard let existingPortKey,
 				let raw = environmentValues[existingPortKey]?.trimmingCharacters(in: .whitespacesAndNewlines),
 				let parsed = UInt16(raw), parsed > 0
 			else { return primary.port }
 			return parsed
-		}()
-		let companionUser: String = {
-			guard let userKey,
-				let raw = environmentValues[userKey]?.trimmingCharacters(in: .whitespacesAndNewlines),
-				!raw.isEmpty
-			else { return primary.username }
-			return raw
 		}()
 		let companionDb: String = {
 			guard let dbKey,
@@ -1773,14 +1795,20 @@ enum EnvFileCommentCleaner {
 		pgCredentialGroupKey: String?
 	) -> Bool {
 		guard !decodedValue.isEmpty else { return false }
-		// 1. If the assignment value is itself a PostgreSQL connection string,
-		//    enforce credential-group isolation strictly so an unrelated database
-		//    sharing a password (or even the same key name) is never commented out.
+		// 1. In PostgreSQL conversion mode, enforce credential-group isolation strictly
+		//    on PostgreSQL connection strings so an unrelated database sharing a password
+		//    (or even the same key name) is never commented out. When `pgCredentialGroupKey`
+		//    is nil, match either the parsed password or fall through to exact/substring checks.
 		if let parsedPG = PostgresCredentialParser.parse(decodedValue) {
-			if let pgCredentialGroupKey, parsedPG.credentialGroupKey != pgCredentialGroupKey {
-				return false
+			if let pgCredentialGroupKey {
+				guard parsedPG.credentialGroupKey == pgCredentialGroupKey else {
+					return false
+				}
+				return !parsedPG.password.isEmpty && secretValues.contains(parsedPG.password)
 			}
-			return !parsedPG.password.isEmpty && secretValues.contains(parsedPG.password)
+			if !parsedPG.password.isEmpty && secretValues.contains(parsedPG.password) {
+				return true
+			}
 		}
 		// 2. Exact whole-value match for a converted key or long secret (>= 12 bytes)
 		//    prevents short passwords like "postgres" from matching POSTGRES_USER=postgres.
@@ -1817,7 +1845,11 @@ enum EnvFileCommentCleaner {
 		while true {
 			let lineIsComment = lineIdx > startLineIndex
 				&& lines[lineIdx].trimmingCharacters(in: .whitespaces).hasPrefix("#")
+			let lineIsAssignment = lineIdx > startLineIndex
+				&& isLikelyEnvAssignmentLine(lines[lineIdx])
 			var escaped = false
+			var prevWasWhitespace = false
+			var inAssignmentInlineComment = false
 			for ch in remainder {
 				if escaped {
 					if quote == "\"" {
@@ -1832,19 +1864,25 @@ enum EnvFileCommentCleaner {
 						collected.append(ch)
 					}
 					escaped = false
+					prevWasWhitespace = false
 					continue
 				}
 				if ch == "\\" && quote == "\"" {
 					escaped = true
+					prevWasWhitespace = false
 					continue
 				}
+				if lineIsAssignment && !inAssignmentInlineComment && ch == "#" && prevWasWhitespace {
+					inAssignmentInlineComment = true
+				}
 				if ch == quote {
-					if sawInterveningAssignment && lineIsComment {
+					if (sawInterveningAssignment && lineIsComment) || inAssignmentInlineComment {
 						return (String(trimmedStart.dropFirst()).trimmingCharacters(in: .whitespaces), startLineIndex)
 					}
 					return (collected, lineIdx)
 				}
 				collected.append(ch)
+				prevWasWhitespace = (ch == " " || ch == "\t")
 			}
 			if lineIdx + 1 >= lines.count || isSelfContainedQuotedEnvAssignmentLine(lines[lineIdx + 1], quote: quote) {
 				return (String(trimmedStart.dropFirst()).trimmingCharacters(in: .whitespaces), startLineIndex)
@@ -1865,9 +1903,9 @@ enum EnvFileCommentCleaner {
 			? String(trimmed.dropFirst("export ".count)).trimmingCharacters(in: .whitespaces)
 			: trimmed
 		guard let eq = body.firstIndex(of: "=") else { return false }
-		let key = body[..<eq]
+		let key = body[..<eq].trimmingCharacters(in: .whitespaces)
 		let afterEq = body[body.index(after: eq)...]
-		guard !key.isEmpty, !afterEq.isEmpty, afterEq != "=" else { return false }
+		guard !key.isEmpty, afterEq != "=" else { return false }
 		guard let first = key.unicodeScalars.first,
 			(first.value >= 0x41 && first.value <= 0x5A)
 				|| (first.value >= 0x61 && first.value <= 0x7A)
@@ -1888,7 +1926,7 @@ enum EnvFileCommentCleaner {
 			? String(trimmed.dropFirst("export ".count)).trimmingCharacters(in: .whitespaces)
 			: trimmed
 		guard let eq = body.firstIndex(of: "=") else { return false }
-		let key = body[..<eq]
+		let key = body[..<eq].trimmingCharacters(in: .whitespaces)
 		let afterEq = body[body.index(after: eq)...].drop(while: { $0 == " " || $0 == "\t" })
 		guard !key.isEmpty, afterEq.first == quote else { return false }
 		guard let first = key.unicodeScalars.first,

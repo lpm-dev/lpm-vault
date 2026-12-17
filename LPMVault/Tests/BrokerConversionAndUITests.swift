@@ -1364,14 +1364,81 @@ struct BrokerConversionAndUITests {
 		#expect(!matches.contains { $0.key == "DATABASE_URL" })
 		#expect(!matches.contains { $0.key == "OTHER_LONG_DB" })
 		#expect(matches.contains { $0.key == "MATCHING_DB" })
-		if let broken = matches.first(where: { $0.key == "BROKEN" }) {
-			#expect(broken.lineNumber == 3 && broken.endLineNumber == 3)
-		}
+		let broken = try #require(matches.first(where: { $0.key == "BROKEN" }))
+		#expect(broken.lineNumber == 3 && broken.endLineNumber == 3)
 		_ = try EnvFileCommentCleaner.apply(matches)
 		let updated = try String(contentsOf: envFile, encoding: .utf8)
 		#expect(updated.contains("KEEP=true"))
 		#expect(updated.contains("DATABASE_URL=postgresql://other:short@other.example.com:5432/other"))
 		#expect(updated.contains("OTHER_LONG_DB=postgresql://other:\(longSharedPw)@other.example.com:5432/other"))
+
+		// Empty RHS, spaced assignment, and inline comment quote after an unterminated quote must all survive.
+		let edgeFile = dir.appendingPathComponent(".env.edge")
+		let edgeContent = """
+		BROKEN_EMPTY="\(longSharedPw)
+		KEEP_EMPTY=
+		# comment "quoted"
+		BROKEN_SPACED="\(longSharedPw)
+		KEEP_SPACED = true
+		# comment "quoted"
+		BROKEN_INLINE="\(longSharedPw)
+		KEEP_INLINE=true # "quoted"
+		RAW_URL=postgresql://app:exact-api-secret@db.example.com:5432/app
+		"""
+		try edgeContent.write(to: edgeFile, atomically: true, encoding: .utf8)
+		let edgeMatches = EnvFileCommentCleaner.scan(
+			projectFolder: dir,
+			keysAndHiddenForms: ["RAW_URL": "[hidden]"],
+			secretValues: [longSharedPw, "postgresql://app:exact-api-secret@db.example.com:5432/app"],
+			pgCredentialGroupKey: nil
+		).filter { $0.fileURL.lastPathComponent == ".env.edge" }
+		for key in ["BROKEN_EMPTY", "BROKEN_SPACED", "BROKEN_INLINE", "RAW_URL"] {
+			let m = try #require(edgeMatches.first(where: { $0.key == key }))
+			#expect(m.lineNumber == m.endLineNumber)
+		}
+		_ = try EnvFileCommentCleaner.apply(edgeMatches)
+		let updatedEdge = try String(contentsOf: edgeFile, encoding: .utf8)
+		#expect(updatedEdge.contains("KEEP_EMPTY="))
+		#expect(updatedEdge.contains("KEEP_SPACED = true"))
+		#expect(updatedEdge.contains("KEEP_INLINE=true # \"quoted\""))
+		#expect(!updatedEdge.contains("exact-api-secret"))
+	}
+
+	@Test("standalone bare PostgreSQL password detection skips conflicting user companions, case-colliding hosts, and sibling environments with different PG URLs")
+	func standaloneBarePostgresPasswordSkipsConflictingCompanionsCaseCollisionsAndOtherGroupUrls() throws {
+		let primary = try #require(PostgresCredentialParser.parse("postgresql://app:sharedpw@primary.example.com:5432/app"))
+		let aliases = PostgresCredentialParser.findCredentialGroupAliasesAcrossEnvironments(
+			primaryEnvironment: "default",
+			primaryKey: "DATABASE_URL",
+			primary: primary,
+			environments: [
+				"default": [
+					"DATABASE_URL": "postgresql://app:sharedpw@primary.example.com:5432/app",
+				],
+				"conflicting-user": [
+					"DB_USER": "app",
+					"DB_USERNAME": "other",
+					"DB_PASSWORD": "sharedpw",
+				],
+				"case-colliding-host": [
+					"db_host": "",
+					"DB_HOST": "other.internal",
+					"DB_PASSWORD": "sharedpw",
+				],
+				"test-other-db": [
+					"DATABASE_URL": "postgresql://app:sharedpw@postgres:5432/app_test",
+					"POSTGRES_PASSWORD": "sharedpw",
+				],
+				"docker-standalone": [
+					"POSTGRES_PASSWORD": "sharedpw",
+				],
+			]
+		)
+		#expect(!aliases.contains { $0.environment == "conflicting-user" })
+		#expect(!aliases.contains { $0.environment == "case-colliding-host" })
+		#expect(!aliases.contains { $0.environment == "test-other-db" })
+		let dockerMatch = try #require(aliases.first { $0.environment == "docker-standalone" && $0.key == "POSTGRES_PASSWORD" })
+		#expect(dockerMatch.createsBinding == false)
 	}
 
 	@Test("exportEnvironment enforces schema-secret rules even when keyDescriptions are unverified and catches mixed stray percent with lowercase escapes")
@@ -1450,6 +1517,21 @@ struct BrokerConversionAndUITests {
 		#expect(!exported.contains("EXPLICIT_PUBLIC_SCHEMA_SECRET"))
 		#expect(!exported.contains("NEXT_PUBLIC_MIXED_LOWER"))
 		#expect(!exported.contains("NEXT_PUBLIC_STRAY_PCT"))
+
+		// Moving the configured project folder offline MUST fail closed instead of exporting without verified schema rules.
+		try FileManager.default.removeItem(at: dir)
+		let offlineExportFile = FileManager.default.temporaryDirectory
+			.appendingPathComponent("lpm-offline-export-\(UUID().uuidString).env")
+		defer { try? FileManager.default.removeItem(at: offlineExportFile) }
+		await #expect(throws: VaultSyncError.self) {
+			_ = try await store.exportEnvironment(
+				projectId: project.id,
+				environment: "default",
+				to: offlineExportFile,
+				includeHiddenValues: false
+			)
+		}
+		#expect(!FileManager.default.fileExists(atPath: offlineExportFile.path))
 	}
 }
 
