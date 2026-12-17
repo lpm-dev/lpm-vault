@@ -149,11 +149,17 @@ enum ProjectEnvSchemaFile {
 	static func load(inFolder folder: String, vaultID: String) -> Loaded {
 		let folderURL: URL
 		do { folderURL = try existingFolder(folder) } catch { return Loaded(rules: .failure(error), schema: .noFolder) }
+		guard let beforeIdentity = ProjectConfigFile.directoryIdentity(of: folderURL) else {
+			return Loaded(rules: .failure(.noFolder), schema: .noFolder)
+		}
 		let file = folderURL.appendingPathComponent("lpm.json")
 		var schema: LPMConfigJSON?
 		do throws(FileError) {
 			guard let data = try read(file) else {
-				return Loaded(rules: .success(Rules()), schema: .loaded(.empty, file: nil), folderIdentity: ProjectConfigFile.directoryIdentity(of: folderURL))
+				guard let afterIdentity = ProjectConfigFile.directoryIdentity(of: folderURL), afterIdentity == beforeIdentity else {
+					return Loaded(rules: .failure(.noFolder), schema: .noFolder)
+				}
+				return Loaded(rules: .success(Rules()), schema: .loaded(.empty, file: nil), folderIdentity: afterIdentity)
 			}
 			let document = try parse(data)
 			try checkVault(of: document, is: vaultID)

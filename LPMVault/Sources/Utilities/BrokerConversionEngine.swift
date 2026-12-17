@@ -297,7 +297,7 @@ struct ParsedPostgresCredential: Equatable, Sendable {
 		} else if provider == .neon, let rootEndpoint = neonRootEndpointId {
 			raw = "neon.\(rootEndpoint).\(username)"
 		} else {
-			raw = "\(host.lowercased()).\(username)"
+			raw = "\(host.lowercased()).\(port).\(username)"
 		}
 		return Self.sanitizeIdentifier(raw)
 	}
@@ -408,19 +408,19 @@ enum PostgresCredentialParser {
 		}
 	}
 
-	static func parse(_ raw: String) -> ParsedPostgresCredential? {
+	static func parse(_ raw: String, enforceBrokerPolicy: Bool = true) -> ParsedPostgresCredential? {
 		let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
 		guard !trimmed.isEmpty else { return nil }
 
 		if trimmed.hasPrefix("jdbc:postgresql://") || trimmed.hasPrefix("jdbc:postgres://") {
 			let stripped = String(trimmed.dropFirst("jdbc:".count))
-			return parseURI(stripped, form: .jdbc)
+			return parseURI(stripped, form: .jdbc, enforceBrokerPolicy: enforceBrokerPolicy)
 		}
 		if trimmed.hasPrefix("postgresql://") || trimmed.hasPrefix("postgres://") {
-			return parseURI(trimmed, form: .uri)
+			return parseURI(trimmed, form: .uri, enforceBrokerPolicy: enforceBrokerPolicy)
 		}
 		if trimmed.contains("host") && trimmed.contains("password") && trimmed.contains("=") {
-			return parseKeywordValue(trimmed)
+			return parseKeywordValue(trimmed, enforceBrokerPolicy: enforceBrokerPolicy)
 		}
 		return nil
 	}
@@ -536,7 +536,7 @@ enum PostgresCredentialParser {
 			{
 				return false
 			}
-			if let otherPG = PostgresCredentialParser.parse(candidateValue),
+			if let otherPG = PostgresCredentialParser.parse(candidateValue, enforceBrokerPolicy: false),
 				otherPG.password == primary.password,
 				otherPG.credentialGroupKey != primary.credentialGroupKey
 			{
@@ -643,7 +643,11 @@ enum PostgresCredentialParser {
 		return (discreteParsed, keys)
 	}
 
-	private static func parseURI(_ raw: String, form: ParsedPostgresCredential.RawForm) -> ParsedPostgresCredential? {
+	private static func parseURI(
+		_ raw: String,
+		form: ParsedPostgresCredential.RawForm,
+		enforceBrokerPolicy: Bool = true
+	) -> ParsedPostgresCredential? {
 		guard let schemeRange = raw.range(of: "://") else { return nil }
 		let afterScheme = String(raw[schemeRange.upperBound...])
 
@@ -662,10 +666,16 @@ enum PostgresCredentialParser {
 		}
 
 		// Refuse query-level host/hostaddr overrides that could redirect traffic away from the reviewed host.
-		for key in params.keys {
+		var queryHostOverride: String?
+		for (key, value) in params {
 			let lower = key.lowercased()
 			if lower == "host" || lower == "hostaddr" {
-				return nil
+				if enforceBrokerPolicy {
+					return nil
+				}
+				if !value.isEmpty {
+					queryHostOverride = value
+				}
 			}
 		}
 
@@ -714,25 +724,42 @@ enum PostgresCredentialParser {
 			return nil
 		}
 
-		guard !hostPort.isEmpty, !username.isEmpty, !password.isEmpty else { return nil }
-		// Refuse multi-host authorities (`host1:5432,host2:5432`).
-		guard !hostPort.contains(",") else { return nil }
-
-		guard let (host, port) = parseHostPort(hostPort), !host.isEmpty else { return nil }
+		guard !username.isEmpty, !password.isEmpty else { return nil }
+		let resolvedHost: String
+		let resolvedPort: UInt16
+		if hostPort.isEmpty {
+			guard !enforceBrokerPolicy, let overrideHost = queryHostOverride, !overrideHost.isEmpty else {
+				return nil
+			}
+			resolvedHost = overrideHost
+			resolvedPort = params["port"].flatMap(UInt16.init) ?? 5432
+		} else if hostPort.contains(",") {
+			guard !enforceBrokerPolicy else { return nil }
+			resolvedHost = hostPort
+			resolvedPort = 5432
+		} else {
+			guard let (host, port) = parseHostPort(hostPort), !host.isEmpty else { return nil }
+			resolvedHost = queryHostOverride ?? host
+			resolvedPort = port
+		}
 
 		return buildCredential(
 			form: form,
-			host: host,
-			port: port,
+			host: resolvedHost,
+			port: resolvedPort,
 			username: username,
 			password: password,
 			database: database,
 			params: params,
-			ambiguous: ambiguous
+			ambiguous: ambiguous,
+			enforceBrokerPolicy: enforceBrokerPolicy
 		)
 	}
 
-	private static func parseKeywordValue(_ raw: String) -> ParsedPostgresCredential? {
+	private static func parseKeywordValue(
+		_ raw: String,
+		enforceBrokerPolicy: Bool = true
+	) -> ParsedPostgresCredential? {
 		var map: [String: String] = [:]
 		var idx = raw.startIndex
 		while idx < raw.endIndex {
@@ -769,8 +796,9 @@ enum PostgresCredentialParser {
 			}
 			if !key.isEmpty { map[key] = value }
 		}
-		guard let host = map["host"], !host.isEmpty, !host.contains(","),
-			map["hostaddr"] == nil,
+		guard let host = map["host"] ?? (enforceBrokerPolicy ? nil : map["hostaddr"]),
+			!host.isEmpty,
+			(!enforceBrokerPolicy || (!host.contains(",") && map["hostaddr"] == nil)),
 			let user = map["user"], !user.isEmpty,
 			let password = map["password"], !password.isEmpty
 		else {
@@ -794,7 +822,8 @@ enum PostgresCredentialParser {
 			password: password,
 			database: db,
 			params: params,
-			ambiguous: []
+			ambiguous: [],
+			enforceBrokerPolicy: enforceBrokerPolicy
 		)
 	}
 
@@ -806,12 +835,15 @@ enum PostgresCredentialParser {
 		password: String,
 		database: String,
 		params: [String: String],
-		ambiguous: [String]
+		ambiguous: [String],
+		enforceBrokerPolicy: Bool = true
 	) -> ParsedPostgresCredential? {
 		let lowerHost = host.lowercased()
 		// Reject Unix socket paths or invalid hosts before submit so the sheet
 		// never builds a binding that the Rust validator immediately refuses.
-		guard !lowerHost.isEmpty, !lowerHost.hasPrefix("/"), !lowerHost.contains("/") else {
+		guard !lowerHost.isEmpty,
+			(!enforceBrokerPolicy || (!lowerHost.hasPrefix("/") && !lowerHost.contains("/")))
+		else {
 			return nil
 		}
 		let sslmode = params.first(where: { $0.key.lowercased() == "sslmode" })?.value.lowercased()
@@ -822,7 +854,7 @@ enum PostgresCredentialParser {
 		let plaintextLoopback = isLoopback && sslmode == "disable"
 
 		// Refuse explicit sslmode=disable for non-loopback hosts so credentials never traverse cleartext networks.
-		if sslmode == "disable" && !isLoopback {
+		if enforceBrokerPolicy && sslmode == "disable" && !isLoopback {
 			return nil
 		}
 
@@ -863,8 +895,10 @@ enum PostgresCredentialParser {
 		let rawRequireAuth = params.first(where: { $0.key.lowercased() == "require_auth" || $0.key.lowercased() == "requireauth" })?.value
 		let requireAuth: String?
 		if let rawRequireAuth, !rawRequireAuth.isEmpty {
-			guard Self.isSupportedRequireAuth(rawRequireAuth) else {
-				return nil
+			if enforceBrokerPolicy {
+				guard Self.isSupportedRequireAuth(rawRequireAuth) else {
+					return nil
+				}
 			}
 			requireAuth = rawRequireAuth
 		} else {
@@ -1796,10 +1830,9 @@ enum EnvFileCommentCleaner {
 	) -> Bool {
 		guard !decodedValue.isEmpty else { return false }
 		// 1. In PostgreSQL conversion mode, enforce credential-group isolation strictly
-		//    on PostgreSQL connection strings so an unrelated database sharing a password
-		//    (or even the same key name) is never commented out. When `pgCredentialGroupKey`
-		//    is nil, match either the parsed password or fall through to exact/substring checks.
-		if let parsedPG = PostgresCredentialParser.parse(decodedValue) {
+		//    on recognized PostgreSQL connection strings (even broker-ineligible ones like
+		//    `sslmode=disable`) so an unrelated database sharing a password is never commented out.
+		if let parsedPG = PostgresCredentialParser.parse(decodedValue, enforceBrokerPolicy: false) {
 			if let pgCredentialGroupKey {
 				guard parsedPG.credentialGroupKey == pgCredentialGroupKey else {
 					return false
@@ -1850,7 +1883,10 @@ enum EnvFileCommentCleaner {
 			var escaped = false
 			var prevWasWhitespace = false
 			var inAssignmentInlineComment = false
-			for ch in remainder {
+			var idxInRemainder = remainder.startIndex
+			while idxInRemainder < remainder.endIndex {
+				let ch = remainder[idxInRemainder]
+				let nextIdx = remainder.index(after: idxInRemainder)
 				if escaped {
 					if quote == "\"" {
 						switch ch {
@@ -1865,24 +1901,30 @@ enum EnvFileCommentCleaner {
 					}
 					escaped = false
 					prevWasWhitespace = false
+					idxInRemainder = nextIdx
 					continue
 				}
 				if ch == "\\" && quote == "\"" {
 					escaped = true
 					prevWasWhitespace = false
+					idxInRemainder = nextIdx
 					continue
 				}
 				if lineIsAssignment && !inAssignmentInlineComment && ch == "#" && prevWasWhitespace {
 					inAssignmentInlineComment = true
 				}
 				if ch == quote {
-					if (sawInterveningAssignment && lineIsComment) || inAssignmentInlineComment {
+					let trailing = remainder[nextIdx...].trimmingCharacters(in: .whitespaces)
+					if (sawInterveningAssignment && lineIsComment)
+						|| (inAssignmentInlineComment && !trailing.isEmpty)
+					{
 						return (String(trimmedStart.dropFirst()).trimmingCharacters(in: .whitespaces), startLineIndex)
 					}
 					return (collected, lineIdx)
 				}
 				collected.append(ch)
 				prevWasWhitespace = (ch == " " || ch == "\t")
+				idxInRemainder = nextIdx
 			}
 			if lineIdx + 1 >= lines.count || isSelfContainedQuotedEnvAssignmentLine(lines[lineIdx + 1], quote: quote) {
 				return (String(trimmedStart.dropFirst()).trimmingCharacters(in: .whitespaces), startLineIndex)

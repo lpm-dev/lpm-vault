@@ -6645,7 +6645,17 @@ final class VaultStore {
     if isProtected && !includeHiddenValues {
       verifiedFolder = self.projectFolder(for: initialProject)
       if !verifiedFolder.isEmpty {
+        let folderURL = URL(fileURLWithPath: verifiedFolder)
+        guard let beforeIdentity = ProjectConfigFile.directoryIdentity(of: folderURL) else {
+          throw VaultSyncError("Couldn’t verify lpm.json rules while exporting with secret hiding enabled.")
+        }
         let loaded = await ProjectEnvSchemaFile.loadRules(inFolder: verifiedFolder, vaultID: projectId)
+        guard let loadedIdentity = loaded.folderIdentity,
+          loadedIdentity == beforeIdentity,
+          ProjectConfigFile.directoryIdentity(of: folderURL) == beforeIdentity
+        else {
+          throw VaultSyncError("Couldn’t verify lpm.json rules while exporting with secret hiding enabled.")
+        }
         switch loaded.schema {
         case .loaded(let overview, _):
           verifiedSchemaSecrets = overview.secretKeys

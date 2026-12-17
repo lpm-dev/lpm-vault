@@ -1383,12 +1383,15 @@ struct BrokerConversionAndUITests {
 		# comment "quoted"
 		BROKEN_INLINE="\(longSharedPw)
 		KEEP_INLINE=true # "quoted"
+		VALID_MULTILINE="header
+		\(longSharedPw)
+		SCOPE=read # only"
 		RAW_URL=postgresql://app:exact-api-secret@db.example.com:5432/app
 		"""
 		try edgeContent.write(to: edgeFile, atomically: true, encoding: .utf8)
 		let edgeMatches = EnvFileCommentCleaner.scan(
 			projectFolder: dir,
-			keysAndHiddenForms: ["RAW_URL": "[hidden]"],
+			keysAndHiddenForms: ["RAW_URL": "[hidden]", "VALID_MULTILINE": "[hidden]"],
 			secretValues: [longSharedPw, "postgresql://app:exact-api-secret@db.example.com:5432/app"],
 			pgCredentialGroupKey: nil
 		).filter { $0.fileURL.lastPathComponent == ".env.edge" }
@@ -1396,12 +1399,31 @@ struct BrokerConversionAndUITests {
 			let m = try #require(edgeMatches.first(where: { $0.key == key }))
 			#expect(m.lineNumber == m.endLineNumber)
 		}
+		let validMultiline = try #require(edgeMatches.first(where: { $0.key == "VALID_MULTILINE" }))
+		#expect(validMultiline.endLineNumber - validMultiline.lineNumber == 2)
 		_ = try EnvFileCommentCleaner.apply(edgeMatches)
 		let updatedEdge = try String(contentsOf: edgeFile, encoding: .utf8)
 		#expect(updatedEdge.contains("KEEP_EMPTY="))
 		#expect(updatedEdge.contains("KEEP_SPACED = true"))
 		#expect(updatedEdge.contains("KEEP_INLINE=true # \"quoted\""))
+		#expect(!updatedEdge.contains("SCOPE=read # only\""))
 		#expect(!updatedEdge.contains("exact-api-secret"))
+
+		// Sibling PG URLs on a different port OR broker-ineligible `?sslmode=disable` must NOT be commented out in PG mode.
+		let siblingFile = dir.appendingPathComponent(".env.siblings")
+		let siblingContent = """
+		DIFF_PORT_DB=postgresql://app:\(longSharedPw)@primary.example.com:5433/app
+		INELIGIBLE_SSL_DB=postgresql://app:\(longSharedPw)@other.internal:5432/app?sslmode=disable
+		SAME_PORT_DB=postgresql://app:\(longSharedPw)@primary.example.com:5432/app
+		"""
+		try siblingContent.write(to: siblingFile, atomically: true, encoding: .utf8)
+		let siblingMatches = EnvFileCommentCleaner.scan(
+			projectFolder: dir,
+			keysAndHiddenForms: ["SAME_PORT_DB": primary.hiddenDisplayForm],
+			secretValues: [longSharedPw],
+			pgCredentialGroupKey: primary.credentialGroupKey
+		).filter { $0.fileURL.lastPathComponent == ".env.siblings" }
+		#expect(siblingMatches.map(\.key) == ["SAME_PORT_DB"])
 	}
 
 	@Test("standalone bare PostgreSQL password detection skips conflicting user companions, case-colliding hosts, and sibling environments with different PG URLs")
@@ -1429,6 +1451,14 @@ struct BrokerConversionAndUITests {
 					"DATABASE_URL": "postgresql://app:sharedpw@postgres:5432/app_test",
 					"POSTGRES_PASSWORD": "sharedpw",
 				],
+				"diff-port-same-host": [
+					"DATABASE_URL": "postgresql://app:sharedpw@primary.example.com:5433/app",
+					"POSTGRES_PASSWORD": "sharedpw",
+				],
+				"ineligible-ssl-disable": [
+					"DATABASE_URL": "postgresql://app:sharedpw@docker-pg:5432/app?sslmode=disable",
+					"POSTGRES_PASSWORD": "sharedpw",
+				],
 				"docker-standalone": [
 					"POSTGRES_PASSWORD": "sharedpw",
 				],
@@ -1437,8 +1467,15 @@ struct BrokerConversionAndUITests {
 		#expect(!aliases.contains { $0.environment == "conflicting-user" })
 		#expect(!aliases.contains { $0.environment == "case-colliding-host" })
 		#expect(!aliases.contains { $0.environment == "test-other-db" })
+		#expect(!aliases.contains { $0.environment == "diff-port-same-host" })
+		#expect(!aliases.contains { $0.environment == "ineligible-ssl-disable" })
 		let dockerMatch = try #require(aliases.first { $0.environment == "docker-standalone" && $0.key == "POSTGRES_PASSWORD" })
 		#expect(dockerMatch.createsBinding == false)
+
+		// Supabase direct (5432) and pooler (6543) STILL group together via provider-specific project ref.
+		let supaDirect = try #require(PostgresCredentialParser.parse("postgresql://postgres:sharedpw@db.abc123def.supabase.co:5432/postgres"))
+		let supaPooler = try #require(PostgresCredentialParser.parse("postgresql://postgres.abc123def:sharedpw@aws-0-us-east-1.pooler.supabase.com:6543/postgres"))
+		#expect(supaDirect.credentialGroupKey == supaPooler.credentialGroupKey)
 	}
 
 	@Test("exportEnvironment enforces schema-secret rules even when keyDescriptions are unverified and catches mixed stray percent with lowercase escapes")
@@ -1518,8 +1555,11 @@ struct BrokerConversionAndUITests {
 		#expect(!exported.contains("NEXT_PUBLIC_MIXED_LOWER"))
 		#expect(!exported.contains("NEXT_PUBLIC_STRAY_PCT"))
 
-		// Moving the configured project folder offline MUST fail closed instead of exporting without verified schema rules.
-		try FileManager.default.removeItem(at: dir)
+		// Moving the configured project folder offline (or swapping it mid-verification) MUST fail closed
+		// instead of exporting without verified schema rules.
+		let backupDir = FileManager.default.temporaryDirectory.appendingPathComponent("lpm-export-moved-\(UUID().uuidString)")
+		defer { try? FileManager.default.removeItem(at: backupDir) }
+		try FileManager.default.moveItem(at: dir, to: backupDir)
 		let offlineExportFile = FileManager.default.temporaryDirectory
 			.appendingPathComponent("lpm-offline-export-\(UUID().uuidString).env")
 		defer { try? FileManager.default.removeItem(at: offlineExportFile) }
@@ -1532,6 +1572,29 @@ struct BrokerConversionAndUITests {
 			)
 		}
 		#expect(!FileManager.default.fileExists(atPath: offlineExportFile.path))
+
+		// Restore directory, then race removal concurrently against exportEnvironment; either verification sees
+		// the intact folder (omitting EXPLICIT_PUBLIC_SCHEMA_SECRET) or fails closed (never leaking it).
+		try FileManager.default.moveItem(at: backupDir, to: dir)
+		let raceExportFile = FileManager.default.temporaryDirectory
+			.appendingPathComponent("lpm-race-export-\(UUID().uuidString).env")
+		defer { try? FileManager.default.removeItem(at: raceExportFile) }
+		let remover = Task.detached {
+			try? FileManager.default.removeItem(at: dir)
+		}
+		let raceResult = try? await store.exportEnvironment(
+			projectId: project.id,
+			environment: "default",
+			to: raceExportFile,
+			includeHiddenValues: false
+		)
+		_ = await remover.value
+		if raceResult != nil {
+			let raceExported = try String(contentsOf: raceExportFile, encoding: .utf8)
+			#expect(!raceExported.contains("EXPLICIT_PUBLIC_SCHEMA_SECRET"))
+		} else {
+			#expect(!FileManager.default.fileExists(atPath: raceExportFile.path))
+		}
 	}
 }
 
