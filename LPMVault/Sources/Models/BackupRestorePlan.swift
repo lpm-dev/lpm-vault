@@ -266,8 +266,14 @@ struct BackupRestorePlan: Sendable {
 				return Project(backup: backup, status: .new, local: nil, localName: nil, writeGeneration: writeGeneration)
 			}
 			let valueStatus = status(backup.environments, against: existing.environments)
+			let protectionDiffers: Bool = {
+				guard let backupProtection else { return false }
+				guard let existingProtection = existing.protection else { return true }
+				return backupProtection.public != existingProtection.public
+					|| backupProtection.destinations != existingProtection.destinations
+			}()
 			let effectiveStatus: Status
-			if valueStatus == .identical, (backupProtection != nil && existing.protection == nil) || hasBrokerItems {
+			if valueStatus == .identical, protectionDiffers || hasBrokerItems {
 				effectiveStatus = .merge(added: 0, differing: [])
 			} else {
 				effectiveStatus = valueStatus

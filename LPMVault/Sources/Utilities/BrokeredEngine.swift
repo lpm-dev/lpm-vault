@@ -356,7 +356,7 @@ struct ProjectBindingsRecord: Equatable, Sendable, Codable {
 	}
 
 	enum PgTrustPreset: String, Equatable, Sendable, Codable {
-		case supabaseRoot2021 = "supabase-root-2021"
+		case supabaseRoot2021 = "supabase-root2021"
 		case rdsGlobalBundle = "rds-global-bundle"
 	}
 
@@ -1210,8 +1210,14 @@ enum BrokeredEngine {
 					throw .init(code: "brokered.invalid_credentials", message: "The broker credentials record is missing its credentials map.")
 				}
 				var index = startOffset + marker.count
+				func isSpace(_ byte: UInt8) -> Bool {
+					switch byte {
+					case 0x20, 0x09, 0x0A, 0x0D: true
+					default: false
+					}
+				}
 				func skipSpaces() {
-					while index < bytes.count, [0x20, 0x09, 0x0A, 0x0D].contains(bytes[index]) { index += 1 }
+					while index < bytes.count, isSpace(bytes[index]) { index += 1 }
 				}
 				func readQuotedRange() throws(Failure) -> Range<Int> {
 					skipSpaces()
@@ -1267,12 +1273,11 @@ enum BrokeredEngine {
 	/// Decodes canonical standard padded base64 bytes stored in `SecretBytes`
 	/// into raw secret bytes in `SecretBytes`, wiping all temporaries.
 	static func decodeBase64Secret(_ base64: SecretBytes) throws(Failure) -> SecretBytes {
-		let decoded: Data? = base64.withUnsafeBytes { raw in
+		guard var data: Data = base64.withUnsafeBytes({ raw in
 			guard let base = raw.baseAddress, !raw.isEmpty else { return nil }
 			let view = Data(bytesNoCopy: UnsafeMutableRawPointer(mutating: base), count: raw.count, deallocator: .none)
 			return Data(base64Encoded: view)
-		}
-		guard var data = decoded, !data.isEmpty else {
+		}), !data.isEmpty else {
 			throw .init(code: "brokered.invalid_credentials", message: "Broker credential is not valid base64.")
 		}
 		defer { data.resetBytes(in: 0..<data.count) }
@@ -1418,7 +1423,7 @@ enum BrokeredEngine {
 		}
 		guard try Array(take(magic.count)) == magic, try take(1)[0] == frameVersion else { throw unreadable }
 		let count = try length()
-		guard count >= 1 else { throw unreadable }
+		guard count >= 1, count <= 1 + (bytes.count - offset) / 4 else { throw unreadable }
 		let json = Data(try take(try length()))
 		var blobs: [SecretBytes] = []
 		blobs.reserveCapacity(count - 1)

@@ -16,6 +16,7 @@ protocol BrokerKeychainItemBackend: Sendable {
 	func cliAccess(account: String) throws -> VaultCliAccess
 	@discardableResult
 	func setCliAccess(account: String, access: VaultCliAccess) throws -> VaultCliAccess
+	func setCliAccessIfPresent(account: String, access: VaultCliAccess) throws -> Bool
 	func listing() throws -> [String: Result<VaultCliAccess, KeychainStoreError>]
 	func probe(account: String, openAccounts: [String]) -> KeychainProbeOutcome
 }
@@ -32,6 +33,15 @@ extension BrokerKeychainItemBackend {
 	func writeSecret(account: String, secret: SecretBytes, access: VaultCliAccess) throws {
 		let copy = secret.withUnsafeBytes { Data($0) }
 		try write(account: account, data: copy, access: access)
+	}
+
+	func setCliAccessIfPresent(account: String, access: VaultCliAccess) throws -> Bool {
+		do {
+			_ = try setCliAccess(account: account, access: access)
+			return true
+		} catch let error as KeychainStoreError where error.statusCode == errSecItemNotFound {
+			return false
+		}
 	}
 
 	func probe(account: String, openAccounts: [String]) -> KeychainProbeOutcome {
@@ -81,6 +91,24 @@ struct BrokerKeychainBackend: BrokerKeychainItemBackend {
 		return data
 	}
 
+	func readSecret(account: String) throws -> SecretBytes? {
+		var query = identityQuery(account: account)
+		query[kSecUseAuthenticationContext as String] = authentication.current()
+		query[kSecReturnData as String] = true
+		query[kSecMatchLimit as String] = kSecMatchLimitOne
+		var result: AnyObject?
+		let status = SecItemCopyMatching(query as CFDictionary, &result)
+		if status == errSecItemNotFound { return nil }
+		guard status == errSecSuccess else {
+			throw KeychainStoreError.status(operation: "read broker item", code: status)
+		}
+		guard let cfData = result as? NSData else {
+			throw KeychainStoreError.status(operation: "read broker item", code: errSecInternalComponent)
+		}
+		let raw = UnsafeRawBufferPointer(start: cfData.bytes, count: cfData.length)
+		return SecretBytes(copying: raw)
+	}
+
 	func writeSecret(account: String, secret: SecretBytes, access: VaultCliAccess) throws {
 		try secret.withUnsafeBytes { bytes in
 			guard let base = bytes.baseAddress else {
@@ -97,15 +125,7 @@ struct BrokerKeychainBackend: BrokerKeychainItemBackend {
 	func write(account: String, data: Data, access: VaultCliAccess) throws {
 		var query = identityQuery(account: account)
 		query[kSecUseAuthenticationContext as String] = authentication.current()
-		var attributes: [String: Any]
-		if access == .requireApproval {
-			attributes = try SecurityKeychainStoreBackend.approvalAttributes(.requireApproval)
-		} else {
-			attributes = [
-				kSecAttrAccessible as String: kSecAttrAccessibleWhenUnlockedThisDeviceOnly,
-				kSecAttrGeneric as String: Data(),
-			]
-		}
+		var attributes = try SecurityKeychainStoreBackend.approvalAttributes(access)
 		attributes[kSecValueData as String] = data
 		let status = SecItemUpdate(query as CFDictionary, attributes as CFDictionary)
 		if status == errSecSuccess { return }
@@ -113,12 +133,7 @@ struct BrokerKeychainBackend: BrokerKeychainItemBackend {
 			throw KeychainStoreError.status(operation: "write broker item", code: status)
 		}
 		var addQuery = identityQuery(account: account)
-		if access == .requireApproval {
-			addQuery.merge(try SecurityKeychainStoreBackend.approvalAttributes(.requireApproval)) { _, replacement in replacement }
-		} else {
-			addQuery[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
-			addQuery[kSecAttrGeneric as String] = Data()
-		}
+		addQuery.merge(try SecurityKeychainStoreBackend.approvalAttributes(access)) { _, replacement in replacement }
 		addQuery[kSecValueData as String] = data
 		let addStatus = SecItemAdd(addQuery as CFDictionary, nil)
 		if addStatus == errSecDuplicateItem {
@@ -314,9 +329,13 @@ struct BrokerKeychainStore: Sendable {
 	func writeBindings(_ record: ProjectBindingsRecord) throws -> Data {
 		let data = try record.encoded()
 		_ = try BrokeredEngine.validateBindings(vaultId: record.vaultId, bindings: data)
-		let account = try BrokeredEngine.bindingsAccount(vaultId: record.vaultId)
-		try backend.write(account: account, data: data, access: .automatic)
+		try writeValidatedBindings(raw: data, vaultId: record.vaultId)
 		return data
+	}
+
+	func writeValidatedBindings(raw data: Data, vaultId: String) throws {
+		let account = try BrokeredEngine.bindingsAccount(vaultId: vaultId)
+		try backend.write(account: account, data: data, access: .automatic)
 	}
 
 	@discardableResult
@@ -343,10 +362,7 @@ struct BrokerKeychainStore: Sendable {
 
 	func setCredentialsCliAccess(vaultId: String, access: VaultCliAccess) throws -> Bool {
 		let account = try BrokeredEngine.credentialsAccount(vaultId: vaultId)
-		let listing = try backend.listing()
-		guard listing[account] != nil else { return false }
-		_ = try backend.setCliAccess(account: account, access: access)
-		return true
+		return try backend.setCliAccessIfPresent(account: account, access: access)
 	}
 
 	func deleteAllProjectRecords(vaultId: String) throws {
@@ -365,12 +381,13 @@ struct BrokerKeychainStore: Sendable {
 	}
 
 	func probeCredentials(vaultId: String) throws -> KeychainProbeOutcome {
-		let credentials = try BrokeredEngine.credentialsAccount(vaultId: vaultId)
-		let openAccounts = try BrokeredEngine.accounts(spell: [
+		let accounts = try BrokeredEngine.accounts(spell: [
+			.init(role: .credentials, vaultId: vaultId),
 			.init(role: .bindings, vaultId: vaultId),
 			.init(role: .protection, vaultId: vaultId),
 			.init(role: .sessionLog, vaultId: nil),
 		]).spelled
-		return backend.probe(account: credentials, openAccounts: openAccounts)
+		guard accounts.count == 4 else { return .inconclusive }
+		return backend.probe(account: accounts[0], openAccounts: Array(accounts.dropFirst()))
 	}
 }

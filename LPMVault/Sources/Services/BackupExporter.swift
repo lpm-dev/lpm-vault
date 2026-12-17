@@ -122,6 +122,9 @@ struct BackupExporter: Sendable {
 		var protection: [String: ProtectionRecord] = [:]
 		var brokerBindings: [String: ProjectBindingsRecord] = [:]
 		for project in inventory {
+			if project.protectionStateUnknown {
+				throw .unreadableProjects
+			}
 			if let record = project.protection { protection[project.vaultId] = record }
 			if let bindings = project.brokerBindings, !bindings.bindings.isEmpty {
 				brokerBindings[project.vaultId] = bindings

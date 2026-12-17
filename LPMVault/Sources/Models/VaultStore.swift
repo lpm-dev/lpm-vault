@@ -1478,10 +1478,10 @@ final class VaultStore {
   /// A move between LPM homes through the credential stores, given the
   /// authentication that reads items whose CLI access asks for approval.
   @ObservationIgnored var lpmHomeMove: @Sendable (LAContext?) -> LPMHomeMove = { context in
-    let shared = SecurityKeychainStoreBackend()
-    shared.setAuthenticationContext(context)
-    let broker = BrokerGroupKeychain()
-    broker.setAuthenticationContext(context)
+    let auth = KeychainAuthenticationContext()
+    auth.replace(with: context)
+    let shared = SecurityKeychainStoreBackend(authentication: auth)
+    let broker = BrokerGroupKeychain(authentication: auth)
     return LPMHomeMove(shared: shared, app: AppGroupKeychain(), broker: broker)
   }
   /// Where an LPM home keeps its login credentials, including those an older
@@ -6051,7 +6051,18 @@ final class VaultStore {
   private func maintainAfterUnlock() async {
     let work = await persistence.maintainAfterUnlock(raisingHistoryRings: historyRingsMayBeShrunk)
     guard !Task.isCancelled else { return }
-    if case .failure(let failure) = work.companion {
+    switch work.companion {
+    case .success(let maintenance):
+      if isUnlocked, !maintenance.restoredProtectionProjects.isEmpty {
+        let listed = Set(projects.map(\.id))
+        for vaultId in maintenance.restoredProtectionProjects where listed.contains(vaultId) {
+          companionNotices[vaultId] = CompanionEngine.Plan.Notice(
+            kind: "restore",
+            features: [ProtectionMarkerPlanner.featureName]
+          )
+        }
+      }
+    case .failure(let failure):
       vaultStoreLogger.error("Companion maintenance after unlock failed: \(failure.description, privacy: .public)")
     }
     switch work.history {
@@ -6214,24 +6225,27 @@ final class VaultStore {
     }
     guard isUnlocked, sessionGeneration == vaultSessionGeneration else { throw CancellationError() }
     let local: VaultBackupInventory
-    switch await persistence.backupSnapshot() {
+    switch await persistence.backupSnapshot(includeBrokerCredentials: false) {
     case .success(let snapshot): local = snapshot.inventory
     case .failure: throw BackupRestoreFailure.unreadableProjects
     }
     let keyStore = backupKeys
     let backupKeys = opened.contents.keys
-    let comparison = await BlockingWork.run { () -> (review: BackupKeyStore.Review, present: BackupKeyStore.Present)? in
+    let openedContents = opened.contents
+    let comparisonAndPlan = await BlockingWork.run { () -> (review: BackupKeyStore.Review, present: BackupKeyStore.Present, plan: BackupRestorePlan)? in
       guard let present = try? keyStore.presentKeys() else { return nil }
-      if backupKeys.isEmpty { return (BackupKeyStore.Review(), present) }
-      return (try? keyStore.review(backupKeys)).map { ($0, present) }
+      let review: BackupKeyStore.Review? = backupKeys.isEmpty ? BackupKeyStore.Review() : (try? keyStore.review(backupKeys))
+      guard let review else { return nil }
+      let plan = BackupRestorePlan.make(openedContents, local: local)
+      return (review, present, plan)
     }
-    guard let (keyReview, present) = comparison else { throw BackupRestoreFailure.unreadableKeys }
+    guard let (keyReview, present, plan) = comparisonAndPlan else { throw BackupRestoreFailure.unreadableKeys }
     guard isUnlocked, sessionGeneration == vaultSessionGeneration else { throw CancellationError() }
     return BackupRestoreReview(
       fileName: opened.file.name,
       fileBytes: opened.file.data.count,
       fileModified: opened.file.modified,
-      plan: BackupRestorePlan.make(opened.contents, local: local),
+      plan: plan,
       keys: keyReview,
       coverage: BackupKeyStore.Coverage(present: present, review: keyReview, backup: backupKeys),
       coverageAddingKeys: BackupKeyStore.Coverage(present: present.adding(backupKeys), review: keyReview, backup: backupKeys),
@@ -6375,7 +6389,8 @@ final class VaultStore {
         let protectedRestore = VaultProtectedRestorePayload(
           protection: review.plan.contents.app?.protection[id],
           brokerBindings: review.plan.contents.app?.brokerBindings[id],
-          brokerCredentials: review.plan.contents.keys.brokerCredentials.filter { $0.vaultId == id }
+          brokerCredentials: review.plan.contents.keys.brokerCredentials.filter { $0.vaultId == id },
+          backupRawEnvironments: project.backup.environments
         )
         switch await persistence.restoreProject(.merge(vaultId: id, expected: local, merged: merged), protectedRestore: protectedRestore) {
         case .written:
@@ -6969,6 +6984,19 @@ final class VaultStore {
     case replace
   }
 
+  private func refuseSyncIfBrokered(_ project: VaultProject) async -> Bool {
+    switch await persistence.hasBrokeredBindings(vaultId: project.id) {
+    case .success(false):
+      return false
+    case .success(true):
+      error = "Cloud sync isn’t supported on \(project.name.escapingDirectionControls) while it uses brokered credentials."
+      return true
+    case .failure:
+      error = "Cloud sync is blocked on \(project.name.escapingDirectionControls) because its brokered credential state couldn’t be verified."
+      return true
+    }
+  }
+
   private func pushPersonal(_ mode: PersonalPushMode, target: VaultSyncTarget? = nil) async {
     let write = writes.begin()
     defer { writes.end(write) }
@@ -6982,10 +7010,7 @@ final class VaultStore {
     } else {
       guard !refuseSyncIfPaused(project) else { return }
     }
-    if case .success(true) = await persistence.hasBrokeredBindings(vaultId: project.id) {
-      error = "Cloud sync isn’t supported on \(project.name.escapingDirectionControls) while it uses brokered credentials."
-      return
-    }
+    guard !(await refuseSyncIfBrokered(project)) else { return }
     syncOperationGeneration &+= 1
     let operationGeneration = syncOperationGeneration
     let sessionGeneration = vaultSessionGeneration
@@ -7327,6 +7352,7 @@ final class VaultStore {
       return false
     }
     guard !refuseSyncIfPaused(project) else { return false }
+    guard !(await refuseSyncIfBrokered(project)) else { return false }
     syncOperationGeneration &+= 1
     let operationGeneration = syncOperationGeneration
     let sessionGeneration = vaultSessionGeneration
@@ -7590,10 +7616,7 @@ final class VaultStore {
       return .failed
     }
     guard !refuseSyncIfPaused(project) else { return .failed }
-    if case .success(true) = await persistence.hasBrokeredBindings(vaultId: project.id) {
-      error = "Cloud sync isn’t supported on \(project.name.escapingDirectionControls) while it uses brokered credentials."
-      return .failed
-    }
+    guard !(await refuseSyncIfBrokered(project)) else { return .failed }
     syncOperationGeneration &+= 1
     let operationGeneration = syncOperationGeneration
     let environment = appEnvironment
@@ -8584,6 +8607,7 @@ final class VaultStore {
       return
     }
     guard !refuseSyncIfPaused(project) else { return }
+    guard !(await refuseSyncIfBrokered(project)) else { return }
     syncOperationGeneration &+= 1
     let operationGeneration = syncOperationGeneration
     let sessionGeneration = vaultSessionGeneration

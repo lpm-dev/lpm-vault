@@ -338,7 +338,7 @@ actor VaultPersistenceCoordinator {
 		service.storedVaultIdsResult()
 	}
 
-	func backupSnapshot() -> Result<VaultBackupSnapshot, KeychainError> {
+	func backupSnapshot(includeBrokerCredentials: Bool = true) -> Result<VaultBackupSnapshot, KeychainError> {
 		service.withKeychainTransaction {
 			guard !Task.isCancelled else { return .failure(.accessDenied) }
 			let inventory: VaultBackupInventory
@@ -352,9 +352,13 @@ actor VaultPersistenceCoordinator {
 			case .failure(let error): return .failure(error)
 			}
 			let brokerCredentials: [BackupKeys.BrokerCredential]
-			switch service.backupBrokerCredentialsResult(vaultIds: inventory.projects.map(\.vaultId)) {
-			case .success(let value): brokerCredentials = value
-			case .failure(let error): return .failure(error)
+			if includeBrokerCredentials {
+				switch service.backupBrokerCredentialsResult(vaultIds: inventory.projects.map(\.vaultId)) {
+				case .success(let value): brokerCredentials = value
+				case .failure(let error): return .failure(error)
+				}
+			} else {
+				brokerCredentials = []
 			}
 			switch loadOrgAssociationsResult() {
 			case .success(let associations):
@@ -389,24 +393,38 @@ actor VaultPersistenceCoordinator {
 	) -> VaultRestoreWriteResult {
 		guard !Task.isCancelled else { return .failure(.accessDenied) }
 		let vaultId: String
-		let incomingEnvironments: [String: [String: String]]
+		let finalEnvironments: [String: [String: String]]
 		let isNewProject: Bool
 		switch action {
 		case .create(let project, _):
 			vaultId = project.id
-			incomingEnvironments = project.environments
+			finalEnvironments = project.environments
 			isNewProject = true
 		case .merge(let id, _, let merged):
 			vaultId = id
-			incomingEnvironments = merged
+			finalEnvironments = merged
 			isNewProject = false
 		}
 		let payload = protectedRestore ?? VaultProtectedRestorePayload(protection: nil, brokerBindings: nil, brokerCredentials: [])
+		let backupRawEnvironments = payload.backupRawEnvironments ?? finalEnvironments
 		return service.restoreProtectedProjectResult(
 			vaultId: vaultId,
-			incomingRawEnvironments: incomingEnvironments,
+			backupRawEnvironments: backupRawEnvironments,
+			finalRawEnvironments: finalEnvironments,
 			payload: payload,
-			isNewProject: isNewProject
+			isNewProject: isNewProject,
+			preflightValues: {
+				switch action {
+				case .create(let project, _):
+					return service.preflightCreateRestoredProjectResult(project)
+				case .merge(let vaultId, let expected, let merged):
+					return service.preflightMergeRestoredProjectResult(
+						vaultId: vaultId,
+						expected: expected,
+						merged: merged
+					)
+				}
+			}
 		) {
 			switch action {
 			case .create(let project, let listed):
@@ -1127,6 +1145,17 @@ actor VaultPersistenceCoordinator {
 		binding: SyncPrincipalBinding,
 		source: VaultHistorySource
 	) -> PullPersistenceResult {
+		switch service.hasBrokeredBindingsResult(vaultId: baseline.id) {
+		case .success(false):
+			break
+		case .success(true):
+			return .failure(.brokered(
+				code: "brokered.cloud_sync_incompatible_with_brokered",
+				message: "Cloud sync isn’t supported while this project uses brokered credentials."
+			))
+		case .failure(let error):
+			return .failure(error)
+		}
 		let durableProject: VaultProject
 		switch service.getProjectResult(vaultId: baseline.id) {
 		case .success(let stored?): durableProject = stored
@@ -1747,11 +1776,7 @@ actor VaultPersistenceCoordinator {
 	}
 
 	nonisolated private func syncMetadataAccount(vaultId: String) -> String {
-		let encoded = Data(vaultId.utf8).base64EncodedString()
-			.replacingOccurrences(of: "+", with: "-")
-			.replacingOccurrences(of: "/", with: "_")
-			.replacingOccurrences(of: "=", with: "")
-		return Self.syncMetadataRecordPrefix + encoded
+		VaultKeychainRecordContract.syncMetadataAccount(vaultId: vaultId)
 	}
 
 	private func loadSyncMetadataResult(

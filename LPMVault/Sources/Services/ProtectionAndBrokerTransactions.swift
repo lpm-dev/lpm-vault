@@ -37,9 +37,45 @@ struct VaultProtectedRestorePayload: Sendable {
 	let protection: ProtectionRecord?
 	let brokerBindings: ProjectBindingsRecord?
 	let brokerCredentials: [BackupKeys.BrokerCredential]
+	var backupRawEnvironments: [String: [String: String]]? = nil
 }
 
 extension SharedKeychainStore {
+	private static let pendingConversionAccountPrefix = "__lpm_pending_conversion_v1__:"
+	private static let maxPairingAllowanceSeconds: UInt64 = 600
+
+	private struct PendingConversionJournal: Codable {
+		let vaultId: String
+		let generation: UInt64
+		let activeBindingsBase64: String
+		let priorBindingsBase64: String?
+		let priorCredentialsBase64: String?
+		let priorCredentialsRequireApproval: Bool
+		let keysToRemoveByEnv: [String: [String]]
+		let purgeValuesBase64: [String]
+		let purgeTokensBase64: [String]
+		let homePath: String
+	}
+
+	private struct SyncMetadataEnvelope: Decodable {
+		let schemaVersion: Int
+		let vaultId: String
+		let metadata: SyncMetadata
+	}
+
+	/// Reads whether `vaultId` has an active cloud-sync binding using the
+	/// production Base64URL sync-metadata account, failing closed if a stored
+	/// metadata record cannot be decoded.
+	func hasCloudSyncUnlocked(vaultId: String) throws -> Bool {
+		let account = VaultKeychainRecordContract.syncMetadataAccount(vaultId: vaultId)
+		guard let data = try readUnlocked(account: account) else { return false }
+		guard let decoded = try? JSONDecoder().decode(SyncMetadataEnvelope.self, from: data),
+			decoded.schemaVersion == VaultKeychainRecordContract.syncMetadataSchemaVersion,
+			decoded.vaultId == vaultId
+		else { return true }
+		return decoded.metadata.binding != nil
+	}
+
 	/// Reads a project's shared-group `protection` record if present.
 	func readSharedProtectionUnlocked(vaultId: String) throws -> ProtectionRecord? {
 		let account = try engine { try CompanionEngine.recordAccount(kind: ProtectionMarkerPlanner.protectionKind, vaultId: vaultId) }
@@ -51,10 +87,84 @@ extension SharedKeychainStore {
 		}
 	}
 
+	/// Returns the authoritative protection record for `vaultId`, preferring the
+	/// broker-group copy (or whichever copy is stricter/newer when both exist).
+	func effectiveProtectionUnlocked(vaultId: String) throws -> ProtectionRecord? {
+		let brokerProtection = try brokerStore?.readProtection(vaultId: vaultId)
+		let sharedProtection = try readSharedProtectionUnlocked(vaultId: vaultId)
+		switch (brokerProtection, sharedProtection) {
+		case let (broker?, shared?):
+			return broker.isStricterOrNewer(than: shared) ? broker : shared
+		case let (broker?, nil):
+			return broker
+		case let (nil, shared?):
+			return shared
+		case (nil, nil):
+			return nil
+		}
+	}
+
 	/// Reads a project's shared-group `brokered` mirror if present.
 	func readSharedBrokeredMirrorUnlocked(vaultId: String) throws -> Data? {
 		let account = try engine { try CompanionEngine.recordAccount(kind: ProtectionMarkerPlanner.brokeredKind, vaultId: vaultId) }
 		return try readUnlocked(account: account)
+	}
+
+	/// Validates that an ordinary raw values write does not shadow any active
+	/// brokered credential key or violate broker invariants.
+	func validateRawWriteAgainstBrokerUnlocked(
+		vaultId: String,
+		environments: [String: [String: String]]
+	) throws {
+		let marker = try markerUnlocked(vaultId)
+		let markerHasBrokered = Self.markerContainsFeature(marker, named: ProtectionMarkerPlanner.brokeredFeatureName)
+		let bindings = try brokerStore?.readBindings(vaultId: vaultId)
+		guard markerHasBrokered || (bindings?.record.bindings.isEmpty == false) else { return }
+
+		let rawKeys = environments.compactMapValues { map in map.isEmpty ? nil : map.keys.sorted() }
+		guard let bindings else {
+			if let mirrorBytes = try readSharedBrokeredMirrorUnlocked(vaultId: vaultId),
+				let mirror = try? JSONDecoder().decode(BrokeredMirror.self, from: mirrorBytes)
+			{
+				for (env, entries) in mirror.environments {
+					for key in entries.keys where rawKeys[env]?.contains(key) == true {
+						throw KeychainStoreError.brokered(
+							code: "brokered.raw_value_shadows_brokered_key",
+							message: "Key \(key) in \(env) is managed as a brokered credential and cannot store a raw value."
+						)
+					}
+				}
+			}
+			throw KeychainStoreError.brokered(
+				code: "brokered.invalid_bindings",
+				message: "Brokered credentials are active for this project, but its bindings could not be verified."
+			)
+		}
+
+		let mirror = try readSharedBrokeredMirrorUnlocked(vaultId: vaultId)
+		let overridesAccount = try engine { try CompanionEngine.recordAccount(kind: "overrides", vaultId: vaultId) }
+		let overrideKeys = try currentOverrideKeysUnlocked(
+			vaultId: vaultId,
+			marker: marker,
+			record: try readUnlocked(account: overridesAccount)
+		)
+		let protectionData = try effectiveProtectionUnlocked(vaultId: vaultId).map { record in
+			try brokeredCall { try record.encoded() }
+		}
+		_ = try brokeredCall {
+			try BrokeredEngine.validateBindings(
+				vaultId: vaultId,
+				bindings: bindings.raw,
+				existingMirror: mirror,
+				invariants: .init(
+					valuesItemExists: true,
+					rawKeys: rawKeys,
+					overrideKeys: overrideKeys,
+					protection: protectionData,
+					hasCloudSync: false
+				)
+			)
+		}
 	}
 
 	/// Enables or updates secret hiding (`protected` v1 + `protection` record)
@@ -72,10 +182,25 @@ extension SharedKeychainStore {
 				throw KeychainStoreError.status(operation: "verify values item for protection", code: errSecItemNotFound)
 			}
 			let currentMarker = try markerUnlocked(vaultId)
-			let currentShared = try? readSharedProtectionUnlocked(vaultId: vaultId)
-			let currentBroker = try brokerStore?.readProtection(vaultId: vaultId)
+			let currentShared: ProtectionRecord?
+			do {
+				currentShared = try readSharedProtectionUnlocked(vaultId: vaultId)
+			} catch KeychainStoreError.brokered {
+				// Allow replacing a malformed shared protection copy with a valid newer record.
+				currentShared = nil
+			}
+			let currentBroker: ProtectionRecord?
+			do {
+				currentBroker = try brokerStore?.readProtection(vaultId: vaultId)
+			} catch is BrokeredEngine.Failure {
+				// Allow repairing a malformed broker protection copy with a valid replacement.
+				currentBroker = nil
+			}
+
+			let resumingBrokerWrite = currentBroker == record
+				&& (currentShared == nil || currentShared != record)
 			let maxExistingGeneration = max(currentShared?.generation ?? 0, currentBroker?.generation ?? 0)
-			if maxExistingGeneration > 0, record.generation <= maxExistingGeneration {
+			if !resumingBrokerWrite, maxExistingGeneration > 0, record.generation <= maxExistingGeneration {
 				throw KeychainStoreError.brokered(
 					code: "protection.generation_not_monotonic",
 					message: "Protection record generation \(record.generation) must exceed current generation \(maxExistingGeneration)."
@@ -94,14 +219,16 @@ extension SharedKeychainStore {
 				throw KeychainStoreError.brokered(code: error.code, message: error.message)
 			}
 
-			try brokerStore?.writeProtection(record)
+			if !resumingBrokerWrite {
+				try brokerStore?.writeProtection(record)
+			}
 			for step in steps {
 				let mutations: [VaultKeychainMutation] =
 					step.writes.map { .write(account: $0.account, data: $0.data) }
 					+ step.deletes.map { .delete(account: $0) }
 				try applyVaultTransaction(mutations, history: nil)
 			}
-			Self.removeLegacyVaultFile(vaultId: vaultId, home: home)
+			try Self.removeLegacyVaultFileStrict(vaultId: vaultId, home: home)
 			return record
 		}
 	}
@@ -113,6 +240,7 @@ extension SharedKeychainStore {
 	func disableProtection(vaultId: String) throws {
 		try VaultKeychainTransactionLock.withLock {
 			try ensureRecoveredUnlocked()
+			try resumePendingConversionIfNeededUnlocked(vaultId: vaultId)
 			if let bindings = try brokerStore?.readBindings(vaultId: vaultId), !bindings.record.bindings.isEmpty {
 				throw KeychainStoreError.brokered(
 					code: "protection.brokered_still_active",
@@ -122,6 +250,12 @@ extension SharedKeychainStore {
 			guard let currentMarker = try markerUnlocked(vaultId) else {
 				_ = try brokerStore?.deleteProtection(vaultId: vaultId)
 				return
+			}
+			if Self.markerContainsFeature(currentMarker, named: ProtectionMarkerPlanner.brokeredFeatureName) {
+				throw KeychainStoreError.brokered(
+					code: "protection.brokered_still_active",
+					message: "Disable brokered credentials before turning secret protection off."
+				)
 			}
 			let inventory = try projectNamesUnlocked(vaultId)
 			let (removingMarker, resumePlan): (Data, CompanionEngine.Plan)
@@ -141,34 +275,12 @@ extension SharedKeychainStore {
 		}
 	}
 
-	/// Executes the 8-step crash-safe Level-3 conversion & purge sequence:
-	/// 1. `ensureRecovered` + refuse while cloud sync is active.
-	/// 2. Stage disabled bindings + credentials (with verified CLI approval) in broker group.
-	/// 3. Shared-group journaled transaction: `brokered` marker & mirror, remove converted keys/aliases from values, purge personal overrides.
-	/// 4. Activate staged generation in broker group.
-	/// 5. Remove converted secret values from local history by rotating history key and rewriting parts.
-	/// 6. Delete legacy vault file copies (`~/.lpm/vaults/{id}.enc`).
-	/// 7. Rotate Mac-level `__lpm_cache_hmac__` so old hidden-value fingerprints cannot replay.
-	/// 8. Verify zero staged bindings, zero raw converted keys, zero override matches, and valid mirror invariants.
+	/// Executes the crash-safe Level-3 conversion & purge sequence inside a
+	/// single unbroken lock scope with a durable broker-group recovery journal.
 	func convertToBrokered(
-		_ request: VaultBrokerConversionRequest,
-		hasCloudSync: Bool
+		_ request: VaultBrokerConversionRequest
 	) throws -> VaultBrokerConversionResult {
-		struct StageOneOutput {
-			let activeRecord: ProjectBindingsRecord
-			let mirrorBytes: Data
-			let protectionData: Data
-			let keysToRemoveByEnv: [String: Set<String>]
-			let removedRawKeys: [String: [String]]
-			let purgedOverrideKeys: [OverridesEngine.PurgedKey]
-			let secretStringsForHistoryPurge: Set<String>
-		}
-
-		// Scope 1 (Steps 1–4): stage disabled broker items, commit shared-group
-		// marker + mirror + raw-value removal + override purge, activate broker
-		// generation. Exiting this outermost lock scope flushes the `.deleteKey`
-		// history entry so Scope 2 can scrub every historical occurrence cleanly.
-		let stageOne: StageOneOutput = try VaultKeychainTransactionLock.withLock {
+		try VaultKeychainTransactionLock.withLock {
 			try ensureRecoveredUnlocked()
 			guard let brokerStore else {
 				throw KeychainStoreError.status(operation: "access broker Keychain group", code: errSecUnimplemented)
@@ -177,7 +289,8 @@ extension SharedKeychainStore {
 			guard EnvValidation.isSafeVaultId(vaultId) else {
 				throw KeychainStoreError.status(operation: "validate vault ID", code: errSecParam)
 			}
-			guard !hasCloudSync else {
+			try resumePendingConversionIfNeededUnlocked(vaultId: vaultId)
+			guard try !hasCloudSyncUnlocked(vaultId: vaultId) else {
 				throw KeychainStoreError.brokered(
 					code: "brokered.cloud_sync_incompatible_with_brokered",
 					message: "Turn off cloud sync before converting secrets to brokered credentials."
@@ -190,7 +303,7 @@ extension SharedKeychainStore {
 				)
 			}
 			guard let currentMarker = try markerUnlocked(vaultId),
-				let currentProtection = try readSharedProtectionUnlocked(vaultId: vaultId)
+				let currentProtection = try effectiveProtectionUnlocked(vaultId: vaultId)
 			else {
 				throw KeychainStoreError.brokered(
 					code: "brokered.protection_required",
@@ -206,13 +319,21 @@ extension SharedKeychainStore {
 			let currentValues = try decodeRawEnvironments(rawValuesData)
 			let verifiedAccess = try verifiedValuesAccessUnlocked(vaultId: vaultId)
 
+			let bindingsAccount = try brokeredCall { try BrokeredEngine.bindingsAccount(vaultId: vaultId) }
+			let credsAccount = try brokeredCall { try BrokeredEngine.credentialsAccount(vaultId: vaultId) }
+			let priorBindingsRaw = try brokerStore.backend.read(account: bindingsAccount)
+			let priorCredentials = try brokerStore.readCredentials(vaultId: vaultId)
+			let priorCredentialsAccess = (try? brokerStore.backend.cliAccess(account: credsAccount)) ?? verifiedAccess
+
 			let existingBindings = try brokerStore.readBindings(vaultId: vaultId)?.record
 			let nextGeneration = (existingBindings?.generation ?? 0) + 1
-			var mergedActiveBindings = existingBindings?.bindings ?? []
-			var mergedStagedBindings = existingBindings?.bindings ?? []
 			let incomingIds = Set(request.bindings.map(\.id))
-			mergedActiveBindings.removeAll { incomingIds.contains($0.id) }
-			mergedStagedBindings.removeAll { incomingIds.contains($0.id) }
+			// Drop any leftover `.disabled` bindings from an earlier interrupted stage.
+			var mergedActiveBindings = (existingBindings?.bindings ?? []).filter {
+				$0.state != .disabled && !incomingIds.contains($0.id)
+			}
+			var mergedStagedBindings = mergedActiveBindings
+			let retainedExistingIds = Set(mergedActiveBindings.map(\.id))
 			for var binding in request.bindings {
 				binding.generation = nextGeneration
 				var staged = binding
@@ -239,9 +360,9 @@ extension SharedKeychainStore {
 			let activeBindingsData = try brokeredCall { try activeRecord.encoded() }
 
 			var credentialEntries: [BrokeredEngine.CredentialEntry] = []
-			if let existingCreds = try brokerStore.readCredentials(vaultId: vaultId) {
-				let extracted = try brokeredCall { try BrokeredEngine.extractBase64Credentials(from: existingCreds) }
-				for entry in extracted where !incomingIds.contains(entry.bindingId) {
+			if let priorCredentials {
+				let extracted = try brokeredCall { try BrokeredEngine.extractBase64Credentials(from: priorCredentials) }
+				for entry in extracted where retainedExistingIds.contains(entry.bindingId) {
 					let rawSecret = try brokeredCall { try BrokeredEngine.decodeBase64Secret(entry.base64) }
 					credentialEntries.append(.init(bindingId: entry.bindingId, secret: rawSecret))
 				}
@@ -265,14 +386,16 @@ extension SharedKeychainStore {
 
 			var updatedValues = currentValues
 			var removedRawKeys: [String: [String]] = [:]
-			var secretStringsForHistoryPurge = Set<String>()
+			var removedOldValues: [SecretBytes] = []
 			for (env, keys) in keysToRemoveByEnv {
 				guard var envMap = updatedValues[env] else { continue }
 				var removed: [String] = []
 				for key in keys.sorted() {
 					if let oldValue = envMap.removeValue(forKey: key) {
 						removed.append(key)
-						if !oldValue.isEmpty { secretStringsForHistoryPurge.insert(oldValue) }
+						if !oldValue.isEmpty {
+							removedOldValues.append(Self.secretBytes(from: oldValue))
+						}
 					}
 				}
 				if !removed.isEmpty { removedRawKeys[env] = removed }
@@ -281,16 +404,9 @@ extension SharedKeychainStore {
 
 			let overridesAccount = try engine { try CompanionEngine.recordAccount(kind: "overrides", vaultId: vaultId) }
 			let existingOverrides = try readUnlocked(account: overridesAccount)
-			var purgeKeys = Set<String>()
-			var purgeEnvs = Set<String>()
-			for (env, keys) in keysToRemoveByEnv {
-				purgeEnvs.insert(env)
-				purgeKeys.formUnion(keys)
-			}
-			let allPurgeValues: [SecretBytes] = request.purgeValues + request.secrets.map(\.secret)
+			let allPurgeValues: [SecretBytes] = request.purgeValues + removedOldValues + request.secrets.map(\.secret)
+			let allPurgeTokens: [SecretBytes] = request.purgeTokens
 
-			// Pre-plan broker marker+mirror enable first so we can plan override
-			// purge against the post-broker-enable marker without clobbering `brokered`.
 			let initialValidation = try brokeredCall {
 				try BrokeredEngine.validateBindings(vaultId: vaultId, bindings: activeBindingsData)
 			}
@@ -306,10 +422,9 @@ extension SharedKeychainStore {
 				vaultId: vaultId,
 				marker: postBrokerMarker,
 				record: existingOverrides,
-				environments: purgeEnvs.sorted(),
-				keys: purgeKeys.sorted(),
+				keysByEnvironment: keysToRemoveByEnv,
 				values: allPurgeValues,
-				tokens: request.purgeTokens
+				tokens: allPurgeTokens
 			)
 
 			let postPurgeOverrideKeys = try remainingOverrideKeysUnlocked(
@@ -352,13 +467,6 @@ extension SharedKeychainStore {
 				)
 			}
 
-			// Step 2: Stage disabled bindings + credentials in broker group.
-			_ = try brokerStore.writeBindings(stagedRecord)
-			try brokerStore.writeCredentials(vaultId: vaultId, record: encodedCredentials, access: verifiedAccess)
-
-			// Step 3: Shared-group journaled transaction(s) — first add `brokered`
-			// marker & mirror, then remove converted raw keys & purge personal
-			// overrides in one journaled transaction (preserving `brokered` in the marker).
 			let updatedValuesData = try encodeRawEnvironments(updatedValues)
 			let overrideMutations: [VaultKeychainMutation] = switch overridePlan {
 			case .planned(let writes, let deletes, _):
@@ -373,105 +481,74 @@ extension SharedKeychainStore {
 			case .unchanged, .needsNames: []
 			}
 
-			for tx in brokerTxns {
-				let mutations: [VaultKeychainMutation] =
-					tx.writes.map { .write(account: $0.account, data: $0.bytes) }
-					+ tx.deletes.map { .delete(account: $0) }
-				try applyVaultTransaction(mutations, history: nil)
-			}
-			var cleanupMutations: [VaultKeychainMutation] = []
-			if !removedRawKeys.isEmpty {
-				cleanupMutations.append(.write(account: vaultId, data: updatedValuesData))
-			}
-			cleanupMutations.append(contentsOf: overrideMutations)
-			if !cleanupMutations.isEmpty {
-				try applyVaultTransaction(
-					cleanupMutations,
-					history: !removedRawKeys.isEmpty ? VaultHistorySource(.delete) : nil
-				)
-			}
-
-			// Step 4: Activate generation in broker group.
-			_ = try brokerStore.writeBindings(activeRecord)
-
-			return StageOneOutput(
-				activeRecord: activeRecord,
-				mirrorBytes: validated.mirrorBytes,
-				protectionData: protectionData,
-				keysToRemoveByEnv: keysToRemoveByEnv,
-				removedRawKeys: removedRawKeys,
-				purgedOverrideKeys: purgedOverrideKeys,
-				secretStringsForHistoryPurge: secretStringsForHistoryPurge
+			let pendingAccount = Self.pendingConversionAccount(vaultId: vaultId)
+			let journal = PendingConversionJournal(
+				vaultId: vaultId,
+				generation: nextGeneration,
+				activeBindingsBase64: activeBindingsData.base64EncodedString(),
+				priorBindingsBase64: priorBindingsRaw?.base64EncodedString(),
+				priorCredentialsBase64: priorCredentials?.withUnsafeBytes { Data($0).base64EncodedString() },
+				priorCredentialsRequireApproval: priorCredentialsAccess == .requireApproval,
+				keysToRemoveByEnv: keysToRemoveByEnv.mapValues { $0.sorted() },
+				purgeValuesBase64: allPurgeValues.map { $0.withUnsafeBytes { Data($0).base64EncodedString() } },
+				purgeTokensBase64: allPurgeTokens.map { $0.withUnsafeBytes { Data($0).base64EncodedString() } },
+				homePath: request.home.url.path
 			)
-		}
+			let journalData = try JSONEncoder().encode(journal)
 
-		// Scope 2 (Steps 5–8): scrub all converted values from local history
-		// (rotating the history key and rewriting parts), remove legacy files,
-		// rotate `__lpm_cache_hmac__`, and verify all post-conditions.
-		return try VaultKeychainTransactionLock.withLock {
-			try ensureRecoveredUnlocked()
-			guard let brokerStore else {
-				throw KeychainStoreError.status(operation: "access broker Keychain group", code: errSecUnimplemented)
+			try brokerStore.writeValidatedBindings(raw: stagedBindingsData, vaultId: vaultId)
+			do {
+				try brokerStore.writeCredentials(vaultId: vaultId, record: encodedCredentials, access: verifiedAccess)
+				try brokerStore.backend.write(account: pendingAccount, data: journalData, access: verifiedAccess)
+				try commitBrokerEnableAndCleanupUnlocked(
+					vaultId: vaultId,
+					brokerTxns: brokerTxns,
+					updatedValuesData: removedRawKeys.isEmpty ? nil : updatedValuesData,
+					overrideMutations: overrideMutations
+				)
+			} catch {
+				rollbackBrokerStageUnlocked(
+					brokerStore: brokerStore,
+					vaultId: vaultId,
+					priorBindingsRaw: priorBindingsRaw,
+					priorCredentials: priorCredentials,
+					priorCredentialsAccess: priorCredentialsAccess,
+					pendingAccount: pendingAccount
+				)
+				throw error
 			}
-			let vaultId = request.vaultId
-			let overridesAccount = try engine { try CompanionEngine.recordAccount(kind: "overrides", vaultId: vaultId) }
 
-			// Step 5: Remove converted secret values from local history by rotating history key and rewriting.
+			try brokerStore.writeValidatedBindings(raw: activeBindingsData, vaultId: vaultId)
+
 			let historyPurged = try purgeConvertedValuesFromHistoryUnlocked(
 				vaultId: vaultId,
-				convertedKeysByEnv: stageOne.keysToRemoveByEnv,
-				secretValues: stageOne.secretStringsForHistoryPurge
+				convertedKeysByEnv: keysToRemoveByEnv,
+				purgeValues: allPurgeValues,
+				purgeTokens: allPurgeTokens
 			)
-
-			// Step 6: Remove legacy file copies.
-			Self.removeLegacyVaultFile(vaultId: vaultId, home: request.home)
-
-			// Step 7: Rotate Mac-level cache HMAC so old fingerprints cannot replay.
+			try Self.removeLegacyVaultFileStrict(vaultId: vaultId, home: request.home)
 			try rotateCacheHmacUnlocked()
 
-			// Step 8: Post-condition verification.
-			guard let verifiedBindings = try brokerStore.readBindings(vaultId: vaultId) else {
-				throw KeychainStoreError.integrityValidationFailed
-			}
-			guard !verifiedBindings.record.bindings.contains(where: { $0.state == .disabled }) else {
-				throw KeychainStoreError.integrityValidationFailed
-			}
-			guard let verifiedRawData = try readUnlocked(account: vaultId) else {
-				throw KeychainStoreError.integrityValidationFailed
-			}
-			let verifiedRaw = try decodeRawEnvironments(verifiedRawData)
-			let verifiedRawKeys = verifiedRaw.compactMapValues { map in map.isEmpty ? nil : map.keys.sorted() }
-			let verifiedOverrides = try readUnlocked(account: overridesAccount)
-			let verifiedOverrideKeys = try currentOverrideKeysUnlocked(
+			try verifyConversionPostConditionsUnlocked(
 				vaultId: vaultId,
-				marker: try markerUnlocked(vaultId),
-				record: verifiedOverrides
+				brokerStore: brokerStore,
+				convertedKeysByEnv: keysToRemoveByEnv,
+				purgeValues: allPurgeValues,
+				purgeTokens: allPurgeTokens,
+				home: request.home
 			)
-			let verifiedMirror = try readSharedBrokeredMirrorUnlocked(vaultId: vaultId)
-			_ = try brokeredCall {
-				try BrokeredEngine.validateBindings(
-					vaultId: vaultId,
-					bindings: verifiedBindings.raw,
-					existingMirror: verifiedMirror,
-					invariants: .init(
-						valuesItemExists: true,
-						rawKeys: verifiedRawKeys,
-						overrideKeys: verifiedOverrideKeys,
-						protection: stageOne.protectionData,
-						hasCloudSync: false
-					)
-				)
-			}
+
+			_ = try brokerStore.backend.delete(account: pendingAccount)
 
 			let decodedMirror: BrokeredMirror
-			do { decodedMirror = try JSONDecoder().decode(BrokeredMirror.self, from: stageOne.mirrorBytes) } catch {
+			do { decodedMirror = try JSONDecoder().decode(BrokeredMirror.self, from: validated.mirrorBytes) } catch {
 				throw KeychainStoreError.integrityValidationFailed
 			}
 			return VaultBrokerConversionResult(
-				bindings: stageOne.activeRecord,
+				bindings: activeRecord,
 				mirror: decodedMirror,
-				removedRawKeys: stageOne.removedRawKeys,
-				purgedOverrideKeys: stageOne.purgedOverrideKeys,
+				removedRawKeys: removedRawKeys,
+				purgedOverrideKeys: purgedOverrideKeys,
 				historyEntriesPurged: historyPurged,
 				cacheHmacRotated: true
 			)
@@ -483,6 +560,7 @@ extension SharedKeychainStore {
 	func removeBrokeredBinding(vaultId: String, bindingId: String) throws {
 		try VaultKeychainTransactionLock.withLock {
 			try ensureRecoveredUnlocked()
+			try resumePendingConversionIfNeededUnlocked(vaultId: vaultId)
 			guard let brokerStore else {
 				throw KeychainStoreError.status(operation: "access broker Keychain group", code: errSecUnimplemented)
 			}
@@ -494,12 +572,15 @@ extension SharedKeychainStore {
 			updated.generation += 1
 
 			guard let currentMarker = try markerUnlocked(vaultId) else {
+				guard updated.bindings.isEmpty else {
+					throw KeychainStoreError.integrityValidationFailed
+				}
 				_ = try brokerStore.deleteBindings(vaultId: vaultId)
 				_ = try brokerStore.deleteCredentials(vaultId: vaultId)
 				return
 			}
 
-			if updated.bindings.isEmpty || !updated.hasExposedBindings {
+			if updated.bindings.isEmpty {
 				let txns = try brokeredCall {
 					try BrokeredEngine.planDisable(
 						vaultId: vaultId,
@@ -540,7 +621,7 @@ extension SharedKeychainStore {
 				)
 			}
 			let access = try verifiedValuesAccessUnlocked(vaultId: vaultId)
-			_ = try brokerStore.writeBindings(updated)
+			try brokerStore.writeValidatedBindings(raw: updatedBindingsData, vaultId: vaultId)
 			try brokerStore.writeCredentials(vaultId: vaultId, record: encodedCreds, access: access)
 			let txns = try brokeredCall {
 				try BrokeredEngine.planEnable(vaultId: vaultId, marker: currentMarker, mirror: validated.mirrorBytes)
@@ -555,43 +636,101 @@ extension SharedKeychainStore {
 	}
 
 	/// Executes the mandatory four-stage backup restore order enforced by
-	/// `lpm_env_backup_plan_restore`:
-	/// 1. `protectionAndMarker`: write active `protected` marker first, then `protection` record (shared + broker).
-	/// 2. `stageDisabledBrokerItems`: write disabled bindings + credentials in broker group.
-	/// 3. `writeValues`: create or merge values item (`writeValues` closure).
-	/// 4. `activateBrokerItems`: enable shared `brokered` marker/mirror and activate bindings in broker group.
+	/// `lpm_env_backup_plan_restore` with full preflight, invariant validation,
+	/// local-binding preservation, stricter-policy merging, and rollback.
 	func executeFourStageProtectedRestore(
 		vaultId: String,
-		incomingRawEnvironments: [String: [String: String]],
+		backupRawEnvironments: [String: [String: String]],
+		finalRawEnvironments: [String: [String: String]],
 		payload: VaultProtectedRestorePayload,
 		isNewProject: Bool,
+		preflightValues: () throws -> VaultRestoreWriteResult?,
 		writeValues: () throws -> VaultRestoreWriteResult
 	) throws -> VaultRestoreWriteResult {
 		try VaultKeychainTransactionLock.withLock {
 			try ensureRecoveredUnlocked()
+			try resumePendingConversionIfNeededUnlocked(vaultId: vaultId)
 			let listing = try listingUnlocked()
 			let existsLocally = listing[vaultId] != nil
-			let localProtection = try? readSharedProtectionUnlocked(vaultId: vaultId)
-			let brokerProtection = try? brokerStore?.readProtection(vaultId: vaultId)
-			let effectiveLocalProtection = localProtection ?? brokerProtection
-			let localMarker = try markerUnlocked(vaultId)
-			let localMarkerHasProtected: Bool = {
-				guard let localMarker,
-					let parsed = try? LPMConfigJSON(parsing: localMarker, rejectDuplicateKeys: true),
-					case .object(let features)? = parsed["features"]
-				else { return false }
-				return features.contains { $0.key == ProtectionMarkerPlanner.featureName }
-			}()
-			let localBindings = try? brokerStore?.readBindings(vaultId: vaultId)?.record
-			let localStateUnknown = (localMarkerHasProtected && effectiveLocalProtection == nil)
-				|| (existsLocally && localMarker != nil && (try? CompanionEngine.assess(vaultId: vaultId, .init(marker: localMarker)))?.marker == .invalid)
 
-			let rawKeys = incomingRawEnvironments.compactMapValues { map in map.isEmpty ? nil : map.keys.sorted() }
+			var localStateUnknown = false
+			let localMarker: Data?
+			do { localMarker = try markerUnlocked(vaultId) } catch { localMarker = nil; localStateUnknown = true }
+
+			var localSharedProtection: ProtectionRecord?
+			do { localSharedProtection = try readSharedProtectionUnlocked(vaultId: vaultId) } catch { localStateUnknown = true }
+			var localBrokerProtection: ProtectionRecord?
+			do { localBrokerProtection = try brokerStore?.readProtection(vaultId: vaultId) } catch { localStateUnknown = true }
+			let effectiveLocalProtection: ProtectionRecord? = {
+				switch (localBrokerProtection, localSharedProtection) {
+				case let (broker?, shared?):
+					return broker.isStricterOrNewer(than: shared) ? broker : shared
+				case let (broker?, nil):
+					return broker
+				case let (nil, shared?):
+					return shared
+				case (nil, nil):
+					return nil
+				}
+			}()
+
+			let localMarkerHasProtected: Bool
+			let localMarkerHasBrokered: Bool
+			if let localMarker {
+				do {
+					let parsed = try LPMConfigJSON(parsing: localMarker, rejectDuplicateKeys: true)
+					if case .object(let features)? = parsed["features"] {
+						localMarkerHasProtected = features.contains { $0.key == ProtectionMarkerPlanner.featureName }
+						localMarkerHasBrokered = features.contains { $0.key == ProtectionMarkerPlanner.brokeredFeatureName }
+					} else {
+						localMarkerHasProtected = false
+						localMarkerHasBrokered = false
+						localStateUnknown = true
+					}
+				} catch {
+					localMarkerHasProtected = false
+					localMarkerHasBrokered = false
+					localStateUnknown = true
+				}
+			} else {
+				localMarkerHasProtected = false
+				localMarkerHasBrokered = false
+			}
+
+			var localBindingsRead: (record: ProjectBindingsRecord, raw: Data)?
+			do { localBindingsRead = try brokerStore?.readBindings(vaultId: vaultId) } catch { localStateUnknown = true }
+			let localBindings = localBindingsRead?.record
+
+			var localConvertedKeys = localBindings?.exposedKeysByEnvironment ?? [:]
+			var sharedMirrorRaw: Data?
+			do { sharedMirrorRaw = try readSharedBrokeredMirrorUnlocked(vaultId: vaultId) } catch { localStateUnknown = true }
+			if let sharedMirrorRaw {
+				if let mirror = try? JSONDecoder().decode(BrokeredMirror.self, from: sharedMirrorRaw) {
+					for (env, entries) in mirror.environments {
+						var keys = Set(localConvertedKeys[env] ?? [])
+						keys.formUnion(entries.keys)
+						if !keys.isEmpty { localConvertedKeys[env] = keys.sorted() }
+					}
+				} else {
+					localStateUnknown = true
+				}
+			}
+
+			if localMarkerHasProtected && effectiveLocalProtection == nil { localStateUnknown = true }
+			if localMarkerHasBrokered && (localBindings?.bindings.isEmpty ?? true) { localStateUnknown = true }
+			if existsLocally, localMarker != nil {
+				let assessment = try? CompanionEngine.assess(vaultId: vaultId, .init(marker: localMarker))
+				if assessment == nil || assessment?.marker == .invalid { localStateUnknown = true }
+			}
+
+			let backupRawKeys = backupRawEnvironments.compactMapValues { map in map.isEmpty ? nil : map.keys.sorted() }
+			let finalRawKeys = finalRawEnvironments.compactMapValues { map in map.isEmpty ? nil : map.keys.sorted() }
 			let hasBrokerItems = (payload.brokerBindings?.bindings.isEmpty == false) || !payload.brokerCredentials.isEmpty
+
 			let backupSpec = BackupEngine.RestorePlanBackupProject(
 				vaultId: vaultId,
-				hasRawValues: !rawKeys.isEmpty,
-				rawKeys: rawKeys.isEmpty ? nil : rawKeys,
+				hasRawValues: !backupRawKeys.isEmpty,
+				rawKeys: backupRawKeys.isEmpty ? nil : backupRawKeys,
 				hasBrokerItems: hasBrokerItems,
 				hasProtection: payload.protection != nil,
 				backupGeneration: payload.protection?.generation
@@ -600,8 +739,8 @@ extension SharedKeychainStore {
 				vaultId: vaultId,
 				exists: existsLocally,
 				isProtected: effectiveLocalProtection != nil || localMarkerHasProtected,
-				isConverted: localBindings?.hasExposedBindings == true,
-				convertedKeys: localBindings?.exposedKeysByEnvironment.isEmpty == false ? localBindings?.exposedKeysByEnvironment : nil,
+				isConverted: !localConvertedKeys.isEmpty || localMarkerHasBrokered,
+				convertedKeys: localConvertedKeys.isEmpty ? nil : localConvertedKeys,
 				stateUnknown: localStateUnknown,
 				localGeneration: effectiveLocalProtection?.generation
 			)
@@ -615,22 +754,110 @@ extension SharedKeychainStore {
 			guard !hasBrokerItems || brokerStore != nil else {
 				return .failure(.unexpectedStatus(errSecUnimplemented))
 			}
+			if hasBrokerItems, try hasCloudSyncUnlocked(vaultId: vaultId) {
+				return .failure(.brokered(
+					code: "brokered.cloud_sync_incompatible_with_brokered",
+					message: "Turn off cloud sync before restoring brokered credentials into this project."
+				))
+			}
 
-			// Prepare broker payloads ahead of Stage 2 so any invalid input fails before any write.
-			var stagedBindings: ProjectBindingsRecord?
-			var finalBindings: ProjectBindingsRecord?
+			if let preflightFailure = try preflightValues() {
+				return preflightFailure
+			}
+
+			// Compute effective restored protection (never widening a stricter existing local policy).
+			var finalProtection: ProtectionRecord?
+			if let incomingProtection = payload.protection, let targetGeneration = plan.writeGenerations[vaultId] {
+				if let existingProtection = effectiveLocalProtection {
+					finalProtection = Self.mergeStricterProtection(
+						local: existingProtection,
+						incoming: incomingProtection,
+						generation: targetGeneration
+					)
+				} else {
+					var copy = incomingProtection
+					copy.generation = targetGeneration
+					finalProtection = copy
+				}
+			} else {
+				finalProtection = effectiveLocalProtection
+			}
+
+			let overridesAccount = try engine { try CompanionEngine.recordAccount(kind: "overrides", vaultId: vaultId) }
+			let currentOverrides = existsLocally ? try readUnlocked(account: overridesAccount) : nil
+			let currentOverrideKeys = existsLocally
+				? try currentOverrideKeysUnlocked(vaultId: vaultId, marker: localMarker, record: currentOverrides)
+				: [:]
+			let finalProtectionData = try finalProtection.map { record in
+				try brokeredCall { try record.encoded() }
+			}
+
+			var stagedBindingsData: Data?
+			var finalBindingsData: Data?
 			var encodedCredentials: SecretBytes?
 			var finalMirrorBytes: Data?
-			if hasBrokerItems {
+
+			if hasBrokerItems, let brokerStore {
 				guard let incomingBindings = payload.brokerBindings, !incomingBindings.bindings.isEmpty else {
 					return .failure(.brokered(code: "backup.inconsistent_project", message: "Backup broker bindings are missing."))
 				}
-				var staged = incomingBindings
-				for idx in staged.bindings.indices { staged.bindings[idx].state = .disabled }
-				let finalData = try brokeredCall { try incomingBindings.encoded() }
-				let stagedData = try brokeredCall { try staged.encoded() }
-				let validated = try brokeredCall { try BrokeredEngine.validateBindings(vaultId: vaultId, bindings: finalData) }
+				let nextBindingsGen = max(localBindings?.generation ?? 0, incomingBindings.generation) + 1
+				let incomingIds = Set(incomingBindings.bindings.map(\.id))
+
+				// Preserve local-only bindings and credentials when merging into an existing converted project.
+				var mergedActiveBindings = (localBindings?.bindings ?? []).filter {
+					$0.state != .disabled && !incomingIds.contains($0.id)
+				}
+				var mergedStagedBindings = mergedActiveBindings
+				let preservedLocalIds = Set(mergedActiveBindings.map(\.id))
+				for var binding in incomingBindings.bindings {
+					binding.generation = nextBindingsGen
+					var staged = binding
+					staged.state = .disabled
+					mergedStagedBindings.append(staged)
+					var active = binding
+					if active.state == .disabled { active.state = .active }
+					mergedActiveBindings.append(active)
+				}
+
+				let stagedRecord = ProjectBindingsRecord(
+					vaultId: vaultId,
+					generation: nextBindingsGen,
+					projectLabel: incomingBindings.projectLabel,
+					bindings: mergedStagedBindings
+				)
+				let finalRecord = ProjectBindingsRecord(
+					vaultId: vaultId,
+					generation: nextBindingsGen,
+					projectLabel: incomingBindings.projectLabel,
+					bindings: mergedActiveBindings
+				)
+				let finalData = try brokeredCall { try finalRecord.encoded() }
+				let stagedData = try brokeredCall { try stagedRecord.encoded() }
+
+				// Validate complete merged state against Rust broker invariants before writing anything.
+				let validated = try brokeredCall {
+					try BrokeredEngine.validateBindings(
+						vaultId: vaultId,
+						bindings: finalData,
+						invariants: .init(
+							valuesItemExists: true,
+							rawKeys: finalRawKeys,
+							overrideKeys: currentOverrideKeys,
+							protection: finalProtectionData,
+							hasCloudSync: false
+						)
+					)
+				}
+
 				var entries: [BrokeredEngine.CredentialEntry] = []
+				if let priorCreds = try brokerStore.readCredentials(vaultId: vaultId), !preservedLocalIds.isEmpty {
+					let extracted = try brokeredCall { try BrokeredEngine.extractBase64Credentials(from: priorCreds) }
+					for entry in extracted where preservedLocalIds.contains(entry.bindingId) {
+						let decoded = try brokeredCall { try BrokeredEngine.decodeBase64Secret(entry.base64) }
+						entries.append(.init(bindingId: entry.bindingId, secret: decoded))
+					}
+				}
 				for cred in payload.brokerCredentials where cred.vaultId == vaultId {
 					let decoded = try brokeredCall { try BrokeredEngine.decodeBase64Secret(cred.credential) }
 					entries.append(.init(bindingId: cred.bindingId, secret: decoded))
@@ -638,7 +865,7 @@ extension SharedKeychainStore {
 				let creds = try brokeredCall {
 					try BrokeredEngine.encodeCredentials(
 						vaultId: vaultId,
-						generation: incomingBindings.generation,
+						generation: nextBindingsGen,
 						bindings: finalData,
 						entries: entries
 					)
@@ -646,74 +873,165 @@ extension SharedKeychainStore {
 				_ = try brokeredCall {
 					try BrokeredEngine.validateCredentials(vaultId: vaultId, bindings: stagedData, credentials: creds)
 				}
-				stagedBindings = staged
-				finalBindings = incomingBindings
+				stagedBindingsData = stagedData
+				finalBindingsData = finalData
 				encodedCredentials = creds
 				finalMirrorBytes = validated.mirrorBytes
+			} else if let localBindingsRead {
+				// Even when the backup carries no broker items, verify merged raw keys don't shadow existing bindings.
+				_ = try brokeredCall {
+					try BrokeredEngine.validateBindings(
+						vaultId: vaultId,
+						bindings: localBindingsRead.raw,
+						existingMirror: sharedMirrorRaw,
+						invariants: .init(
+							valuesItemExists: true,
+							rawKeys: finalRawKeys,
+							overrideKeys: currentOverrideKeys,
+							protection: finalProtectionData,
+							hasCloudSync: false
+						)
+					)
+				}
+			}
+
+			// Snapshot prior broker and shared protection records so any failure rolls back cleanly.
+			let protectionAccount = try engine {
+				try CompanionEngine.recordAccount(kind: ProtectionMarkerPlanner.protectionKind, vaultId: vaultId)
+			}
+			let brokeredMirrorAccount = try engine {
+				try CompanionEngine.recordAccount(kind: ProtectionMarkerPlanner.brokeredKind, vaultId: vaultId)
+			}
+			let markerAccount = try markerAccountName(vaultId)
+			let priorSharedProtectionRaw = try readUnlocked(account: protectionAccount)
+			let priorBrokerProtectionRaw: Data? = try brokerStore.flatMap { store in
+				let account = try brokeredCall { try BrokeredEngine.protectionAccount(vaultId: vaultId) }
+				return try store.backend.read(account: account)
+			}
+			let priorBrokerBindingsRaw = localBindingsRead?.raw
+			let priorBrokerCredentials = try brokerStore?.readCredentials(vaultId: vaultId)
+			let priorBrokerCredentialsAccess: VaultCliAccess = {
+				guard let brokerStore,
+					let credsAccount = try? BrokeredEngine.credentialsAccount(vaultId: vaultId),
+					let access = try? brokerStore.backend.cliAccess(account: credsAccount)
+				else { return .requireApproval }
+				return access
+			}()
+
+			func rollbackRestoreStages() {
+				if let brokerStore {
+					if let priorBrokerProtectionRaw,
+						let account = try? BrokeredEngine.protectionAccount(vaultId: vaultId)
+					{
+						try? brokerStore.backend.write(account: account, data: priorBrokerProtectionRaw, access: .automatic)
+					} else {
+						_ = try? brokerStore.deleteProtection(vaultId: vaultId)
+					}
+					if let priorBrokerBindingsRaw {
+						try? brokerStore.writeValidatedBindings(raw: priorBrokerBindingsRaw, vaultId: vaultId)
+					} else {
+						_ = try? brokerStore.deleteBindings(vaultId: vaultId)
+					}
+					if let priorBrokerCredentials {
+						try? brokerStore.writeCredentials(
+							vaultId: vaultId,
+							record: priorBrokerCredentials,
+							access: priorBrokerCredentialsAccess
+						)
+					} else {
+						_ = try? brokerStore.deleteCredentials(vaultId: vaultId)
+					}
+				}
+				var sharedRestore: [VaultKeychainMutation] = []
+				if let localMarker {
+					sharedRestore.append(.write(account: markerAccount, data: localMarker))
+				} else {
+					sharedRestore.append(.delete(account: markerAccount))
+				}
+				if let priorSharedProtectionRaw {
+					sharedRestore.append(.write(account: protectionAccount, data: priorSharedProtectionRaw))
+				} else {
+					sharedRestore.append(.delete(account: protectionAccount))
+				}
+				if let sharedMirrorRaw {
+					sharedRestore.append(.write(account: brokeredMirrorAccount, data: sharedMirrorRaw))
+				} else {
+					sharedRestore.append(.delete(account: brokeredMirrorAccount))
+				}
+				if existsLocally {
+					try? applyVaultTransaction(sharedRestore, history: nil)
+				} else {
+					for mutation in sharedRestore {
+						if let data = mutation.data {
+							try? writeVerifiedUnlocked(account: mutation.account, data: data, access: .requireApproval)
+						} else {
+							try? applyVaultTransaction([.delete(account: mutation.account)], history: nil)
+						}
+					}
+				}
 			}
 
 			var valuesResult: VaultRestoreWriteResult = .written(warning: nil)
+			do {
+				for stage in plan.stages {
+					switch stage {
+					case .protectionAndMarker:
+						if let restoredProtection = finalProtection, payload.protection != nil {
+							try brokerStore?.writeProtection(restoredProtection)
+							let currentMarker = try markerUnlocked(vaultId)
+							let markerBytes = try brokeredCall {
+								try ProtectionMarkerPlanner.markerBytes(
+									vaultId: vaultId, existingMarker: currentMarker, protectedState: "active"
+								)
+							}
+							if currentMarker != markerBytes {
+								try applyVaultTransaction([.write(account: markerAccount, data: markerBytes)], history: nil)
+							}
+							let protectionData = try brokeredCall { try restoredProtection.encoded() }
+							if existsLocally {
+								try applyVaultTransaction([.write(account: protectionAccount, data: protectionData)], history: nil)
+							} else {
+								try writeVerifiedUnlocked(account: protectionAccount, data: protectionData, access: .requireApproval)
+							}
+						}
 
-			for stage in plan.stages {
-				switch stage {
-				case .protectionAndMarker:
-					if var restoredProtection = payload.protection, let targetGeneration = plan.writeGenerations[vaultId] {
-						restoredProtection.generation = targetGeneration
-						try brokerStore?.writeProtection(restoredProtection)
-						let currentMarker = try markerUnlocked(vaultId)
-						let markerBytes = try brokeredCall {
-							try ProtectionMarkerPlanner.markerBytes(
-								vaultId: vaultId, existingMarker: currentMarker, protectedState: "active"
-							)
+					case .stageDisabledBrokerItems:
+						if let stagedBindingsData, let encodedCredentials, let brokerStore {
+							let access: VaultCliAccess = isNewProject
+								? .requireApproval
+								: (try verifiedValuesAccessUnlocked(vaultId: vaultId))
+							try brokerStore.writeValidatedBindings(raw: stagedBindingsData, vaultId: vaultId)
+							try brokerStore.writeCredentials(vaultId: vaultId, record: encodedCredentials, access: access)
 						}
-						let markerAccount = try markerAccountName(vaultId)
-						if currentMarker != markerBytes {
-							try applyVaultTransaction([.write(account: markerAccount, data: markerBytes)], history: nil)
-						}
-						let protectionAccount = try engine {
-							try CompanionEngine.recordAccount(kind: ProtectionMarkerPlanner.protectionKind, vaultId: vaultId)
-						}
-						let protectionData = try brokeredCall { try restoredProtection.encoded() }
-						if existsLocally {
-							try applyVaultTransaction([.write(account: protectionAccount, data: protectionData)], history: nil)
-						} else {
-							// New restored projects always create their values item with
-							// `.requireApproval`, so Stage 1 writes the `protection` record
-							// directly with `.requireApproval` right after the active marker.
-							try writeVerifiedUnlocked(account: protectionAccount, data: protectionData, access: .requireApproval)
-						}
-					}
 
-				case .stageDisabledBrokerItems:
-					if let stagedBindings, let encodedCredentials, let brokerStore {
-						let access: VaultCliAccess = isNewProject
-							? .requireApproval
-							: (try verifiedValuesAccessUnlocked(vaultId: vaultId))
-						_ = try brokerStore.writeBindings(stagedBindings)
-						try brokerStore.writeCredentials(vaultId: vaultId, record: encodedCredentials, access: access)
-					}
+					case .writeValues:
+						valuesResult = try writeValues()
+						guard case .written = valuesResult else {
+							rollbackRestoreStages()
+							return valuesResult
+						}
 
-				case .writeValues:
-					valuesResult = try writeValues()
-					guard case .written = valuesResult else { return valuesResult }
-
-				case .activateBrokerItems:
-					if let finalBindings, let finalMirrorBytes, let brokerStore {
-						guard let currentMarker = try markerUnlocked(vaultId) else {
-							throw KeychainStoreError.integrityValidationFailed
+					case .activateBrokerItems:
+						if let finalBindingsData, let finalMirrorBytes, let brokerStore {
+							guard let currentMarker = try markerUnlocked(vaultId) else {
+								throw KeychainStoreError.integrityValidationFailed
+							}
+							let txns = try brokeredCall {
+								try BrokeredEngine.planEnable(vaultId: vaultId, marker: currentMarker, mirror: finalMirrorBytes)
+							}
+							for tx in txns {
+								let mutations: [VaultKeychainMutation] =
+									tx.writes.map { .write(account: $0.account, data: $0.bytes) }
+									+ tx.deletes.map { .delete(account: $0) }
+								try applyVaultTransaction(mutations, history: nil)
+							}
+							try brokerStore.writeValidatedBindings(raw: finalBindingsData, vaultId: vaultId)
 						}
-						let txns = try brokeredCall {
-							try BrokeredEngine.planEnable(vaultId: vaultId, marker: currentMarker, mirror: finalMirrorBytes)
-						}
-						for tx in txns {
-							let mutations: [VaultKeychainMutation] =
-								tx.writes.map { .write(account: $0.account, data: $0.bytes) }
-								+ tx.deletes.map { .delete(account: $0) }
-							try applyVaultTransaction(mutations, history: nil)
-						}
-						_ = try brokerStore.writeBindings(finalBindings)
 					}
 				}
+			} catch {
+				rollbackRestoreStages()
+				throw error
 			}
 
 			return valuesResult
@@ -721,17 +1039,19 @@ extension SharedKeychainStore {
 	}
 
 	/// Reconciles broker-group `credentials:<b64url>` ACLs against their values
-	/// items and restores any missing, damaged, or weaker shared `protection`
-	/// record or deleted `protected` marker entry from the broker group's
-	/// authoritative copy.
+	/// items, resumes any interrupted conversions, and restores any missing,
+	/// damaged, or weaker shared `protection` record or deleted `protected`
+	/// marker entry from the broker group's authoritative copy.
 	func reconcileBrokerAndProtectionUnlocked() throws -> (accessFixes: Int, restoredProjects: [String]) {
 		guard let brokerStore else { return (0, []) }
+		try resumeAllPendingConversionsUnlocked()
+
 		let sharedListing = try listingUnlocked()
 		let brokerListing = try brokerStore.listing()
-		let parsed = try brokeredCall {
-			try BrokeredEngine.accounts(parse: Array(brokerListing.keys).sorted()).parsed
-		}
 		let sortedBrokerKeys = Array(brokerListing.keys).sorted()
+		let parsed = try brokeredCall {
+			try BrokeredEngine.accounts(parse: sortedBrokerKeys).parsed
+		}
 		var accessFixes = 0
 		var restoredProjects: [String] = []
 
@@ -763,34 +1083,50 @@ extension SharedKeychainStore {
 			case .protection:
 				guard let authoritative = try? brokerStore.readProtection(vaultId: vaultId) else { continue }
 				let sharedMarker = try markerUnlocked(vaultId)
-				let sharedProtection = try? readSharedProtectionUnlocked(vaultId: vaultId)
-				let desiredMarker = try brokeredCall {
-					try ProtectionMarkerPlanner.markerBytes(vaultId: vaultId, existingMarker: sharedMarker, protectedState: "active")
+				if Self.markerFeatureState(sharedMarker, named: ProtectionMarkerPlanner.featureName) == "removing" {
+					// Finish an interrupted explicit disable instead of silently re-enabling protection.
+					do {
+						let inventory = try projectNamesUnlocked(vaultId)
+						if let currentMarker = sharedMarker {
+							let (_, resumePlan) = try ProtectionMarkerPlanner.planDisable(
+								vaultId: vaultId,
+								currentMarker: currentMarker,
+								inventory: inventory
+							)
+							try executeCompanionPlanUnlocked(resumePlan, vaultId: vaultId)
+						}
+						_ = try brokerStore.deleteProtection(vaultId: vaultId)
+					} catch {
+						continue
+					}
+					continue
 				}
-				let markerMissingProtected: Bool = {
-					guard let sharedMarker,
-						let parsed = try? LPMConfigJSON(parsing: sharedMarker, rejectDuplicateKeys: true),
-						case .object(let features)? = parsed["features"],
-						let entry = features.first(where: { $0.key == ProtectionMarkerPlanner.featureName })?.value,
-						case .string("active")? = entry["state"]
-					else { return true }
-					return false
-				}()
+
+				let sharedProtection = try? readSharedProtectionUnlocked(vaultId: vaultId)
+				let markerMissingProtected = Self.markerFeatureState(sharedMarker, named: ProtectionMarkerPlanner.featureName) != "active"
 				let recordMissingOrWeaker: Bool = {
 					guard let sharedProtection else { return true }
 					return authoritative.isStricterOrNewer(than: sharedProtection)
 				}()
 				if markerMissingProtected || recordMissingOrWeaker {
-					if markerMissingProtected {
-						let markerAccount = try markerAccountName(vaultId)
-						try applyVaultTransaction([.write(account: markerAccount, data: desiredMarker)], history: nil)
+					do {
+						if markerMissingProtected {
+							let desiredMarker = try brokeredCall {
+								try ProtectionMarkerPlanner.markerBytes(vaultId: vaultId, existingMarker: sharedMarker, protectedState: "active")
+							}
+							let markerAccount = try markerAccountName(vaultId)
+							try applyVaultTransaction([.write(account: markerAccount, data: desiredMarker)], history: nil)
+						}
+						let protectionAccount = try engine {
+							try CompanionEngine.recordAccount(kind: ProtectionMarkerPlanner.protectionKind, vaultId: vaultId)
+						}
+						let encoded = try brokeredCall { try authoritative.encoded() }
+						try applyVaultTransaction([.write(account: protectionAccount, data: encoded)], history: nil)
+						restoredProjects.append(vaultId)
+					} catch {
+						// One project's unreadable/newer marker must not abort maintenance for other projects.
+						continue
 					}
-					let protectionAccount = try engine {
-						try CompanionEngine.recordAccount(kind: ProtectionMarkerPlanner.protectionKind, vaultId: vaultId)
-					}
-					let encoded = try brokeredCall { try authoritative.encoded() }
-					try applyVaultTransaction([.write(account: protectionAccount, data: encoded)], history: nil)
-					restoredProjects.append(vaultId)
 				}
 
 			case .bindings, .sessionLog:
@@ -828,12 +1164,21 @@ extension SharedKeychainStore {
 		guard status == errSecSuccess else {
 			throw KeychainStoreError.status(operation: "generate cache HMAC key", code: status)
 		}
-		try writeVerifiedUnlocked(account: VaultConstants.cacheHmacKeychainAccount, data: Data(random), access: .automatic)
+		var data = Data(random)
+		defer { data.resetBytes(in: 0..<data.count) }
+		try writeVerifiedUnlocked(account: VaultConstants.cacheHmacKeychainAccount, data: data, access: .automatic)
 	}
 
-	/// Writes a 10-minute browser pairing allowance (`__lpm_pairing_allowance__`)
-	/// in the shared group after Touch ID so the CLI can complete pairing.
+	/// Writes a bounded (<= 10 minute) browser pairing allowance
+	/// (`__lpm_pairing_allowance__`) in the shared group after Touch ID.
 	func writePairingAllowance(code: String, principal: String, origin: String, expiresAt: UInt64) throws {
+		guard !code.isEmpty, !principal.isEmpty, !origin.isEmpty else {
+			throw KeychainStoreError.status(operation: "validate pairing allowance", code: errSecParam)
+		}
+		let now = UInt64(max(0, Date().timeIntervalSince1970))
+		guard expiresAt > now, expiresAt <= now + Self.maxPairingAllowanceSeconds else {
+			throw KeychainStoreError.status(operation: "validate pairing allowance expiry", code: errSecParam)
+		}
 		struct Allowance: Encodable {
 			let code: String
 			let principal: String
@@ -849,25 +1194,280 @@ extension SharedKeychainStore {
 
 	// MARK: - Private helpers
 
+	private static func pendingConversionAccount(vaultId: String) -> String {
+		let encoded = Data(vaultId.utf8).base64EncodedString()
+			.replacingOccurrences(of: "+", with: "-")
+			.replacingOccurrences(of: "/", with: "_")
+			.replacingOccurrences(of: "=", with: "")
+		return pendingConversionAccountPrefix + encoded
+	}
+
+	private static func markerContainsFeature(_ marker: Data?, named name: String) -> Bool {
+		markerFeatureState(marker, named: name) != nil
+	}
+
+	private static func markerFeatureState(_ marker: Data?, named name: String) -> String? {
+		guard let marker,
+			let parsed = try? LPMConfigJSON(parsing: marker, rejectDuplicateKeys: true),
+			case .object(let features)? = parsed["features"],
+			let entry = features.first(where: { $0.key == name })?.value,
+			case .string(let state)? = entry["state"]
+		else { return nil }
+		return state
+	}
+
+	private static func mergeStricterProtection(
+		local: ProtectionRecord,
+		incoming: ProtectionRecord,
+		generation: UInt64
+	) -> ProtectionRecord {
+		var mergedPublic: [String: [String]] = [:]
+		for (env, localKeys) in local.public {
+			guard let incomingKeys = incoming.public[env] else { continue }
+			let shared = Set(localKeys).intersection(incomingKeys).sorted()
+			if !shared.isEmpty { mergedPublic[env] = shared }
+		}
+		let incomingDests = Set(incoming.destinations)
+		let mergedDests = local.destinations.filter { incomingDests.contains($0) }
+		return ProtectionRecord(
+			vaultId: local.vaultId,
+			generation: generation,
+			public: mergedPublic,
+			destinations: mergedDests
+		)
+	}
+
+	private func commitBrokerEnableAndCleanupUnlocked(
+		vaultId: String,
+		brokerTxns: [BrokeredEngine.PlannedTransaction],
+		updatedValuesData: Data?,
+		overrideMutations: [VaultKeychainMutation]
+	) throws {
+		var cleanupMutations: [VaultKeychainMutation] = []
+		if let updatedValuesData {
+			cleanupMutations.append(.write(account: vaultId, data: updatedValuesData))
+		}
+		cleanupMutations.append(contentsOf: overrideMutations)
+
+		guard !brokerTxns.isEmpty else {
+			if !cleanupMutations.isEmpty {
+				try applyVaultTransaction(cleanupMutations, history: nil, allowOmittedHistoryForBrokerPurge: true)
+			}
+			return
+		}
+
+		for tx in brokerTxns.dropLast() {
+			let mutations: [VaultKeychainMutation] =
+				tx.writes.map { .write(account: $0.account, data: $0.bytes) }
+				+ tx.deletes.map { .delete(account: $0) }
+			try applyVaultTransaction(mutations, history: nil)
+		}
+
+		let finalTx = brokerTxns[brokerTxns.count - 1]
+		var combined: [VaultKeychainMutation] =
+			finalTx.writes.map { .write(account: $0.account, data: $0.bytes) }
+			+ finalTx.deletes.map { .delete(account: $0) }
+
+		// Deduplicate accounts (e.g. marker) so the post-broker override marker supersedes.
+		for mutation in cleanupMutations {
+			combined.removeAll { $0.account == mutation.account }
+			combined.append(mutation)
+		}
+		try applyVaultTransaction(combined, history: nil, allowOmittedHistoryForBrokerPurge: true)
+	}
+
+	private func rollbackBrokerStageUnlocked(
+		brokerStore: BrokerKeychainStore,
+		vaultId: String,
+		priorBindingsRaw: Data?,
+		priorCredentials: SecretBytes?,
+		priorCredentialsAccess: VaultCliAccess,
+		pendingAccount: String
+	) {
+		if let priorBindingsRaw {
+			try? brokerStore.writeValidatedBindings(raw: priorBindingsRaw, vaultId: vaultId)
+		} else {
+			_ = try? brokerStore.deleteBindings(vaultId: vaultId)
+		}
+		if let priorCredentials {
+			try? brokerStore.writeCredentials(vaultId: vaultId, record: priorCredentials, access: priorCredentialsAccess)
+		} else {
+			_ = try? brokerStore.deleteCredentials(vaultId: vaultId)
+		}
+		_ = try? brokerStore.backend.delete(account: pendingAccount)
+	}
+
+	private func resumeAllPendingConversionsUnlocked() throws {
+		guard let brokerStore else { return }
+		let accounts = try brokerStore.listing().keys.filter { $0.hasPrefix(Self.pendingConversionAccountPrefix) }.sorted()
+		for account in accounts {
+			try resumePendingConversionAccountUnlocked(account: account, brokerStore: brokerStore)
+		}
+	}
+
+	private func resumePendingConversionIfNeededUnlocked(vaultId: String) throws {
+		guard let brokerStore else { return }
+		let account = Self.pendingConversionAccount(vaultId: vaultId)
+		guard try brokerStore.backend.read(account: account) != nil else { return }
+		try resumePendingConversionAccountUnlocked(account: account, brokerStore: brokerStore)
+	}
+
+	private func resumePendingConversionAccountUnlocked(
+		account: String,
+		brokerStore: BrokerKeychainStore
+	) throws {
+		guard let data = try brokerStore.backend.read(account: account) else { return }
+		guard let journal = try? JSONDecoder().decode(PendingConversionJournal.self, from: data) else {
+			_ = try brokerStore.backend.delete(account: account)
+			return
+		}
+		let vaultId = journal.vaultId
+		let keysToRemoveByEnv = journal.keysToRemoveByEnv.mapValues { Set($0) }
+		let purgeValues = journal.purgeValuesBase64.compactMap { b64 -> SecretBytes? in
+			guard let raw = Data(base64Encoded: b64) else { return nil }
+			return raw.withUnsafeBytes { SecretBytes(copying: $0) }
+		}
+		let purgeTokens = journal.purgeTokensBase64.compactMap { b64 -> SecretBytes? in
+			guard let raw = Data(base64Encoded: b64) else { return nil }
+			return raw.withUnsafeBytes { SecretBytes(copying: $0) }
+		}
+
+		// Determine whether Step 3 already committed by checking whether the
+		// shared mirror is present and converted raw keys were removed.
+		let sharedMirrorPresent = (try readSharedBrokeredMirrorUnlocked(vaultId: vaultId)) != nil
+		let rawKeysRemoved: Bool = {
+			guard let rawData = try? readUnlocked(account: vaultId),
+				let raw = try? decodeRawEnvironments(rawData)
+			else { return false }
+			for (env, keys) in keysToRemoveByEnv {
+				if let envMap = raw[env], keys.contains(where: { envMap[$0] != nil }) {
+					return false
+				}
+			}
+			return true
+		}()
+
+		if sharedMirrorPresent && rawKeysRemoved, let activeData = Data(base64Encoded: journal.activeBindingsBase64) {
+			try brokerStore.writeValidatedBindings(raw: activeData, vaultId: vaultId)
+			_ = try purgeConvertedValuesFromHistoryUnlocked(
+				vaultId: vaultId,
+				convertedKeysByEnv: keysToRemoveByEnv,
+				purgeValues: purgeValues,
+				purgeTokens: purgeTokens
+			)
+			let home = LPMHome.at(URL(fileURLWithPath: journal.homePath, isDirectory: true), userHome: FileManager.default.homeDirectoryForCurrentUser) ?? .current
+			try Self.removeLegacyVaultFileStrict(vaultId: vaultId, home: home)
+			try rotateCacheHmacUnlocked()
+			try verifyConversionPostConditionsUnlocked(
+				vaultId: vaultId,
+				brokerStore: brokerStore,
+				convertedKeysByEnv: keysToRemoveByEnv,
+				purgeValues: purgeValues,
+				purgeTokens: purgeTokens,
+				home: home
+			)
+			_ = try brokerStore.backend.delete(account: account)
+		} else {
+			let priorBindings = journal.priorBindingsBase64.flatMap { Data(base64Encoded: $0) }
+			let priorCreds = journal.priorCredentialsBase64.flatMap { Data(base64Encoded: $0) }.map { raw in
+				raw.withUnsafeBytes { SecretBytes(copying: $0) }
+			}
+			rollbackBrokerStageUnlocked(
+				brokerStore: brokerStore,
+				vaultId: vaultId,
+				priorBindingsRaw: priorBindings,
+				priorCredentials: priorCreds,
+				priorCredentialsAccess: journal.priorCredentialsRequireApproval ? .requireApproval : .automatic,
+				pendingAccount: account
+			)
+		}
+	}
+
+	private func verifyConversionPostConditionsUnlocked(
+		vaultId: String,
+		brokerStore: BrokerKeychainStore,
+		convertedKeysByEnv: [String: Set<String>],
+		purgeValues: [SecretBytes],
+		purgeTokens: [SecretBytes],
+		home: LPMHome
+	) throws {
+		guard let verifiedBindings = try brokerStore.readBindings(vaultId: vaultId) else {
+			throw KeychainStoreError.integrityValidationFailed
+		}
+		guard !verifiedBindings.record.bindings.contains(where: { $0.state == .disabled }) else {
+			throw KeychainStoreError.integrityValidationFailed
+		}
+		guard let verifiedRawData = try readUnlocked(account: vaultId) else {
+			throw KeychainStoreError.integrityValidationFailed
+		}
+		let verifiedRaw = try decodeRawEnvironments(verifiedRawData)
+		let verifiedRawKeys = verifiedRaw.compactMapValues { map in map.isEmpty ? nil : map.keys.sorted() }
+		let overridesAccount = try engine { try CompanionEngine.recordAccount(kind: "overrides", vaultId: vaultId) }
+		let verifiedOverrides = try readUnlocked(account: overridesAccount)
+		let verifiedOverrideKeys = try currentOverrideKeysUnlocked(
+			vaultId: vaultId,
+			marker: try markerUnlocked(vaultId),
+			record: verifiedOverrides
+		)
+		let verifiedMirror = try readSharedBrokeredMirrorUnlocked(vaultId: vaultId)
+		guard let freshProtection = try effectiveProtectionUnlocked(vaultId: vaultId) else {
+			throw KeychainStoreError.integrityValidationFailed
+		}
+		let freshProtectionData = try brokeredCall { try freshProtection.encoded() }
+		_ = try brokeredCall {
+			try BrokeredEngine.validateBindings(
+				vaultId: vaultId,
+				bindings: verifiedBindings.raw,
+				existingMirror: verifiedMirror,
+				invariants: .init(
+					valuesItemExists: true,
+					rawKeys: verifiedRawKeys,
+					overrideKeys: verifiedOverrideKeys,
+					protection: freshProtectionData,
+					hasCloudSync: false
+				)
+			)
+		}
+		try verifyNoConvertedSecretsInHistoryUnlocked(
+			vaultId: vaultId,
+			convertedKeysByEnv: convertedKeysByEnv,
+			purgeValues: purgeValues,
+			purgeTokens: purgeTokens
+		)
+		guard !Self.legacyVaultFileExists(vaultId: vaultId, home: home) else {
+			throw KeychainStoreError.integrityValidationFailed
+		}
+	}
+
 	private func planOverridesPurgeUnlocked(
 		vaultId: String,
 		marker: Data?,
 		record: Data?,
-		environments: [String],
-		keys: [String],
+		keysByEnvironment: [String: Set<String>],
 		values: [SecretBytes],
 		tokens: [SecretBytes]
 	) throws -> OverridesEngine.PlanResult {
 		guard record != nil else { return .unchanged }
-		let edit = OverridesEngine.Edit.purge(environments: environments, keys: keys, values: values, tokens: tokens)
+		var edits: [OverridesEngine.Edit] = []
+		for env in keysByEnvironment.keys.sorted() {
+			let keys = (keysByEnvironment[env] ?? []).sorted()
+			if !keys.isEmpty {
+				edits.append(.purge(environments: [env], keys: keys, values: [], tokens: []))
+			}
+		}
+		if !values.isEmpty || !tokens.isEmpty {
+			// Empty environments means project-wide across every environment.
+			edits.append(.purge(environments: [], keys: [], values: values, tokens: tokens))
+		}
+		guard !edits.isEmpty else { return .unchanged }
 		do {
 			let first = try OverridesEngine.plan(
-				vaultId: vaultId, marker: marker, record: record, hasValues: true, names: nil, edits: [edit]
+				vaultId: vaultId, marker: marker, record: record, hasValues: true, names: nil, edits: edits
 			)
 			if case .needsNames = first {
 				let names = Array(try listingUnlocked().keys).sorted()
 				return try OverridesEngine.plan(
-					vaultId: vaultId, marker: marker, record: record, hasValues: true, names: names, edits: [edit]
+					vaultId: vaultId, marker: marker, record: record, hasValues: true, names: names, edits: edits
 				)
 			}
 			return first
@@ -930,50 +1530,275 @@ extension SharedKeychainStore {
 		}
 	}
 
-	private func purgeConvertedValuesFromHistoryUnlocked(
+	private struct HistoryPurgeCandidate: Hashable {
+		let entryId: String
+		let environment: String
+		let key: String
+		let side: String
+	}
+
+	private func loadHistoryStoredForPurgeUnlocked(vaultId: String) throws -> HistoryEngine.Stored? {
+		do {
+			return try HistoryOperations.stored(self, vaultId: vaultId)
+		} catch let failure as HistoryEngine.Failure where failure.code == "history.unavailable" {
+			// History is off or has never been recorded.
+			return nil
+		} catch let failure as HistoryEngine.Failure {
+			throw KeychainStoreError.brokered(code: failure.code, message: failure.message)
+		}
+	}
+
+	private func findHistoryMatchesUnlocked(
+		stored: HistoryEngine.Stored,
 		vaultId: String,
 		convertedKeysByEnv: [String: Set<String>],
-		secretValues: Set<String>
-	) throws -> Int {
-		guard let stored = try? HistoryOperations.stored(self, vaultId: vaultId),
-			let timeline = try? HistoryOperations.timeline(self, vaultId: vaultId, filter: nil)
-		else { return 0 }
+		purgeValues: [SecretBytes],
+		purgeTokens: [SecretBytes]
+	) throws -> [(candidate: HistoryPurgeCandidate, valueFingerprint: Data?)] {
+		let valuesData = try readUnlocked(account: vaultId)
+		let valuesSecret = valuesData.map { data in data.withUnsafeBytes { SecretBytes(copying: $0) } }
+		let timeline: HistoryEngine.Timeline
+		do {
+			timeline = try HistoryEngine.timeline(stored, values: valuesSecret, filter: nil)
+		} catch {
+			throw KeychainStoreError.brokered(code: error.code, message: error.message)
+		}
 
-		var purgedCount = 0
-		var candidates: [(entryId: String, environment: String, key: String, side: String)] = []
+		var entryIds: [String] = []
 		for row in timeline.rows {
-			guard case .entry(let entry) = row else { continue }
-			for envChange in entry.environments {
+			switch row {
+			case .entry(let entry):
+				entryIds.append(entry.id)
+			case .unreadable:
+				throw KeychainStoreError.brokered(
+					code: "brokered.history_unreadable",
+					message: "Local history contains unreadable parts and could not be verified clean."
+				)
+			}
+		}
+		guard !entryIds.isEmpty else { return [] }
+
+		let revealed: HistoryEngine.Answer<[HistoryEngine.Entry]>
+		do {
+			revealed = try HistoryEngine.reveal(stored, ids: entryIds)
+		} catch {
+			throw KeychainStoreError.brokered(code: error.code, message: error.message)
+		}
+
+		let tokenNeedles: [[UInt8]] = Self.buildHistoryTokenNeedles(purgeTokens: purgeTokens)
+		let exactNeedles: [[UInt8]] = purgeValues.compactMap { secret in
+			let bytes = secret.withUnsafeBytes { Array($0) }
+			return bytes.isEmpty ? nil : bytes
+		}
+
+		var matches: [(candidate: HistoryPurgeCandidate, valueFingerprint: Data?)] = []
+		for entry in revealed.response {
+			let valueRows = entry.values
+			for (envIdx, envChange) in entry.environments.enumerated() {
+				let keys = envChange.keys ?? []
 				let targetKeys = convertedKeysByEnv[envChange.name] ?? []
-				for keyChange in envChange.keys ?? [] where targetKeys.contains(keyChange.key) {
-					if keyChange.before == "value" {
-						candidates.append((entry.id, envChange.name, keyChange.key, "before"))
-					}
-					if keyChange.after == "value" {
-						candidates.append((entry.id, envChange.name, keyChange.key, "after"))
+				let envValueRow = (valueRows != nil && envIdx < valueRows!.count) ? valueRows![envIdx] : nil
+				for (keyIdx, keyChange) in keys.enumerated() {
+					let entryValues = (envValueRow != nil && keyIdx < envValueRow!.count) ? envValueRow![keyIdx] : nil
+					let sides: [(side: String, status: String, blobIndex: Int?)] = [
+						("before", keyChange.before, entryValues?.before),
+						("after", keyChange.after, entryValues?.after),
+					]
+					for item in sides where item.status == "kept" || item.blobIndex != nil {
+						let keyMatches = targetKeys.contains(keyChange.key)
+						var valueMatches = false
+						var fingerprint: Data?
+						if let blobIdx = item.blobIndex, let blob = revealed.blobs[blobIdx] {
+							blob.withUnsafeBytes { raw in
+								let bytes = Array(raw.bindMemory(to: UInt8.self))
+								if !bytes.isEmpty {
+									if keyMatches || Self.bytesMatchSecret(bytes, exact: exactNeedles, tokens: tokenNeedles) {
+										valueMatches = true
+										fingerprint = Data(bytes)
+									}
+								}
+							}
+						}
+						if keyMatches || valueMatches {
+							matches.append((
+								candidate: HistoryPurgeCandidate(
+									entryId: entry.id,
+									environment: envChange.name,
+									key: keyChange.key,
+									side: item.side
+								),
+								valueFingerprint: fingerprint
+							))
+						}
 					}
 				}
 			}
 		}
-		_ = stored
-		_ = secretValues
-		for candidate in candidates {
-			guard let review = try? HistoryOperations.reviewRemoval(
-				self,
-				vaultId: vaultId,
-				entry: candidate.entryId,
-				environment: candidate.environment,
-				key: candidate.key,
-				side: candidate.side
-			) else { continue }
-			let selectable = review.places.enumerated().compactMap { idx, place in
-				place.current ? nil : idx
+		return matches
+	}
+
+	private func purgeConvertedValuesFromHistoryUnlocked(
+		vaultId: String,
+		convertedKeysByEnv: [String: Set<String>],
+		purgeValues: [SecretBytes],
+		purgeTokens: [SecretBytes]
+	) throws -> Int {
+		guard var stored = try loadHistoryStoredForPurgeUnlocked(vaultId: vaultId) else { return 0 }
+		let initialMatches = try findHistoryMatchesUnlocked(
+			stored: stored,
+			vaultId: vaultId,
+			convertedKeysByEnv: convertedKeysByEnv,
+			purgeValues: purgeValues,
+			purgeTokens: purgeTokens
+		)
+		guard !initialMatches.isEmpty else { return 0 }
+
+		// Deduplicate by exact revealed value so each distinct secret runs one
+		// reviewRemoval + history key rotation instead of O(occurrences).
+		var representativeCandidates: [HistoryPurgeCandidate] = []
+		var seenFingerprints = Set<Data>()
+		for match in initialMatches {
+			if let fp = match.valueFingerprint {
+				if seenFingerprints.insert(fp).inserted {
+					representativeCandidates.append(match.candidate)
+				}
+			} else {
+				representativeCandidates.append(match.candidate)
 			}
+		}
+
+		guard let valuesData = try readUnlocked(account: vaultId) else {
+			throw KeychainStoreError.integrityValidationFailed
+		}
+		let valuesSecret = valuesData.withUnsafeBytes { SecretBytes(copying: $0) }
+		var purgedCount = 0
+
+		for (idx, candidate) in representativeCandidates.enumerated() {
+			if idx > 0 {
+				guard let reloaded = try loadHistoryStoredForPurgeUnlocked(vaultId: vaultId) else { break }
+				stored = reloaded
+			}
+			let review: HistoryEngine.Review
+			do {
+				review = try HistoryEngine.reviewRemoval(
+					stored,
+					values: valuesSecret,
+					entry: candidate.entryId,
+					environment: candidate.environment,
+					key: candidate.key,
+					side: candidate.side
+				)
+			} catch where error.code == "history.already_removed" {
+				continue
+			} catch {
+				throw KeychainStoreError.brokered(code: error.code, message: error.message)
+			}
+
+			if let livePlace = review.places.first(where: \.current) {
+				throw KeychainStoreError.brokered(
+					code: "brokered.secret_still_in_values",
+					message: "Converted secret is still present in \(livePlace.environment).\(livePlace.key)."
+				)
+			}
+			let selectable = Array(review.places.indices)
 			guard !selectable.isEmpty else { continue }
-			try HistoryOperations.remove(self, vaultId: vaultId, review: review, selection: selectable)
+			guard let approval = try historyApproval(vaultId: vaultId) else {
+				throw KeychainStoreError.brokered(code: "history.unavailable", message: "The values’ approval couldn’t be confirmed.")
+			}
+			let writes: [HistoryEngine.RecordWrite]
+			do {
+				writes = try HistoryEngine.startRemoval(
+					stored,
+					values: valuesSecret,
+					review: review,
+					selection: selectable,
+					approval: approval
+				)
+			} catch {
+				throw KeychainStoreError.brokered(code: error.code, message: error.message)
+			}
+			try historyCommit(writes)
+			let known = Dictionary(stored.parts.compactMap { part in part.bytes.map { (part.part, $0) } }, uniquingKeysWith: { first, _ in first })
+			try HistoryRecorder.finishRunning(self, vaultId: vaultId, known: known)
 			purgedCount += selectable.count
 		}
 		return purgedCount
+	}
+
+	private func verifyNoConvertedSecretsInHistoryUnlocked(
+		vaultId: String,
+		convertedKeysByEnv: [String: Set<String>],
+		purgeValues: [SecretBytes],
+		purgeTokens: [SecretBytes]
+	) throws {
+		guard let stored = try loadHistoryStoredForPurgeUnlocked(vaultId: vaultId) else { return }
+		let remaining = try findHistoryMatchesUnlocked(
+			stored: stored,
+			vaultId: vaultId,
+			convertedKeysByEnv: convertedKeysByEnv,
+			purgeValues: purgeValues,
+			purgeTokens: purgeTokens
+		)
+		guard remaining.isEmpty else {
+			throw KeychainStoreError.brokered(
+				code: "brokered.history_purge_incomplete",
+				message: "Converted secret values remain in local history after purge."
+			)
+		}
+	}
+
+	private static func buildHistoryTokenNeedles(purgeTokens: [SecretBytes]) -> [[UInt8]] {
+		var result: [[UInt8]] = []
+		var seen = Set<Data>()
+		for token in purgeTokens {
+			let rawBytes = token.withUnsafeBytes { Array($0) }
+			guard rawBytes.count >= 4 else { continue }
+			if seen.insert(Data(rawBytes)).inserted {
+				result.append(rawBytes)
+			}
+			if let rawStr = String(bytes: rawBytes, encoding: .utf8),
+				let encoded = rawStr.addingPercentEncoding(withAllowedCharacters: .urlPasswordAllowed),
+				encoded != rawStr
+			{
+				let encBytes = Array(encoded.utf8)
+				if encBytes.count >= 4, seen.insert(Data(encBytes)).inserted {
+					result.append(encBytes)
+				}
+			}
+		}
+		return result
+	}
+
+	private static func bytesMatchSecret(_ haystack: [UInt8], exact: [[UInt8]], tokens: [[UInt8]]) -> Bool {
+		for needle in exact where haystack == needle {
+			return true
+		}
+		for token in tokens where token.count <= haystack.count {
+			if containsSubsequence(token, in: haystack) {
+				return true
+			}
+		}
+		return false
+	}
+
+	private static func containsSubsequence(_ needle: [UInt8], in haystack: [UInt8]) -> Bool {
+		guard !needle.isEmpty, haystack.count >= needle.count else { return false }
+		let limit = haystack.count - needle.count
+		for i in 0...limit {
+			var matched = true
+			for j in 0..<needle.count where haystack[i + j] != needle[j] {
+				matched = false
+				break
+			}
+			if matched { return true }
+		}
+		return false
+	}
+
+	private static func secretBytes(from string: String) -> SecretBytes {
+		var utf8 = Array(string.utf8)
+		defer { _ = memset_s(&utf8, utf8.count, 0, utf8.count) }
+		return utf8.withUnsafeBytes { SecretBytes(copying: $0) }
 	}
 
 	private func decodeRawEnvironments(_ data: Data) throws -> [String: [String: String]] {
@@ -999,16 +1824,35 @@ extension SharedKeychainStore {
 	}
 
 	/// Removes a legacy `~/.lpm/vaults/{vaultId}.enc` file without following
-	/// symlinks, ignoring `ENOENT`.
-	static func removeLegacyVaultFile(vaultId: String, home: LPMHome) {
+	/// symlinks, ignoring `ENOENT` and throwing on any other error.
+	static func removeLegacyVaultFileStrict(vaultId: String, home: LPMHome) throws {
 		guard EnvValidation.isSafeVaultId(vaultId) else { return }
 		let vaultsDir = home.url.appendingPathComponent("vaults", isDirectory: true)
 		let dirFD = vaultsDir.withUnsafeFileSystemRepresentation { path in
 			path.map { Darwin.open($0, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW) } ?? -1
 		}
-		guard dirFD >= 0 else { return }
+		if dirFD < 0 {
+			if errno == ENOENT { return }
+			throw KeychainStoreError.status(operation: "open legacy vaults folder", code: OSStatus(errno))
+		}
 		defer { _ = Darwin.close(dirFD) }
 		let fileName = "\(vaultId).enc"
-		_ = fileName.withCString { Darwin.unlinkat(dirFD, $0, 0) }
+		let status = fileName.withCString { Darwin.unlinkat(dirFD, $0, 0) }
+		if status != 0 && errno != ENOENT {
+			throw KeychainStoreError.status(operation: "delete legacy vault file", code: OSStatus(errno))
+		}
+	}
+
+	private static func legacyVaultFileExists(vaultId: String, home: LPMHome) -> Bool {
+		guard EnvValidation.isSafeVaultId(vaultId) else { return false }
+		let vaultsDir = home.url.appendingPathComponent("vaults", isDirectory: true)
+		let dirFD = vaultsDir.withUnsafeFileSystemRepresentation { path in
+			path.map { Darwin.open($0, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW) } ?? -1
+		}
+		guard dirFD >= 0 else { return false }
+		defer { _ = Darwin.close(dirFD) }
+		var info = stat()
+		let fileName = "\(vaultId).enc"
+		return fileName.withCString { Darwin.fstatat(dirFD, $0, &info, AT_SYMLINK_NOFOLLOW) } == 0
 	}
 }
