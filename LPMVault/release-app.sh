@@ -24,6 +24,7 @@ BUILD_NUMBER=""
 TEAM_ID="${LPM_TEAM_ID:-$DEFAULT_TEAM_ID}"
 SIGNING_IDENTITY="${LPM_SIGNING_IDENTITY:-$DEFAULT_SIGNING_IDENTITY}"
 PROVISIONING_PROFILE="${LPM_VAULT_PROVISIONING_PROFILE:-}"
+AGENT_PROVISIONING_PROFILE="${LPM_VAULT_AGENT_PROVISIONING_PROFILE:-}"
 NOTARY_PROFILE="${NOTARYTOOL_PROFILE:-}"
 NOTARY_KEY_PATH="${APPLE_NOTARY_KEY_PATH:-}"
 NOTARY_KEY_ID="${APPLE_NOTARY_KEY_ID:-}"
@@ -320,6 +321,7 @@ build_signed_app() {
 	ditto "$built_app" "$staged_app"
 	python3 "$SCRIPT_DIR/Scripts/validate-release-metadata.py" "$VERSION" "$BUILD_NUMBER" "$RELEASE_CHANNEL" "$RELEASE_VERSION" "$RELEASE_DATE" "$RELEASE_COMMIT" "$staged_app/Contents/Info.plist"
 	cp "$PROVISIONING_PROFILE" "$staged_app/Contents/embedded.provisionprofile"
+	bash "$SCRIPT_DIR/Scripts/sign-helpers.sh" "$staged_app" "$SIGNING_IDENTITY" --timestamp "$AGENT_PROVISIONING_PROFILE"
 	bash "$SCRIPT_DIR/Scripts/sign-sparkle.sh" "$staged_app" "$SIGNING_IDENTITY" --timestamp
 	bash "$APPLE_SERVICE_RETRY" codesign --force --timestamp --options runtime \
 		--entitlements "$SCRIPT_DIR/LPMVault.entitlements" \
@@ -380,6 +382,7 @@ verify_signed_app() {
 	if grep -Eq 'com\.apple\.security\.(get-task-allow|app-sandbox)' <<<"$entitlements"; then
 		fail "release signature contains a prohibited debug or sandbox entitlement"
 	fi
+	python3 "$SCRIPT_DIR/Scripts/verify-release-bundle.py" "$app_path" --architectures "arm64 x86_64"
 }
 
 notary_result_value() {

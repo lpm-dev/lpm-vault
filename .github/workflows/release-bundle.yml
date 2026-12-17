@@ -48,10 +48,13 @@ jobs:
           xcodebuild -project LPMVault/LPMVault.xcodeproj -scheme LPMVault -configuration Release -destination 'generic/platform=macOS' -derivedDataPath build-check ARCHS="$ARCHITECTURES" CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO COMPILER_INDEX_STORE_ENABLE=NO SWIFT_TREAT_WARNINGS_AS_ERRORS=YES GCC_TREAT_WARNINGS_AS_ERRORS=YES build
           python3 LPMVault/Scripts/verify-update-config.py 'build-check/Build/Products/Release/LPM Vault.app/Contents/Info.plist'
       - name: Verify nested signing
+        env:
+          ARCHITECTURES: ${{ inputs.architectures }}
         run: |
+          bash LPMVault/Scripts/sign-helpers.sh 'build-check/Build/Products/Release/LPM Vault.app' - --timestamp=none
           bash LPMVault/Scripts/sign-sparkle.sh 'build-check/Build/Products/Release/LPM Vault.app' - --timestamp=none
-          codesign --force --sign - 'build-check/Build/Products/Release/LPM Vault.app'
-          codesign --verify --deep --strict 'build-check/Build/Products/Release/LPM Vault.app'
+          codesign --force --options runtime --timestamp=none --entitlements LPMVault/LPMVault.entitlements --sign - 'build-check/Build/Products/Release/LPM Vault.app'
+          python3 LPMVault/Scripts/verify-release-bundle.py 'build-check/Build/Products/Release/LPM Vault.app' --architectures "$ARCHITECTURES"
       - name: Record release build input timestamps
         run: python3 LPMVault/Scripts/ci-cache-key.py release --record-source-times
       - name: Save release dependencies and intermediates

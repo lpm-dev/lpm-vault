@@ -1,0 +1,271 @@
+import Darwin
+import Foundation
+
+enum AgentListenerError: Error, Equatable, Sendable {
+	case portOutOfRange(UInt16)
+	case bindFailed(port: UInt16, errno: Int32)
+	case listenFailed(port: UInt16, errno: Int32)
+	case portAlreadyInUse(UInt16)
+}
+
+/// Owns loopback TCP listeners bound by the Agent in `23552..=23615` so Relay
+/// restarts receive the exact same descriptors via `xpc_fd_create` without
+/// losing ports or hitting `EADDRINUSE`. Also dials allowlisted local
+/// Unix-domain PostgreSQL sockets on behalf of the sandboxed Relay.
+final class AgentListenerManager: @unchecked Sendable {
+	static let portBlockStart: UInt16 = 23552
+	static let portBlockEnd: UInt16 = 23615
+
+	private struct SharedHttpListener {
+		let fd: Int32
+		var sessionIds: Set<String>
+	}
+
+	private let lock = NSLock()
+	private var pgListenersBySession: [String: [UInt16: Int32]] = [:]
+	private var sharedHttpListenersByPort: [UInt16: SharedHttpListener] = [:]
+	private var httpPortBySession: [String: UInt16] = [:]
+	private var allowedUnixSocketsBySession: [String: [String: String]] = [:]
+
+	deinit {
+		closeAll()
+	}
+
+	static func isInPortBlock(_ port: UInt16) -> Bool {
+		port >= portBlockStart && port <= portBlockEnd
+	}
+
+	/// Ensures all listening sockets for `sessionId` are bound and owned by the
+	/// Agent, returning their raw descriptors (owned by this manager) ready to
+	/// wrap with `xpc_fd_create`.
+	func bindForSession(
+		sessionId: String,
+		pgPorts: [UInt16],
+		httpPort: UInt16?,
+		allowResumeReusePorts: Set<UInt16> = [],
+		unixSocketBindings: [String: String] = [:]
+	) throws(AgentListenerError) -> [Int32] {
+		for port in pgPorts where !Self.isInPortBlock(port) {
+			throw .portOutOfRange(port)
+		}
+		if let httpPort, !Self.isInPortBlock(httpPort) {
+			throw .portOutOfRange(httpPort)
+		}
+
+		lock.lock()
+		defer { lock.unlock() }
+
+		var newlyBoundPg: [UInt16: Int32] = [:]
+		var newlyBoundHttp: (port: UInt16, fd: Int32)?
+
+		do {
+			for port in pgPorts {
+				if let existing = pgListenersBySession[sessionId]?[port] {
+					newlyBoundPg[port] = existing
+				} else {
+					let allowReuse = allowResumeReusePorts.contains(port)
+					let fd = try Self.createLoopbackListener(port: port, allowReuseAfterProbe: allowReuse)
+					newlyBoundPg[port] = fd
+				}
+			}
+
+			var resultFds = pgPorts.compactMap { newlyBoundPg[$0] }
+
+			if let httpPort {
+				if var shared = sharedHttpListenersByPort[httpPort] {
+					shared.sessionIds.insert(sessionId)
+					sharedHttpListenersByPort[httpPort] = shared
+					httpPortBySession[sessionId] = httpPort
+					resultFds.append(shared.fd)
+				} else {
+					let fd = try Self.createLoopbackListener(port: httpPort, allowReuseAfterProbe: false)
+					newlyBoundHttp = (httpPort, fd)
+					sharedHttpListenersByPort[httpPort] = SharedHttpListener(fd: fd, sessionIds: [sessionId])
+					httpPortBySession[sessionId] = httpPort
+					resultFds.append(fd)
+				}
+			}
+
+			pgListenersBySession[sessionId] = newlyBoundPg
+			if !unixSocketBindings.isEmpty {
+				allowedUnixSocketsBySession[sessionId] = unixSocketBindings
+			}
+			return resultFds
+		} catch {
+			let priorPg = pgListenersBySession[sessionId] ?? [:]
+			for (port, fd) in newlyBoundPg where priorPg[port] != fd {
+				Darwin.close(fd)
+			}
+			if let newlyBoundHttp {
+				sharedHttpListenersByPort.removeValue(forKey: newlyBoundHttp.port)
+				httpPortBySession.removeValue(forKey: sessionId)
+				Darwin.close(newlyBoundHttp.fd)
+			}
+			throw error
+		}
+	}
+
+	/// Returns all Agent-owned listener descriptors for an active session so a
+	/// restarted Relay can be re-granted the exact same listening sockets.
+	func listenerFds(forSession sessionId: String) -> [Int32] {
+		lock.withLock {
+			var fds: [Int32] = []
+			if let pg = pgListenersBySession[sessionId] {
+				for port in pg.keys.sorted() {
+					if let fd = pg[port] {
+						fds.append(fd)
+					}
+				}
+			}
+			if let httpPort = httpPortBySession[sessionId],
+				let shared = sharedHttpListenersByPort[httpPort]
+			{
+				fds.append(shared.fd)
+			}
+			return fds
+		}
+	}
+
+	func releaseSession(_ sessionId: String) {
+		lock.withLock {
+			if let pg = pgListenersBySession.removeValue(forKey: sessionId) {
+				for fd in pg.values {
+					Darwin.close(fd)
+				}
+			}
+			if let httpPort = httpPortBySession.removeValue(forKey: sessionId),
+				var shared = sharedHttpListenersByPort[httpPort]
+			{
+				shared.sessionIds.remove(sessionId)
+				if shared.sessionIds.isEmpty {
+					sharedHttpListenersByPort.removeValue(forKey: httpPort)
+					Darwin.close(shared.fd)
+				} else {
+					sharedHttpListenersByPort[httpPort] = shared
+				}
+			}
+			allowedUnixSocketsBySession.removeValue(forKey: sessionId)
+		}
+	}
+
+	func closeAll() {
+		lock.withLock {
+			for pg in pgListenersBySession.values {
+				for fd in pg.values {
+					Darwin.close(fd)
+				}
+			}
+			pgListenersBySession.removeAll()
+			for shared in sharedHttpListenersByPort.values {
+				Darwin.close(shared.fd)
+			}
+			sharedHttpListenersByPort.removeAll()
+			httpPortBySession.removeAll()
+			allowedUnixSocketsBySession.removeAll()
+		}
+	}
+
+	/// Dials a local Unix-domain PostgreSQL upstream socket ONLY if
+	/// `(sessionId, bindingId, socketPath)` exactly matches an active binding.
+	func dialAllowlistedUnixSocket(sessionId: String, bindingId: String, socketPath: String) -> Int32 {
+		let allowed: Bool = lock.withLock {
+			allowedUnixSocketsBySession[sessionId]?[bindingId] == socketPath
+		}
+		guard allowed, socketPath.hasPrefix("/"), !socketPath.contains("\0") else {
+			return -1
+		}
+		return Self.connectUnixSocket(path: socketPath)
+	}
+
+	private static func createLoopbackListener(port: UInt16, allowReuseAfterProbe: Bool) throws(AgentListenerError) -> Int32 {
+		if allowReuseAfterProbe && isLoopbackPortListening(port: port) {
+			throw .portAlreadyInUse(port)
+		}
+
+		let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
+		guard fd >= 0 else {
+			throw .bindFailed(port: port, errno: errno)
+		}
+		_ = fcntl(fd, F_SETFD, FD_CLOEXEC)
+
+		if allowReuseAfterProbe {
+			var one: Int32 = 1
+			_ = setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, socklen_t(MemoryLayout<Int32>.size))
+		}
+
+		var addr = sockaddr_in()
+		addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+		addr.sin_family = sa_family_t(AF_INET)
+		addr.sin_port = port.bigEndian
+		addr.sin_addr = in_addr(s_addr: UInt32(INADDR_LOOPBACK).bigEndian)
+
+		let bindRc = withUnsafePointer(to: &addr) { ptr in
+			ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+				Darwin.bind(fd, sa, socklen_t(MemoryLayout<sockaddr_in>.size))
+			}
+		}
+		guard bindRc == 0 else {
+			let err = errno
+			Darwin.close(fd)
+			throw .bindFailed(port: port, errno: err)
+		}
+
+		guard Darwin.listen(fd, 128) == 0 else {
+			let err = errno
+			Darwin.close(fd)
+			throw .listenFailed(port: port, errno: err)
+		}
+		return fd
+	}
+
+	private static func isLoopbackPortListening(port: UInt16) -> Bool {
+		let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
+		guard fd >= 0 else { return true }
+		defer { Darwin.close(fd) }
+		_ = fcntl(fd, F_SETFD, FD_CLOEXEC)
+
+		var addr = sockaddr_in()
+		addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+		addr.sin_family = sa_family_t(AF_INET)
+		addr.sin_port = port.bigEndian
+		addr.sin_addr = in_addr(s_addr: UInt32(INADDR_LOOPBACK).bigEndian)
+
+		let rc = withUnsafePointer(to: &addr) { ptr in
+			ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+				Darwin.connect(fd, sa, socklen_t(MemoryLayout<sockaddr_in>.size))
+			}
+		}
+		return rc == 0
+	}
+
+	private static func connectUnixSocket(path: String) -> Int32 {
+		let utf8 = Array(path.utf8)
+		var addr = sockaddr_un()
+		let maxLen = MemoryLayout.size(ofValue: addr.sun_path)
+		guard utf8.count < maxLen else { return -1 }
+
+		let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
+		guard fd >= 0 else { return -1 }
+		_ = fcntl(fd, F_SETFD, FD_CLOEXEC)
+
+		addr.sun_len = UInt8(MemoryLayout<sockaddr_un>.size)
+		addr.sun_family = sa_family_t(AF_UNIX)
+		withUnsafeMutableBytes(of: &addr.sun_path) { raw in
+			raw.initializeMemory(as: UInt8.self, repeating: 0)
+			for (idx, byte) in utf8.enumerated() {
+				raw[idx] = byte
+			}
+		}
+
+		let rc = withUnsafePointer(to: &addr) { ptr in
+			ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+				Darwin.connect(fd, sa, socklen_t(MemoryLayout<sockaddr_un>.size))
+			}
+		}
+		guard rc == 0 else {
+			Darwin.close(fd)
+			return -1
+		}
+		return fd
+	}
+}

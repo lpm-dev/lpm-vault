@@ -14,7 +14,8 @@ SPARKLE_LICENSE_SHA256 = '389a4e4e9a32f059775b13a06e25a591445ba229d2838d26dd3e7c
 
 class CreditsTests(unittest.TestCase):
     def test_credits_html_is_generated_from_the_bundled_notices(self):
-        expected = credits.credits(credits.SPARKLE_LICENSE.read_text(), credits.ENGINE_NOTICES.read_text())
+        notices = [path.read_text() for path in credits.BUNDLE_NOTICES if path.is_file()]
+        expected = credits.credits(credits.SPARKLE_LICENSE.read_text(), notices[0], *notices[1:])
         self.assertEqual(credits.CREDITS.read_text(), expected, 'run python3 LPMVault/Scripts/generate-credits.py')
 
     def test_the_sparkle_license_is_the_pinned_versions(self):

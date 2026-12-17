@@ -1,0 +1,521 @@
+import Foundation
+import LocalAuthentication
+import Security
+
+enum AgentKeychainGroup {
+	static let teamID = "823S8YKMRW"
+	static let broker = "\(teamID).dev.lpm.vault.broker"
+	static let shared = "\(teamID).dev.lpm.vault.shared"
+	static let brokerBaseService = "dev.lpm.vault.broker"
+	static let sharedBaseService = "dev.lpm.vault"
+
+	static let persistentStateAccount = "persistent-state"
+	static let sessionLogAccount = "session-log"
+	static let transactionMarkerAccount = "__vault_transaction_v3__"
+	static let transactionStagePrefix = "__vault_transaction_stage_v3__:"
+	static let companionMarkerPrefix = "__vault_features_v1__:"
+	static let companionRecordPrefix = "__vault_record_v1__:"
+
+	static func brokerService(credentialScope: String?) -> String {
+		if let scope = credentialScope, !scope.isEmpty {
+			return "\(brokerBaseService):\(scope)"
+		}
+		return brokerBaseService
+	}
+
+	static func sharedService(credentialScope: String?) -> String {
+		if let scope = credentialScope, !scope.isEmpty {
+			return "\(sharedBaseService):\(scope)"
+		}
+		return sharedBaseService
+	}
+
+	static func base64UrlVaultId(_ vaultId: String) -> String {
+		Data(vaultId.utf8)
+			.base64EncodedString()
+			.replacingOccurrences(of: "+", with: "-")
+			.replacingOccurrences(of: "/", with: "_")
+			.replacingOccurrences(of: "=", with: "")
+	}
+
+	static func bindingsAccount(vaultId: String) -> String {
+		"bindings:\(base64UrlVaultId(vaultId))"
+	}
+
+	static func credentialsAccount(vaultId: String) -> String {
+		"credentials:\(base64UrlVaultId(vaultId))"
+	}
+
+	static func protectionAccount(vaultId: String) -> String {
+		"protection:\(base64UrlVaultId(vaultId))"
+	}
+
+	static func sharedMarkerAccount(vaultId: String) -> String {
+		"\(companionMarkerPrefix)\(base64UrlVaultId(vaultId))"
+	}
+
+	static func sharedRecordAccount(kind: String, vaultId: String) -> String {
+		"\(companionRecordPrefix)\(kind):\(base64UrlVaultId(vaultId))"
+	}
+}
+
+enum AgentKeychainAccessClass: String, Codable, Equatable, Sendable {
+	case automatic
+	case requireApproval = "require_approval"
+	case contradictory
+}
+
+enum AgentWriteAccessIntent: String, Codable, Equatable, Sendable {
+	case keepExisting = "keep_existing"
+	case automatic
+	case requireApproval = "require_approval"
+}
+
+enum AgentKeychainError: Error, Equatable, Sendable {
+	case itemNotFound
+	case macLocked
+	case authFailed
+	case accessDenied
+	case osStatus(OSStatus)
+	case invalidPayload(String)
+}
+
+struct AgentKeychainAttributes: Equatable, Sendable {
+	let access: AgentKeychainAccessClass
+	let mdatFingerprint: String
+}
+
+/// Explicit-group Data Protection Keychain accessor for `LPM Vault Agent.app`.
+/// Every `SecItem*` call names its exact `kSecAttrAccessGroup` (`.broker` or `.shared`).
+final class AgentKeychainAccess: @unchecked Sendable {
+	func readItem(
+		group: String,
+		service: String,
+		account: String,
+		authContext: LAContext?,
+		nonInteractive: Bool
+	) throws(AgentKeychainError) -> (data: AgentSecretBytes, access: AgentKeychainAccessClass, mdat: String)? {
+		var query: [String: Any] = [
+			kSecClass as String: kSecClassGenericPassword,
+			kSecAttrAccessGroup as String: group,
+			kSecAttrService as String: service,
+			kSecAttrAccount as String: account,
+			kSecAttrSynchronizable as String: kCFBooleanFalse!,
+			kSecUseDataProtectionKeychain as String: true,
+			kSecReturnData as String: true,
+			kSecReturnAttributes as String: true,
+		]
+		if let authContext {
+			query[kSecUseAuthenticationContext as String] = authContext
+		} else if nonInteractive {
+			let ctx = LAContext()
+			ctx.interactionNotAllowed = true
+			query[kSecUseAuthenticationContext as String] = ctx
+		}
+
+		var result: CFTypeRef?
+		let status = SecItemCopyMatching(query as CFDictionary, &result)
+		if status == errSecItemNotFound {
+			return nil
+		}
+		if status != errSecSuccess {
+			throw mapStatus(status)
+		}
+		guard let dict = result as? [String: Any],
+			let data = dict[kSecValueData as String] as? Data
+		else {
+			throw .invalidPayload("missing_keychain_data")
+		}
+		let secret = AgentSecretBytes(copying: data)
+		let access = classifyAccess(attributes: dict)
+		let mdat = formatMdat(attributes: dict)
+		return (secret, access, mdat)
+	}
+
+	func readAttributes(
+		group: String,
+		service: String,
+		account: String
+	) throws(AgentKeychainError) -> AgentKeychainAttributes? {
+		let ctx = LAContext()
+		ctx.interactionNotAllowed = true
+		let query: [String: Any] = [
+			kSecClass as String: kSecClassGenericPassword,
+			kSecAttrAccessGroup as String: group,
+			kSecAttrService as String: service,
+			kSecAttrAccount as String: account,
+			kSecAttrSynchronizable as String: kCFBooleanFalse!,
+			kSecUseDataProtectionKeychain as String: true,
+			kSecUseAuthenticationContext as String: ctx,
+			kSecReturnAttributes as String: true,
+		]
+		var result: CFTypeRef?
+		let status = SecItemCopyMatching(query as CFDictionary, &result)
+		if status == errSecItemNotFound {
+			return nil
+		}
+		if status != errSecSuccess {
+			throw mapStatus(status)
+		}
+		guard let dict = result as? [String: Any] else {
+			throw .invalidPayload("missing_keychain_attributes")
+		}
+		return AgentKeychainAttributes(
+			access: classifyAccess(attributes: dict),
+			mdatFingerprint: formatMdat(attributes: dict)
+		)
+	}
+
+	func listAccounts(
+		group: String,
+		service: String,
+		matchingAccounts: Set<String>? = nil
+	) throws(AgentKeychainError) -> [(String, AgentKeychainAccessClass)] {
+		let ctx = LAContext()
+		ctx.interactionNotAllowed = true
+		let query: [String: Any] = [
+			kSecClass as String: kSecClassGenericPassword,
+			kSecAttrAccessGroup as String: group,
+			kSecAttrService as String: service,
+			kSecAttrSynchronizable as String: kCFBooleanFalse!,
+			kSecUseDataProtectionKeychain as String: true,
+			kSecUseAuthenticationContext as String: ctx,
+			kSecReturnAttributes as String: true,
+			kSecMatchLimit as String: kSecMatchLimitAll,
+		]
+		var result: CFTypeRef?
+		let status = SecItemCopyMatching(query as CFDictionary, &result)
+		if status == errSecItemNotFound {
+			return []
+		}
+		if status != errSecSuccess {
+			throw mapStatus(status)
+		}
+		guard let dicts = result as? [[String: Any]] else {
+			return []
+		}
+		var out: [(String, AgentKeychainAccessClass)] = []
+		for dict in dicts {
+			guard let account = dict[kSecAttrAccount as String] as? String else { continue }
+			if let matchingAccounts, !matchingAccounts.contains(account) {
+				continue
+			}
+			out.append((account, classifyAccess(attributes: dict)))
+		}
+		return out.sorted { $0.0 < $1.0 }
+	}
+
+	func writeItem(
+		group: String,
+		service: String,
+		account: String,
+		secret: AgentSecretBytes,
+		accessIntent: AgentWriteAccessIntent,
+		authContext: LAContext?,
+		addOnly: Bool
+	) throws(AgentKeychainError) -> Bool {
+		let existingAttrs = try readAttributes(group: group, service: service, account: account)
+		if addOnly && existingAttrs != nil {
+			return false
+		}
+
+		let desiredRequireApproval: Bool
+		switch accessIntent {
+		case .keepExisting:
+			desiredRequireApproval = (existingAttrs?.access == .requireApproval)
+		case .automatic:
+			desiredRequireApproval = false
+		case .requireApproval:
+			desiredRequireApproval = true
+		}
+
+		let needsReplace = existingAttrs == nil
+			|| (accessIntent != .keepExisting && (existingAttrs?.access == .requireApproval) != desiredRequireApproval)
+
+		let dataCopy = secret.copiedData()
+
+		if !needsReplace, existingAttrs != nil {
+			var query: [String: Any] = [
+				kSecClass as String: kSecClassGenericPassword,
+				kSecAttrAccessGroup as String: group,
+				kSecAttrService as String: service,
+				kSecAttrAccount as String: account,
+				kSecAttrSynchronizable as String: kCFBooleanFalse!,
+				kSecUseDataProtectionKeychain as String: true,
+			]
+			if let authContext {
+				query[kSecUseAuthenticationContext as String] = authContext
+			}
+			let update: [String: Any] = [kSecValueData as String: dataCopy]
+			let status = SecItemUpdate(query as CFDictionary, update as CFDictionary)
+			if status != errSecSuccess {
+				throw mapStatus(status)
+			}
+			return true
+		}
+
+		if existingAttrs != nil {
+			_ = try deleteItem(group: group, service: service, account: account, authContext: authContext)
+		}
+
+		var attrs: [String: Any] = [
+			kSecClass as String: kSecClassGenericPassword,
+			kSecAttrAccessGroup as String: group,
+			kSecAttrService as String: service,
+			kSecAttrAccount as String: account,
+			kSecAttrSynchronizable as String: kCFBooleanFalse!,
+			kSecUseDataProtectionKeychain as String: true,
+			kSecValueData as String: dataCopy,
+		]
+		if desiredRequireApproval {
+			var cfError: Unmanaged<CFError>?
+			guard let accessControl = SecAccessControlCreateWithFlags(
+				nil,
+				kSecAttrAccessibleWhenUnlockedThisDeviceOnly,
+				.userPresence,
+				&cfError
+			) else {
+				throw .accessDenied
+			}
+			attrs[kSecAttrAccessControl as String] = accessControl
+		} else {
+			attrs[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
+		}
+		if let authContext {
+			attrs[kSecUseAuthenticationContext as String] = authContext
+		}
+		let status = SecItemAdd(attrs as CFDictionary, nil)
+		if status != errSecSuccess {
+			throw mapStatus(status)
+		}
+		return true
+	}
+
+	@discardableResult
+	func deleteItem(
+		group: String,
+		service: String,
+		account: String,
+		authContext: LAContext?
+	) throws(AgentKeychainError) -> Bool {
+		var query: [String: Any] = [
+			kSecClass as String: kSecClassGenericPassword,
+			kSecAttrAccessGroup as String: group,
+			kSecAttrService as String: service,
+			kSecAttrAccount as String: account,
+			kSecAttrSynchronizable as String: kCFBooleanFalse!,
+			kSecUseDataProtectionKeychain as String: true,
+		]
+		if let authContext {
+			query[kSecUseAuthenticationContext as String] = authContext
+		}
+		let status = SecItemDelete(query as CFDictionary)
+		if status == errSecItemNotFound {
+			return false
+		}
+		if status != errSecSuccess {
+			throw mapStatus(status)
+		}
+		return true
+	}
+
+	private func classifyAccess(attributes: [String: Any]) -> AgentKeychainAccessClass {
+		if attributes[kSecAttrAccessControl as String] != nil {
+			return .requireApproval
+		}
+		return .automatic
+	}
+
+	private func formatMdat(attributes: [String: Any]) -> String {
+		if let date = attributes[kSecAttrModificationDate as String] as? Date {
+			return String(format: "%.6f", date.timeIntervalSince1970)
+		}
+		return "none"
+	}
+
+	private func mapStatus(_ status: OSStatus) -> AgentKeychainError {
+		switch status {
+		case errSecItemNotFound:
+			return .itemNotFound
+		case errSecInteractionNotAllowed:
+			return .macLocked
+		case errSecAuthFailed, errSecUserCanceled:
+			return .authFailed
+		case errSecMissingEntitlement:
+			return .accessDenied
+		default:
+			return .osStatus(status)
+		}
+	}
+}
+
+/// Environment-class projection & cross-class taint computation for stored
+/// values and personal-overrides blobs.
+enum AgentBlobProjector {
+	private static let settingWords: Set<String> = [
+		"true", "false", "null", "development", "production", "staging", "test", "preview",
+		"info", "debug", "warn", "error", "localhost", "127.0.0.1", "0.0.0.0", "::1",
+	]
+
+	static func classifyEnvironment(_ name: String, sensitiveEnvironments: Set<String>) -> String {
+		if sensitiveEnvironments.contains(name) {
+			return "production"
+		}
+		let lower = name.lowercased()
+		if lower == "live" || lower == "prod" || lower == "production" {
+			return "production"
+		}
+		return "development"
+	}
+
+	struct ProjectedResult: @unchecked Sendable {
+		let data: AgentSecretBytes
+		let projected: Bool
+		let crossClassTaintedKeys: [[String]]
+	}
+
+	static func projectValuesBlob(
+		raw: AgentSecretBytes,
+		sensitiveEnvironments: Set<String>,
+		allowedClasses: Set<String>
+	) -> ProjectedResult? {
+		let rawData = raw.copiedData()
+		guard let root = try? JSONSerialization.jsonObject(with: rawData) as? [String: Any],
+			let environments = root["environments"] as? [String: Any]
+		else {
+			return nil
+		}
+		var kept: [String: Any] = [:]
+		var excludedSecrets: [String] = []
+		var omittedAny = false
+
+		for (envName, envValue) in environments {
+			let envClass = classifyEnvironment(envName, sensitiveEnvironments: sensitiveEnvironments)
+			if allowedClasses.contains(envClass) {
+				kept[envName] = envValue
+			} else {
+				omittedAny = true
+				if let map = envValue as? [String: String] {
+					for (_, val) in map where isTaintingSecret(val) {
+						excludedSecrets.append(val)
+					}
+				}
+			}
+		}
+
+		if !omittedAny {
+			return ProjectedResult(data: raw, projected: false, crossClassTaintedKeys: [])
+		}
+
+		var tainted: [[String]] = []
+		if !excludedSecrets.isEmpty {
+			for (envName, envValue) in kept {
+				guard let map = envValue as? [String: String] else { continue }
+				for (key, val) in map {
+					if matchesAnyExcludedSecret(val, secrets: excludedSecrets) {
+						tainted.append([envName, key])
+					}
+				}
+			}
+			tainted.sort { ($0[0], $0[1]) < ($1[0], $1[1]) }
+		}
+
+		let projectedRoot: [String: Any] = ["environments": kept]
+		guard let encoded = try? JSONSerialization.data(withJSONObject: projectedRoot, options: [.sortedKeys]) else {
+			return nil
+		}
+		return ProjectedResult(
+			data: AgentSecretBytes(copying: encoded),
+			projected: true,
+			crossClassTaintedKeys: tainted
+		)
+	}
+
+	static func projectOverridesRecord(
+		expectedVaultId: String,
+		raw: AgentSecretBytes,
+		sensitiveEnvironments: Set<String>,
+		allowedClasses: Set<String>
+	) -> ProjectedResult? {
+		let rawData = raw.copiedData()
+		guard let root = try? JSONSerialization.jsonObject(with: rawData) as? [String: Any],
+			let schemaVersion = root["schemaVersion"] as? Int,
+			(schemaVersion == 1 || schemaVersion == 2),
+			let vaultId = root["vaultId"] as? String,
+			vaultId == expectedVaultId,
+			let environments = root["environments"] as? [String: Any]
+		else {
+			return nil
+		}
+		var kept: [String: Any] = [:]
+		var omittedAny = false
+		for (envName, envValue) in environments {
+			let envClass = classifyEnvironment(envName, sensitiveEnvironments: sensitiveEnvironments)
+			if allowedClasses.contains(envClass) {
+				kept[envName] = envValue
+			} else {
+				omittedAny = true
+			}
+		}
+		if !omittedAny {
+			return ProjectedResult(data: raw, projected: false, crossClassTaintedKeys: [])
+		}
+		let projectedRoot: [String: Any] = [
+			"schemaVersion": schemaVersion,
+			"vaultId": vaultId,
+			"environments": kept,
+		]
+		guard let encoded = try? JSONSerialization.data(withJSONObject: projectedRoot, options: [.sortedKeys]) else {
+			return nil
+		}
+		return ProjectedResult(
+			data: AgentSecretBytes(copying: encoded),
+			projected: true,
+			crossClassTaintedKeys: []
+		)
+	}
+
+	private static func isTaintingSecret(_ value: String) -> Bool {
+		let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+		guard trimmed.utf8.count >= 4 else { return false }
+		if settingWords.contains(trimmed.lowercased()) { return false }
+		if trimmed.count <= 6, trimmed.allSatisfy(\.isASCII), Int(trimmed) != nil {
+			return false
+		}
+		return true
+	}
+
+	private static func matchesAnyExcludedSecret(_ candidate: String, secrets: [String]) -> Bool {
+		for secret in secrets {
+			if secret.utf8.count <= 8 {
+				if containsAtWordBoundary(haystack: candidate, needle: secret) {
+					return true
+				}
+			} else if candidate.contains(secret) {
+				return true
+			}
+		}
+		return false
+	}
+
+	private static func containsAtWordBoundary(haystack: String, needle: String) -> Bool {
+		var searchStart = haystack.startIndex
+		while let range = haystack.range(of: needle, range: searchStart..<haystack.endIndex) {
+			let leftOk: Bool = {
+				guard range.lowerBound > haystack.startIndex else { return true }
+				let prev = haystack[haystack.index(before: range.lowerBound)]
+				return !(prev.isLetter || prev.isNumber || prev == "_")
+			}()
+			let rightOk: Bool = {
+				guard range.upperBound < haystack.endIndex else { return true }
+				let next = haystack[range.upperBound]
+				return !(next.isLetter || next.isNumber || next == "_")
+			}()
+			if leftOk && rightOk {
+				return true
+			}
+			searchStart = haystack.index(after: range.lowerBound)
+		}
+		return false
+	}
+}

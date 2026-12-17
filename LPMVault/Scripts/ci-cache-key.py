@@ -10,6 +10,17 @@ import re
 import subprocess
 import time
 
+VENDOR_PROVENANCES = (
+    'LPMVault/Vendor/EnvEngine/provenance.json',
+    'LPMVault/Vendor/AgentCore/provenance.json',
+    'LPMVault/Vendor/RelayCore/provenance.json',
+)
+VENDOR_XCFRAMEWORKS = (
+    'LPMVault/Vendor/EnvEngine/LPMEnv.xcframework',
+    'LPMVault/Vendor/AgentCore/LPMAgentCore.xcframework',
+    'LPMVault/Vendor/RelayCore/LPMRelayCore.xcframework',
+)
+
 
 def fingerprint(root, files):
     digest = hashlib.sha256()
@@ -23,6 +34,19 @@ def fingerprint(root, files):
     return digest.hexdigest()
 
 
+def present_provenances(root):
+    return [root / rel for rel in VENDOR_PROVENANCES if (root / rel).is_file()]
+
+
+def files_under(root, folders):
+    result = []
+    for folder in folders:
+        directory = root / 'LPMVault' / folder
+        if directory.is_dir():
+            result.extend(p for p in directory.rglob('*') if p.is_file())
+    return result
+
+
 def cache_files(kind, root):
     # Each kind follows the workflow that holds its build command, whose
     # flags decide whether intermediates are compatible.
@@ -31,20 +55,19 @@ def cache_files(kind, root):
     # A Swift or release build restores a cache built with another engine, as
     # with other sources: the engine's changed files get timestamps that make
     # the build redo what depends on them, so a re-export needn't start cold.
-    engine = root / 'LPMVault/Vendor/EnvEngine/provenance.json'
+    provenances = present_provenances(root)
     if kind == 'engine':
-        inputs = common + [workflows / 'ci.yml', engine, root / 'LPMVault/Scripts/verify-env-engine.py']
+        inputs = common + [workflows / 'ci.yml', *provenances, root / 'LPMVault/Scripts/verify-env-engine.py']
         sources = inputs
     elif kind == 'swift':
         inputs = common + [workflows / 'swift-tests.yml', root / 'LPMVault/Package.swift', root / 'LPMVault/Package.resolved']
-        sources = [engine] + [p for folder in ['Sources', 'Tests']
-                              for p in (root / 'LPMVault' / folder).rglob('*') if p.is_file()]
+        sources = provenances + files_under(root, ['Sources', 'AgentSources', 'RelaySources', 'Tests', 'AgentTests', 'RelayTests'])
     elif kind == 'release':
         project = root / 'LPMVault/LPMVault.xcodeproj'
         inputs = common + [workflows / 'release-bundle.yml', project / 'project.pbxproj', root / 'LPMVault/Info.plist']
         inputs += [p for p in project.rglob('*') if p.is_file() and
                    (p.suffix == '.xcscheme' or p.name == 'Package.resolved')]
-        sources = [engine] + [p for p in (root / 'LPMVault/Sources').rglob('*') if p.is_file()]
+        sources = provenances + files_under(root, ['Sources', 'AgentSources', 'RelaySources', 'LaunchAgents'])
         sources += [p for p in (root / 'LPMVault').glob('*') if p.suffix in ['.entitlements', '.xcconfig']]
     else:
         raise ValueError('Unknown cache kind: ' + kind)
@@ -60,8 +83,12 @@ def cache_identity(kind, root, toolchain):
 
 def timestamp_inputs(kind, root):
     inputs, sources = cache_files(kind, root)
-    engine = root / 'LPMVault/Vendor/EnvEngine/LPMEnv.xcframework'
-    return set(inputs + sources + [path for path in engine.rglob('*') if path.is_file()])
+    framework_files = []
+    for rel in VENDOR_XCFRAMEWORKS:
+        directory = root / rel
+        if directory.is_dir():
+            framework_files.extend(path for path in directory.rglob('*') if path.is_file())
+    return set(inputs + sources + framework_files)
 
 
 def source_times(kind, root, restore):
