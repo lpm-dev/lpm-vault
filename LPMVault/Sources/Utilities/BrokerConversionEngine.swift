@@ -153,6 +153,7 @@ struct ParsedPostgresCredential: Equatable, Sendable {
 	let connectionMode: ProjectBindingsRecord.PgConnectionMode
 	let trustPreset: ProjectBindingsRecord.PgUpstreamTrust
 	let sslmode: String?
+	let sslRootCertPath: String?
 	let plaintextLoopback: Bool
 	let requireChannelBinding: Bool
 	let requireAuth: String?
@@ -169,17 +170,27 @@ struct ParsedPostgresCredential: Equatable, Sendable {
 		case jdbc
 	}
 
+	private static func sanitizeDisplayComponent(_ raw: String) -> String {
+		String(raw.unicodeScalars.map { scalar -> Character in
+			let v = scalar.value
+			return (v < 0x20 || v == 0x7F || (v >= 0x80 && v <= 0x9F)) ? "_" : Character(scalar)
+		})
+	}
+
 	var hiddenDisplayForm: String {
-		let hostPart = host.contains(":") ? "[\(host)]" : host
-		var base = "postgresql://\(username):[hidden]@\(hostPart):\(port)/\(database)"
+		let safeUser = Self.sanitizeDisplayComponent(username)
+		let safeHost = Self.sanitizeDisplayComponent(host)
+		let safeDb = Self.sanitizeDisplayComponent(database)
+		let hostPart = safeHost.contains(":") ? "[\(safeHost)]" : safeHost
+		var base = "postgresql://\(safeUser):[hidden]@\(hostPart):\(port)/\(safeDb)"
 		let approved = ["sslmode", "pgbouncer", "schema", "connection_limit", "application_name", "connect_timeout"]
 		var parts: [String] = []
 		var hadOther = false
-		if let sslmode { parts.append("sslmode=\(sslmode)") }
+		if let sslmode { parts.append("sslmode=\(Self.sanitizeDisplayComponent(sslmode))") }
 		for (k, v) in keptParameters.sorted(by: { $0.key < $1.key }) {
 			if k.lowercased() == "sslmode" { continue }
 			if approved.contains(k.lowercased()) {
-				parts.append("\(k)=\(v)")
+				parts.append("\(k)=\(Self.sanitizeDisplayComponent(v))")
 			} else {
 				hadOther = true
 			}
@@ -189,6 +200,9 @@ struct ParsedPostgresCredential: Equatable, Sendable {
 		}
 		if !parts.isEmpty {
 			base += "?" + parts.joined(separator: "&")
+		}
+		if base.utf8.count > 252 {
+			return String(base.prefix(250)) + "…"
 		}
 		return base
 	}
@@ -264,15 +278,16 @@ struct PostgresCredentialAliasMatch: Equatable, Sendable {
 	let environment: String
 	let key: String
 	let parsed: ParsedPostgresCredential?
-	/// `true` when this alias is a PostgreSQL URL that should receive its own
-	/// broker binding in the same credential group; `false` for discrete raw
-	/// password duplicates that are purged without creating a conflicting stand-in.
+	/// `true` when this alias should receive its own broker binding in the same
+	/// credential group (either a PostgreSQL URL or a discrete variable group).
 	let createsBinding: Bool
+	/// Non-nil when this match is a discrete PostgreSQL variable group
+	/// (`PGPASSWORD` + `PGHOST`/`PGPORT`/`PGUSER`/`PGDATABASE`, etc.).
+	var discreteKeys: ProjectBindingsRecord.PgDiscreteKeys? = nil
 }
 
 enum PostgresCredentialParser {
 	private static let superuserNames: Set<String> = ["postgres", "neondb_owner", "supabase_admin", "rdsadmin", "root"]
-	private static let knownDriverOnlyParams: Set<String> = ["schema", "connection_limit", "pool_timeout", "pgbouncer", "statement_cache_size"]
 	private static let ambiguousSymbols: [Character] = ["@", "#", "/", "%"]
 	private static let forbiddenKeptParams: Set<String> = [
 		"channel_binding", "channelbinding", "require_auth", "requireauth",
@@ -283,7 +298,12 @@ enum PostgresCredentialParser {
 
 	static func isLoopbackHost(_ host: String) -> Bool {
 		let lower = host.lowercased()
-		return lower == "localhost" || lower == "::1" || lower == "127.0.0.1" || lower.hasPrefix("127.")
+		if lower == "localhost" || lower == "::1" { return true }
+		let parts = lower.split(separator: ".", omittingEmptySubsequences: false)
+		guard parts.count == 4, let first = UInt8(parts[0]), first == 127 else {
+			return false
+		}
+		return parts.dropFirst().allSatisfy { UInt8($0) != nil }
 	}
 
 	static func isForbiddenKeptParam(_ name: String) -> Bool {
@@ -376,13 +396,102 @@ enum PostgresCredentialParser {
 				{
 					seen.insert(id)
 					matches.append(.init(environment: envName, key: key, parsed: other, createsBinding: true))
-				} else if key.uppercased().hasSuffix("_PASSWORD"), value == primary.password {
+				} else if value == primary.password,
+					let (discreteParsed, discrete) = detectDiscretePostgresGroup(
+						passwordKey: key,
+						primary: primary,
+						environmentValues: envValues
+					)
+				{
 					seen.insert(id)
-					matches.append(.init(environment: envName, key: key, parsed: nil, createsBinding: false))
+					matches.append(.init(
+						environment: envName,
+						key: key,
+						parsed: discreteParsed,
+						createsBinding: true,
+						discreteKeys: discrete
+					))
 				}
 			}
 		}
 		return matches
+	}
+
+	/// Matches genuine discrete PostgreSQL credential variable groups in `environmentValues`
+	/// (e.g. `PGPASSWORD` + `PGHOST`, or `DB_PASSWORD` + `DB_HOST`) whose resolved
+	/// credential group matches `primary`, without touching unrelated `*_PASSWORD` secrets
+	/// like `SMTP_PASSWORD` that merely share a password.
+	private static func detectDiscretePostgresGroup(
+		passwordKey: String,
+		primary: ParsedPostgresCredential,
+		environmentValues: [String: String]
+	) -> (ParsedPostgresCredential, ProjectBindingsRecord.PgDiscreteKeys)? {
+		let upper = passwordKey.uppercased()
+		let prefix: String
+		if upper == "PGPASSWORD" {
+			prefix = "PG"
+		} else if upper.hasSuffix("_PASSWORD") {
+			let base = String(upper.dropLast("_PASSWORD".count))
+			guard base == "PG" || base == "POSTGRES" || base == "POSTGRESQL" || base == "DB" || base == "DATABASE" else {
+				return nil
+			}
+			prefix = base + "_"
+		} else {
+			return nil
+		}
+
+		let lookup = Dictionary(uniqueKeysWithValues: environmentValues.keys.map { ($0.uppercased(), $0) })
+		let hostKey = lookup["\(prefix)HOST"]
+		let portKey = lookup["\(prefix)PORT"]
+		let userKey = lookup["\(prefix)USER"] ?? lookup["\(prefix)USERNAME"]
+		let dbKey = lookup["\(prefix)DATABASE"] ?? lookup["\(prefix)DB"] ?? lookup["\(prefix)NAME"]
+
+		guard let hostKey,
+			let companionHost = environmentValues[hostKey]?.trimmingCharacters(in: .whitespacesAndNewlines),
+			!companionHost.isEmpty
+		else {
+			return nil
+		}
+		let companionPort: UInt16 = {
+			guard let portKey,
+				let raw = environmentValues[portKey]?.trimmingCharacters(in: .whitespacesAndNewlines),
+				let parsed = UInt16(raw), parsed > 0
+			else { return primary.port }
+			return parsed
+		}()
+		let companionUser: String = {
+			guard let userKey,
+				let raw = environmentValues[userKey]?.trimmingCharacters(in: .whitespacesAndNewlines),
+				!raw.isEmpty
+			else { return primary.username }
+			return raw
+		}()
+		let companionDb: String = {
+			guard let dbKey,
+				let raw = environmentValues[dbKey]?.trimmingCharacters(in: .whitespacesAndNewlines),
+				!raw.isEmpty
+			else { return primary.database }
+			return raw
+		}()
+		guard let discreteParsed = buildCredential(
+			form: .uri,
+			host: companionHost,
+			port: companionPort,
+			username: companionUser,
+			password: primary.password,
+			database: companionDb,
+			params: [:],
+			ambiguous: []
+		), discreteParsed.credentialGroupKey == primary.credentialGroupKey else {
+			return nil
+		}
+		let keys = ProjectBindingsRecord.PgDiscreteKeys(
+			hostKey: hostKey,
+			portKey: portKey,
+			userKey: userKey,
+			databaseKey: dbKey
+		)
+		return (discreteParsed, keys)
 	}
 
 	private static func parseURI(_ raw: String, form: ParsedPostgresCredential.RawForm) -> ParsedPostgresCredential? {
@@ -551,7 +660,15 @@ enum PostgresCredentialParser {
 		ambiguous: [String]
 	) -> ParsedPostgresCredential? {
 		let lowerHost = host.lowercased()
+		// Reject Unix socket paths or invalid hosts before submit so the sheet
+		// never builds a binding that the Rust validator immediately refuses.
+		guard !lowerHost.isEmpty, !lowerHost.hasPrefix("/"), !lowerHost.contains("/") else {
+			return nil
+		}
 		let sslmode = params.first(where: { $0.key.lowercased() == "sslmode" })?.value.lowercased()
+		let sslRootCertRaw = params.first(where: { $0.key.lowercased() == "sslrootcert" })?.value
+			.trimmingCharacters(in: .whitespacesAndNewlines)
+		let sslRootCertPath = (sslRootCertRaw?.isEmpty == false && sslRootCertRaw?.lowercased() != "system") ? sslRootCertRaw : nil
 		let isLoopback = isLoopbackHost(lowerHost)
 		let plaintextLoopback = isLoopback && sslmode == "disable"
 
@@ -594,8 +711,41 @@ enum PostgresCredentialParser {
 
 		let channelBinding = params.first(where: { $0.key.lowercased() == "channel_binding" || $0.key.lowercased() == "channelbinding" })?.value.lowercased()
 		let requireChannelBinding = channelBinding == "require"
-		let requireAuth = params.first(where: { $0.key.lowercased() == "require_auth" || $0.key.lowercased() == "requireauth" })?.value
-		let routingOptions = params.first(where: { $0.key.lowercased() == "options" })?.value
+		let rawRequireAuth = params.first(where: { $0.key.lowercased() == "require_auth" || $0.key.lowercased() == "requireauth" })?.value
+		let requireAuth: String?
+		if let rawRequireAuth, !rawRequireAuth.isEmpty {
+			guard Self.isSupportedRequireAuth(rawRequireAuth) else {
+				return nil
+			}
+			requireAuth = rawRequireAuth
+		} else {
+			requireAuth = nil
+		}
+
+		// Extract ONLY canonical `endpoint=<id>` / `reference=<id>` routing tokens
+		// into `routingOptions` (matching Rust `validate_pg_routing_options`);
+		// record any dropped non-routing startup options (e.g. `-c search_path=...`).
+		var dropped: [String] = []
+		let rawOptions = params.first(where: { $0.key.lowercased() == "options" })?.value
+		let routingOptions: String?
+		if let rawOptions, !rawOptions.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+			let tokens = rawOptions.split(whereSeparator: { $0.isWhitespace }).map(String.init)
+			var keptRouting: [String] = []
+			var hadNonRouting = false
+			for token in tokens {
+				if Self.isValidRoutingOptionToken(token) {
+					keptRouting.append(token)
+				} else {
+					hadNonRouting = true
+				}
+			}
+			routingOptions = keptRouting.isEmpty ? nil : keptRouting.joined(separator: " ")
+			if hadNonRouting {
+				dropped.append("options")
+			}
+		} else {
+			routingOptions = nil
+		}
 
 		let neonEndpoint: String? = routingOptions.flatMap { opt in
 			guard let range = opt.range(of: "endpoint=") else { return nil }
@@ -605,15 +755,14 @@ enum PostgresCredentialParser {
 		// Filter out forbidden security/connection parameters and deduplicate case-insensitively.
 		var kept: [String: String] = [:]
 		var seenLower = Set<String>()
-		var dropped: [String] = []
 		for key in params.keys.sorted() {
 			let value = params[key] ?? ""
 			let lower = key.lowercased()
-			if knownDriverOnlyParams.contains(lower) {
-				dropped.append(key)
-			}
 			if isForbiddenKeptParam(key) { continue }
-			guard isValidKeptParamName(key), isValidKeptParamValue(value) else { continue }
+			guard isValidKeptParamName(key), isValidKeptParamValue(value) else {
+				dropped.append(key)
+				continue
+			}
 			guard seenLower.insert(lower).inserted else { continue }
 			kept[key] = value
 		}
@@ -632,6 +781,7 @@ enum PostgresCredentialParser {
 			connectionMode: mode,
 			trustPreset: trust,
 			sslmode: sslmode,
+			sslRootCertPath: sslRootCertPath,
 			plaintextLoopback: plaintextLoopback,
 			requireChannelBinding: requireChannelBinding,
 			requireAuth: requireAuth,
@@ -642,6 +792,50 @@ enum PostgresCredentialParser {
 			ambiguousCharacters: ambiguous,
 			neonEndpointId: neonEndpoint
 		)
+	}
+
+	private static func isSupportedRequireAuth(_ raw: String) -> Bool {
+		let items = raw.split(separator: ",", omittingEmptySubsequences: false).map {
+			$0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+		}
+		guard !items.isEmpty else { return false }
+		var hasPositive = false
+		var hasNegated = false
+		var seen = Set<String>()
+		var allowsScram = false
+		for item in items {
+			let negated = item.hasPrefix("!")
+			let method = negated ? String(item.dropFirst()) : item
+			guard method == "scram-sha-256" || method == "password" else { return false }
+			guard seen.insert(method).inserted else { return false }
+			if negated {
+				hasNegated = true
+				if method == "scram-sha-256" { return false }
+			} else {
+				hasPositive = true
+				if method == "scram-sha-256" { allowsScram = true }
+			}
+			if hasPositive && hasNegated { return false }
+		}
+		return !hasPositive || allowsScram
+	}
+
+	private static func isValidRoutingOptionToken(_ token: String) -> Bool {
+		let value: Substring
+		if token.hasPrefix("endpoint=") {
+			value = token.dropFirst("endpoint=".count)
+		} else if token.hasPrefix("reference=") {
+			value = token.dropFirst("reference=".count)
+		} else {
+			return false
+		}
+		guard !value.isEmpty else { return false }
+		return value.utf8.allSatisfy { b in
+			(b >= 0x30 && b <= 0x39)
+				|| (b >= 0x41 && b <= 0x5A)
+				|| (b >= 0x61 && b <= 0x7A)
+				|| b == 0x2D || b == 0x5F || b == 0x2E
+		}
 	}
 
 	private static func parseHostPort(_ authority: String) -> (String, UInt16)? {
@@ -774,7 +968,7 @@ enum ApiKeyProviderCatalog {
 			defaultHosts: ["api.anthropic.com"],
 			requiresTenantHost: false,
 			tenantSuffixHint: nil,
-			defaultPlacements: [.header(name: "x-api-key")],
+			defaultPlacements: [.header(name: "x-api-key"), .authorizationBearer],
 			defaultPathPolicy: .denyList(denied: []),
 			placeholder: prefixedPlaceholder("sk-ant-api03-"),
 			placeholderPreviewPrefix: "sk-ant-api03-lpm",
@@ -789,7 +983,7 @@ enum ApiKeyProviderCatalog {
 			defaultHosts: ["api.anthropic.com"],
 			requiresTenantHost: false,
 			tenantSuffixHint: nil,
-			defaultPlacements: [.header(name: "x-api-key")],
+			defaultPlacements: [.header(name: "x-api-key"), .authorizationBearer],
 			defaultPathPolicy: .allowList(allowed: [.init(pathPrefix: "/v1/organizations")]),
 			placeholder: prefixedPlaceholder("sk-ant-admin01-"),
 			placeholderPreviewPrefix: "sk-ant-admin01-lpm",
@@ -804,7 +998,12 @@ enum ApiKeyProviderCatalog {
 			defaultHosts: [],
 			requiresTenantHost: true,
 			tenantSuffixHint: "<project-ref>.supabase.co",
-			defaultPlacements: [.authorizationBearer, .header(name: "apikey")],
+			defaultPlacements: [
+				.authorizationBearer,
+				.header(name: "apikey"),
+				.queryParam(name: "apikey", pathPrefix: "/realtime/v1/"),
+				.websocketJsonField(pathPrefix: "/realtime/v1/", events: ["phx_join", "access_token"], fieldPath: ["payload", "access_token"]),
+			],
 			defaultPathPolicy: .denyList(denied: [.init(pathPrefix: "/functions/v1")]),
 			placeholder: prefixedPlaceholder("sb_secret_"),
 			placeholderPreviewPrefix: "sb_secret_lpm",
@@ -819,7 +1018,12 @@ enum ApiKeyProviderCatalog {
 			defaultHosts: [],
 			requiresTenantHost: true,
 			tenantSuffixHint: "<project-ref>.supabase.co",
-			defaultPlacements: [.authorizationBearer, .header(name: "apikey")],
+			defaultPlacements: [
+				.authorizationBearer,
+				.header(name: "apikey"),
+				.queryParam(name: "apikey", pathPrefix: "/realtime/v1/"),
+				.websocketJsonField(pathPrefix: "/realtime/v1/", events: ["phx_join", "access_token"], fieldPath: ["payload", "access_token"]),
+			],
 			defaultPathPolicy: .denyList(denied: [.init(pathPrefix: "/functions/v1")]),
 			placeholder: .jwtStandIn(issuerHint: "supabase", preservedClaims: ["role", "iss"]),
 			placeholderPreviewPrefix: "eyJ...lpm",
@@ -996,13 +1200,28 @@ enum ApiKeyProviderCatalog {
 			id: "sentry",
 			rustPresetId: "sentry",
 			displayName: "Sentry",
-			defaultHosts: ["sentry.io"],
+			defaultHosts: ["sentry.io", "us.sentry.io", "de.sentry.io"],
 			requiresTenantHost: false,
 			tenantSuffixHint: "o<org>.ingest.sentry.io",
 			defaultPlacements: [.authorizationBearer],
 			defaultPathPolicy: .denyList(denied: []),
 			placeholder: prefixedPlaceholder("sntrys_"),
 			placeholderPreviewPrefix: "sntrys_lpm",
+			isAdminClass: false,
+			warning: nil,
+			recommendedInProcess: false
+		),
+		.init(
+			id: "clerk",
+			rustPresetId: "clerk",
+			displayName: "Clerk",
+			defaultHosts: ["api.clerk.com"],
+			requiresTenantHost: false,
+			tenantSuffixHint: nil,
+			defaultPlacements: [.authorizationBearer],
+			defaultPathPolicy: .denyList(denied: []),
+			placeholder: prefixedPlaceholder("sk_live_"),
+			placeholderPreviewPrefix: "sk_live_lpm",
 			isAdminClass: false,
 			warning: nil,
 			recommendedInProcess: false
@@ -1019,8 +1238,8 @@ enum ApiKeyProviderCatalog {
 			placeholder: prefixedPlaceholder("prisma_"),
 			placeholderPreviewPrefix: "prisma_lpm",
 			isAdminClass: false,
-			warning: nil,
-			recommendedInProcess: false
+			warning: "Prisma Client requires a full prisma:// URL envelope; stand-in URL-template injection is not yet supported. Keep this key in-process (Hidden).",
+			recommendedInProcess: true
 		),
 	]
 
@@ -1044,30 +1263,44 @@ enum ApiKeyProviderCatalog {
 		return apiKey
 	}
 
-	/// Infers a tenant hostname from sibling environment variables (e.g. `SUPABASE_URL`,
-	/// `UPSTASH_REDIS_REST_URL`, `TURSO_DATABASE_URL`, `ALGOLIA_APP_ID`) when a preset
-	/// requires a single-tenant host rather than a wildcard.
+	/// Infers a single-label tenant hostname from sibling HTTPS URL variables
+	/// (preferring `_URL` keys without `DB`/`DATABASE` so `SUPABASE_DB_URL` never
+	/// shadows `SUPABASE_URL`, and rejecting multi-label hosts that Rust's
+	/// single-label tenant policy would refuse).
 	static func inferTenantHost(presetId: String, environmentValues: [String: String]) -> String? {
-		func hostFromURLKey(containing token: String, suffix: String) -> String? {
-			for key in environmentValues.keys.sorted() {
-				guard key.uppercased().contains(token),
-					let raw = environmentValues[key],
+		func hostFromURLKey(containing token: String, suffix: String, excludeDB: Bool) -> String? {
+			let candidates = environmentValues.keys.sorted { lhs, rhs in
+				let lPreferred = lhs.uppercased().hasSuffix("_URL") && !lhs.uppercased().contains("DB")
+				let rPreferred = rhs.uppercased().hasSuffix("_URL") && !rhs.uppercased().contains("DB")
+				if lPreferred != rPreferred { return lPreferred }
+				return lhs < rhs
+			}
+			for key in candidates {
+				let upper = key.uppercased()
+				guard upper.contains(token) else { continue }
+				if excludeDB && (upper.contains("DB") || upper.contains("DATABASE")) { continue }
+				guard let raw = environmentValues[key],
 					let url = URL(string: raw.trimmingCharacters(in: .whitespacesAndNewlines)),
+					let scheme = url.scheme?.lowercased(),
+					scheme == "https" || (!excludeDB && scheme == "libsql"),
 					let host = url.host?.lowercased(),
 					host.hasSuffix(suffix)
 				else { continue }
+				let label = host.dropLast(suffix.count)
+				// Rust tenant suffixes permit only a single DNS label before the suffix.
+				guard !label.isEmpty, !label.contains(".") else { continue }
 				return host
 			}
 			return nil
 		}
 
 		switch presetId {
-		case "supabase-secret", "supabase-legacy":
-			return hostFromURLKey(containing: "SUPABASE", suffix: ".supabase.co")
+		case "supabase-secret", "supabase-legacy", "supabase":
+			return hostFromURLKey(containing: "SUPABASE", suffix: ".supabase.co", excludeDB: true)
 		case "upstash":
-			return hostFromURLKey(containing: "UPSTASH", suffix: ".upstash.io")
+			return hostFromURLKey(containing: "UPSTASH", suffix: ".upstash.io", excludeDB: false)
 		case "turso":
-			return hostFromURLKey(containing: "TURSO", suffix: ".turso.io")
+			return hostFromURLKey(containing: "TURSO", suffix: ".turso.io", excludeDB: false)
 		case "algolia":
 			for key in environmentValues.keys.sorted() {
 				let upper = key.uppercased()
@@ -1086,22 +1319,32 @@ enum ApiKeyProviderCatalog {
 	}
 
 	/// Warns when a user-entered host contains punycode, non-ASCII characters,
-	/// or a lookalike domain close to a known provider API host.
+	/// a spoofed subdomain embedding a known API host, or a lookalike typo.
 	static func lookalikeWarning(forHosts hosts: [String]) -> String? {
 		let knownCanonical = [
 			"api.stripe.com", "api.openai.com", "api.anthropic.com",
 			"api.github.com", "api.vercel.com", "api.cloudflare.com",
 			"api.twilio.com", "api.sendgrid.com", "api.resend.com",
-			"api.postmarkapp.com", "api.mailgun.net", "sentry.io",
+			"api.postmarkapp.com", "api.mailgun.net", "api.clerk.com", "sentry.io",
 		]
+		let knownBrands = ["stripe.com", "openai.com", "anthropic.com", "github.com", "vercel.com", "cloudflare.com", "twilio.com", "clerk.com"]
 		for host in hosts {
 			let lower = host.lowercased()
 			if lower.contains("xn--") || !lower.allSatisfy(\.isASCII) {
 				return "Host “\(host)” uses internationalized characters (punycode). Double-check the spelling before allowing credentials there."
 			}
 			for canonical in knownCanonical where lower != canonical {
+				if lower.hasPrefix("\(canonical).") || lower.contains(".\(canonical).") {
+					return "Host “\(host)” embeds “\(canonical)” as a subdomain of another domain. Double-check before sending credentials there."
+				}
+				guard abs(lower.utf8.count - canonical.utf8.count) <= 2 else { continue }
 				if levenshteinDistance(lower, canonical) <= 2 {
 					return "Host “\(host)” looks very similar to “\(canonical)”. Double-check for a typo before sending credentials there."
+				}
+			}
+			for brand in knownBrands where !lower.hasSuffix(".\(brand)") && lower != brand {
+				if lower.hasPrefix("\(brand).") || lower.contains(".\(brand).") {
+					return "Host “\(host)” embeds “\(brand)” under an unrelated domain. Double-check before sending credentials there."
 				}
 			}
 		}
@@ -1192,6 +1435,9 @@ enum ApiKeyProviderCatalog {
 		}
 
 		// Explicit token-prefix detections (unambiguous regardless of key name).
+		if upperKey.contains("CLERK"), trimmed.hasPrefix("sk_live_") || trimmed.hasPrefix("sk_test_") {
+			return presets.first { $0.id == "clerk" }
+		}
 		if trimmed.hasPrefix("sk_live_") || trimmed.hasPrefix("sk_test_") || trimmed.hasPrefix("rk_live_") || trimmed.hasPrefix("rk_test_") {
 			return presets.first { $0.id == "stripe" }
 		}
@@ -1238,7 +1484,12 @@ enum ApiKeyProviderCatalog {
 
 		if upperKey.contains("VERCEL") { return presets.first { $0.id == "vercel" } }
 		if upperKey.contains("CLOUDFLARE") { return presets.first { $0.id == "cloudflare" } }
-		if upperKey.contains("TWILIO") { return presets.first { $0.id == "twilio" } }
+		if upperKey.contains("TWILIO") {
+			// Skip Twilio API Key SIDs (`SK` + 32 hex chars), which are non-secret identifiers.
+			if trimmed.hasPrefix("SK") && trimmed.count == 34 { return nil }
+			return presets.first { $0.id == "twilio" }
+		}
+		if upperKey.contains("CLERK") { return presets.first { $0.id == "clerk" } }
 		if upperKey.contains("POSTMARK") { return presets.first { $0.id == "postmark" } }
 		if upperKey.contains("MAILGUN") { return presets.first { $0.id == "mailgun" } }
 		if upperKey.contains("UPSTASH") { return presets.first { $0.id == "upstash" } }
@@ -1320,7 +1571,7 @@ enum EnvFileCommentCleaner {
 			}
 			.sorted { $0.lastPathComponent < $1.lastPathComponent }
 
-		let defaultHiddenForm = keysAndHiddenForms.values.first ?? "[hidden]"
+		let defaultHiddenForm = keysAndHiddenForms.sorted(by: { $0.key < $1.key }).first?.value ?? "[hidden]"
 		var matches: [EnvFileCleanupMatch] = []
 		for fileURL in envFiles {
 			guard let content = try? String(contentsOf: fileURL, encoding: .utf8) else { continue }
@@ -1353,8 +1604,12 @@ enum EnvFileCommentCleaner {
 				if secretValues.isEmpty {
 					valueMatched = keysAndHiddenForms[key] != nil
 				} else {
-					valueMatched = secretValues.contains(decodedValue)
-						|| secretValues.contains(where: { !$0.isEmpty && decodedValue.contains($0) })
+					valueMatched = matchesSecretForEnvCleanup(
+						key: key,
+						decodedValue: decodedValue,
+						keysAndHiddenForms: keysAndHiddenForms,
+						secretValues: secretValues
+					)
 				}
 				if valueMatched {
 					let hiddenForm = keysAndHiddenForms[key] ?? defaultHiddenForm
@@ -1375,6 +1630,31 @@ enum EnvFileCommentCleaner {
 		return matches
 	}
 
+	private static func matchesSecretForEnvCleanup(
+		key: String,
+		decodedValue: String,
+		keysAndHiddenForms: [String: String],
+		secretValues: Set<String>
+	) -> Bool {
+		guard !decodedValue.isEmpty else { return false }
+		// 1. Exact whole-value match for a converted key or long secret (>= 12 bytes)
+		//    prevents short passwords like "postgres" from matching POSTGRES_USER=postgres.
+		if secretValues.contains(decodedValue) {
+			if keysAndHiddenForms[key] != nil || decodedValue.utf8.count >= 12 {
+				return true
+			}
+		}
+		// 2. Parsed PostgreSQL URL password component match (handles short passwords safely).
+		if let parsedPG = PostgresCredentialParser.parse(decodedValue),
+			!parsedPG.password.isEmpty,
+			secretValues.contains(parsedPG.password)
+		{
+			return true
+		}
+		// 3. Substring match ONLY for long high-entropy secrets (>= 16 bytes).
+		return secretValues.contains(where: { $0.utf8.count >= 16 && decodedValue.contains($0) })
+	}
+
 	private static func parseEnvAssignmentValue(
 		firstLineValue: String,
 		lines: [String],
@@ -1389,7 +1669,9 @@ enum EnvFileCommentCleaner {
 			return (raw.trimmingCharacters(in: .whitespaces), startLineIndex)
 		}
 
-		// Quoted assignment: may span multiple lines until the matching unescaped quote.
+		// Quoted assignment: spans multiple lines ONLY if a matching unescaped
+		// closing quote exists before EOF; an unterminated quote stays single-line
+		// (matching dotenv behavior and preventing swallowing later assignments).
 		var collected = ""
 		var lineIdx = startLineIndex
 		var remainder = trimmedStart.dropFirst()
@@ -1420,12 +1702,36 @@ enum EnvFileCommentCleaner {
 				}
 				collected.append(ch)
 			}
-			if lineIdx + 1 >= lines.count {
-				return (collected, lineIdx)
+			if lineIdx + 1 >= lines.count || isLikelyEnvAssignmentLine(lines[lineIdx + 1]) {
+				return (String(trimmedStart.dropFirst()).trimmingCharacters(in: .whitespaces), startLineIndex)
 			}
 			collected.append("\n")
 			lineIdx += 1
 			remainder = lines[lineIdx][...]
+		}
+	}
+
+	private static func isLikelyEnvAssignmentLine(_ line: String) -> Bool {
+		let trimmed = line.trimmingCharacters(in: .whitespaces)
+		guard !trimmed.isEmpty, !trimmed.hasPrefix("#") else { return false }
+		let body = trimmed.hasPrefix("export ")
+			? String(trimmed.dropFirst("export ".count)).trimmingCharacters(in: .whitespaces)
+			: trimmed
+		guard let eq = body.firstIndex(of: "=") else { return false }
+		let key = body[..<eq]
+		let afterEq = body[body.index(after: eq)...]
+		// Distinguish KEY=value from base64 padding (`...=` or `...==`).
+		guard !key.isEmpty, !afterEq.isEmpty, afterEq != "=" else { return false }
+		guard let first = key.unicodeScalars.first,
+			(first.value >= 0x41 && first.value <= 0x5A)
+				|| (first.value >= 0x61 && first.value <= 0x7A)
+				|| first.value == 0x5F
+		else { return false }
+		return key.unicodeScalars.allSatisfy { s in
+			(s.value >= 0x41 && s.value <= 0x5A)
+				|| (s.value >= 0x61 && s.value <= 0x7A)
+				|| (s.value >= 0x30 && s.value <= 0x39)
+				|| s.value == 0x5F
 		}
 	}
 

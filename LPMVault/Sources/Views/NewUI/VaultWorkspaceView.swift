@@ -986,6 +986,7 @@ struct VaultWorkspaceView: View {
 						store.dismissReviewBanner(for: project.id, environment: env, keys: keys)
 					}
 				)
+				.id("\(project.id):\(env)")
 			}
 		} else if project.hasLoadedEnvironments,
 			store.hasLoadedProtectionState(for: project.id),
@@ -1747,7 +1748,39 @@ struct VaultWorkspaceView: View {
 			onExport: exportCurrentEnvironment,
 			onProjectSettings: { openProjectSettings(project, focusingName: false) },
 			editedKeys: store.keyDrafts.editedKeys(in: project.id),
-			publicKeys: store.publicKeys(in: project.id),
+			publicKeys: {
+				if let record = store.protectionRecords[project.id] {
+					if case .environment(let env) = mode {
+						var keys = Set(record.`public`[env] ?? [])
+						for key in project.environments[env]?.keys ?? Dictionary<String, String>().keys
+							where VaultSecretClassifier.hasPublicPrefix(key)
+						{
+							keys.insert(key)
+						}
+						return keys
+					} else {
+						var keys = Set<String>()
+						var allKeys = Set<String>()
+						for envValues in project.environments.values {
+							allKeys.formUnion(envValues.keys)
+						}
+						let publicByEnv = record.`public`.mapValues(Set.init)
+						for key in allKeys {
+							if VaultSecretClassifier.hasPublicPrefix(key) {
+								keys.insert(key)
+								continue
+							}
+							let presentEnvs = project.environments.compactMap { $0.value[key] != nil ? $0.key : nil }
+							if !presentEnvs.isEmpty && presentEnvs.allSatisfy({ publicByEnv[$0]?.contains(key) == true }) {
+								keys.insert(key)
+							}
+						}
+						return keys
+					}
+				}
+				guard store.hasLoadedProtectionState(for: project.id) else { return [] }
+				return store.publicKeys(in: project.id)
+			}(),
 			valueChecks: VaultValueCheckPresentation(
 				check: store.valueChecks[project.id],
 				rules: store.keyDescriptions[project.id]?.schema?.overview,
@@ -1773,6 +1806,7 @@ struct VaultWorkspaceView: View {
 			onFindValue: findStoredValue,
 			protectionBadge: {
 				let record = store.protectionRecords[project.id]
+				let publicByEnv = record?.`public`.mapValues(Set.init) ?? [:]
 				let bindings = store.brokerBindings(for: project.id)
 				var brokeredByEnv: [String: Set<String>] = [:]
 				for binding in bindings {
@@ -1782,10 +1816,10 @@ struct VaultWorkspaceView: View {
 					}
 				}
 				return { key, env in
-					guard let record else { return nil }
+					guard record != nil else { return nil }
 					if brokeredByEnv[env]?.contains(key) == true { return .throughLPM }
 					if VaultSecretClassifier.hasPublicPrefix(key)
-						|| record.`public`[env]?.contains(key) == true
+						|| publicByEnv[env]?.contains(key) == true
 					{
 						return .publicValue
 					}
@@ -1796,6 +1830,11 @@ struct VaultWorkspaceView: View {
 				var map: [String: [String: String]] = [:]
 				for binding in store.brokerBindings(for: project.id) {
 					map[binding.environment, default: [:]][binding.key] = binding.hiddenForm
+					if case .postgresql(let pg) = binding.spec, let discrete = pg.discreteKeys {
+						for discreteKey in discrete.allKeys {
+							map[binding.environment, default: [:]][discreteKey] = binding.hiddenForm
+						}
+					}
 				}
 				return map
 			}(),

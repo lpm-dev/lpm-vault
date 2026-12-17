@@ -1409,19 +1409,25 @@ final class VaultStore {
   var isChangingCliAccess: Bool { cliAccessChangeID != nil }
 
   // Secret hiding and Level-3 broker state
+  enum ProtectionLoadState: Equatable {
+    case loaded
+    case failed
+  }
   var protectionRecords: [String: ProtectionRecord] = [:]
   var brokerBindingsByProject: [String: ProjectBindingsRecord] = [:]
-  var loadedProtectionProjectIds: Set<String> = []
+  var protectionLoadStates: [String: ProtectionLoadState] = [:]
   var dismissedReviewKeysByProject: [String: [String: Set<String>]] = [:]
   var agentSnapshot: AgentManageSnapshot?
   var agentManageError: String?
   var isRefreshingAgentState = false
+  @ObservationIgnored var activeAgentRefreshCount = 0
   var protectionMutationCount = 0
   var isUpdatingProtection: Bool { protectionMutationCount > 0 }
   var protectionActionError: String?
   @ObservationIgnored var agentManageClient: any AgentManaging = AgentManageClient.shared
   @ObservationIgnored var protectionLoadTask: Task<Void, Never>?
   @ObservationIgnored var protectionLoadGenerations: [String: UInt64] = [:]
+  @ObservationIgnored var agentVaultInvalidationGenerations: [String: UInt64] = [:]
   @ObservationIgnored var agentSnapshotGeneration: UInt64 = 0
   @ObservationIgnored var agentRefreshTask: Task<Void, Never>?
 
@@ -4555,6 +4561,16 @@ final class VaultStore {
     return descriptions.schema?.overview?.publicKeys ?? []
   }
 
+  func schemaSecretKeys(in projectID: String) -> Set<String> {
+    guard canUseLocalSecrets, !isRefreshingLocalState,
+      !unverifiedKeyDescriptionProjects.contains(projectID),
+      let descriptions = keyDescriptions[projectID],
+      let project = projects.first(where: { $0.id == projectID }),
+      descriptions.folder == projectFolder(for: project)
+    else { return [] }
+    return descriptions.schema?.overview?.secretKeys ?? []
+  }
+
   /// Writes `vaultId` into `folder`'s lpm.json, replacing `replacingVaultId`,
   /// then links the folder for the LPM CLI on this Mac, which uses a
   /// project's values only in a folder linked to it.
@@ -6605,24 +6621,56 @@ final class VaultStore {
     guard canUseLocalSecrets,
       selectedProjectId == projectId,
       selectedEnvironment == environment,
-      let project = selectedProject
+      let initialProject = selectedProject
     else { throw CancellationError() }
 
-    let isProtected = isProjectProtected(projectId)
+    let authoritativeProtection: ProtectionRecord?
+    switch await persistence.protectionRecord(vaultId: projectId) {
+    case .success(let record):
+      authoritativeProtection = record
+    case .failure(let error):
+      throw error
+    }
+    let isProtected = authoritativeProtection != nil
     if isProtected && includeHiddenValues {
-      let approved = await confirmSensitiveAction(reason: "export hidden secrets from \(project.name) to a .env file")
+      let approved = await confirmSensitiveAction(reason: "export hidden secrets from \(initialProject.name) to a .env file")
       guard approved else { throw CancellationError() }
+      guard canUseLocalSecrets,
+        selectedProjectId == projectId,
+        selectedEnvironment == environment,
+        selectedProject != nil
+      else { throw CancellationError() }
     }
 
+    guard let project = selectedProject else { throw CancellationError() }
     let requestId = UUID()
     let authorization = EnvFileExportAuthorization()
     let rawSecrets = project.secrets(for: environment)
     let secrets: [String: String]
-    if isProtected && !includeHiddenValues {
-      let allowedPublic = publicKeysInProtection(in: environment, projectId: projectId)
-      secrets = rawSecrets.filter { key, _ in
-        VaultSecretClassifier.hasPublicPrefix(key) || allowedPublic.contains(key)
+    var omittedHiddenCount = 0
+    if let protectionRecord = authoritativeProtection, !includeHiddenValues {
+      let allowedPublic = Set(protectionRecord.`public`[environment] ?? [])
+      let hiddenValues = rawSecrets.compactMap { key, value -> String? in
+        guard !VaultSecretClassifier.hasPublicPrefix(key) && !allowedPublic.contains(key),
+          value.utf8.count >= 6
+        else { return nil }
+        return value
       }
+      var filtered: [String: String] = [:]
+      filtered.reserveCapacity(rawSecrets.count)
+      for (key, value) in rawSecrets {
+        let isPublic = VaultSecretClassifier.hasPublicPrefix(key) || allowedPublic.contains(key)
+        guard isPublic else {
+          omittedHiddenCount += 1
+          continue
+        }
+        if hiddenValues.contains(where: { value.contains($0) }) {
+          omittedHiddenCount += 1
+          continue
+        }
+        filtered[key] = value
+      }
+      secrets = filtered
     } else {
       secrets = rawSecrets
     }
@@ -6642,12 +6690,17 @@ final class VaultStore {
       exportTasks.removeValue(forKey: requestId)
     }
 
-    return try await withTaskCancellationHandler {
+    var warnings = try await withTaskCancellationHandler {
       try await task.value
     } onCancel: {
       authorization.invalidate()
       task.cancel()
     }
+    if omittedHiddenCount > 0 {
+      let noun = omittedHiddenCount == 1 ? "hidden secret was" : "hidden secrets were"
+      warnings.append("\(omittedHiddenCount) \(noun) omitted because secret hiding is enabled.")
+    }
+    return warnings
   }
 
   /// What `home` holds that moving it would take; nil when it can't be read.
@@ -6793,10 +6846,13 @@ final class VaultStore {
     agentRefreshTask?.cancel()
     agentRefreshTask = nil
     protectionLoadGenerations.removeAll(keepingCapacity: true)
+    agentVaultInvalidationGenerations.removeAll(keepingCapacity: true)
     agentSnapshotGeneration &+= 1
+    activeAgentRefreshCount = 0
+    isRefreshingAgentState = false
     protectionRecords.removeAll(keepingCapacity: true)
     brokerBindingsByProject.removeAll(keepingCapacity: true)
-    loadedProtectionProjectIds.removeAll(keepingCapacity: true)
+    protectionLoadStates.removeAll(keepingCapacity: true)
     dismissedReviewKeysByProject.removeAll(keepingCapacity: true)
     agentSnapshot = nil
     agentManageError = nil

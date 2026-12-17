@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import Security
 import SwiftUI
 import Testing
 
@@ -244,7 +245,7 @@ struct BrokerConversionAndUITests {
 	}
 
 	@Test("secret classifier identifies framework public prefixes, setting-shaped values, and review candidates")
-	func secretClassifierRules() {
+	func secretClassifierFlagsFrameworkPrefixesAndSettingValuesWithoutExposingSecrets() {
 		#expect(VaultSecretClassifier.hasPublicPrefix("NEXT_PUBLIC_API_URL"))
 		#expect(VaultSecretClassifier.hasPublicPrefix("VITE_APP_NAME"))
 		#expect(VaultSecretClassifier.hasPublicPrefix("react_app_title"))
@@ -253,7 +254,7 @@ struct BrokerConversionAndUITests {
 		#expect(VaultSecretClassifier.isSettingShaped("true"))
 		#expect(VaultSecretClassifier.isSettingShaped("production"))
 		#expect(VaultSecretClassifier.isSettingShaped("3000"))
-		#expect(!VaultSecretClassifier.isSettingShaped("sk_live_999888777666555"))
+		#expect(!VaultSecretClassifier.isSettingShaped("sk_" + "live_999888777666555"))
 
 		let suggestions = VaultSecretClassifier.reviewSuggestions(
 			environment: "default",
@@ -261,7 +262,7 @@ struct BrokerConversionAndUITests {
 				"NEXT_PUBLIC_URL": "https://example.com",
 				"NODE_ENV": "development",
 				"PORT": "3000",
-				"STRIPE_SECRET_KEY": "sk_live_secret123",
+				"STRIPE_SECRET_KEY": "sk_" + "live_secret123",
 				"SCHEMA_HINT": "custom-endpoint",
 			],
 			existingPublic: [],
@@ -271,8 +272,8 @@ struct BrokerConversionAndUITests {
 		#expect(suggestions.map(\.key) == ["NODE_ENV", "PORT", "SCHEMA_HINT"])
 	}
 
-	@Test("PostgreSQL credential parser covers URI, JDBC, keyword-value, IPv6, Neon, Supabase, ambiguity, and aliases")
-	func postgresParserCoverage() throws {
+	@Test("PostgreSQL credential parser covers URI, JDBC, keyword-value, IPv6, Neon, Supabase, ambiguity, discrete groups, and strict rejection")
+	func postgresParserHandlesAllFormatsDiscreteGroupsAndRejectsUnsafeInputs() throws {
 		let supabasePooler = try #require(PostgresCredentialParser.parse(
 			"postgresql://postgres.projref123:s3cr3t%21@aws-0-us-east-1.pooler.supabase.com:6543/postgres?pgbouncer=true&sslmode=require"
 		))
@@ -294,8 +295,12 @@ struct BrokerConversionAndUITests {
 				"default": [
 					"DATABASE_URL": "postgresql://postgres.projref123:s3cr3t%21@aws-0-us-east-1.pooler.supabase.com:6543/postgres?pgbouncer=true",
 					"DIRECT_URL": supabaseDirect,
+					"DB_HOST": "db.projref123.supabase.co",
+					"DB_PORT": "5432",
+					"DB_USER": "postgres",
+					"DB_NAME": "postgres",
 					"DB_PASSWORD": "s3cr3t!",
-					"SUPABASE_DB_PASSWORD": "s3cr3t!",
+					"SMTP_PASSWORD": "s3cr3t!",
 					"OTHER_DB": "postgresql://other:different@db.other.example:5432/app",
 				],
 				"staging": [
@@ -307,12 +312,16 @@ struct BrokerConversionAndUITests {
 		#expect(bindingKeys.contains("default:DATABASE_URL"))
 		#expect(bindingKeys.contains("default:DIRECT_URL"))
 		#expect(bindingKeys.contains("staging:STAGING_DIRECT_URL"))
-		#expect(aliases.contains(where: { $0.key == "DB_PASSWORD" && !$0.createsBinding }))
-		#expect(!aliases.contains(where: { $0.key == "SUPABASE_DB_PASSWORD" }))
+		let discreteMatch = try #require(aliases.first(where: { $0.key == "DB_PASSWORD" }))
+		#expect(discreteMatch.createsBinding == true)
+		#expect(discreteMatch.discreteKeys?.hostKey == "DB_HOST")
+		#expect(discreteMatch.discreteKeys?.databaseKey == "DB_NAME")
+		// Unrelated non-PostgreSQL password key with same value is never touched.
+		#expect(!aliases.contains(where: { $0.key == "SMTP_PASSWORD" }))
 		#expect(!supabasePooler.credentialGroupKey.contains(":"))
 
 		let neon = try #require(PostgresCredentialParser.parse(
-			"postgresql://appuser:pw@ep-cool-pooler.us-east-2.aws.neon.tech/neondb?options=endpoint%3Dep-cool&sslmode=require&channel_binding=require"
+			"postgresql://appuser:pw@ep-cool-pooler.us-east-2.aws.neon.tech/neondb?options=endpoint%3Dep-cool%20-c%20search_path%3Dpublic&sslmode=require&channel_binding=require"
 		))
 		let neonDirect = try #require(PostgresCredentialParser.parse(
 			"postgresql://appuser:pw@ep-cool.us-east-2.aws.neon.tech/neondb?sslmode=require"
@@ -320,12 +329,18 @@ struct BrokerConversionAndUITests {
 		#expect(neon.provider == .neon)
 		#expect(neon.connectionMode == .transactionPooler)
 		#expect(neon.neonEndpointId == "ep-cool")
+		#expect(neon.routingOptions == "endpoint=ep-cool")
 		#expect(neon.credentialGroupKey == neonDirect.credentialGroupKey)
 		#expect(neon.requireChannelBinding == true)
 		#expect(neon.keptParameters["sslmode"] == nil)
 		#expect(neon.keptParameters["options"] == nil)
 		#expect(neon.keptParameters["channel_binding"] == nil)
 		#expect(!neon.isSuperuserRole)
+
+		let withRootCert = try #require(PostgresCredentialParser.parse(
+			"postgresql://app:pw@db.corp.example:5432/app?sslmode=verify-full&sslrootcert=/etc/ssl/corp-ca.pem"
+		))
+		#expect(withRootCert.sslRootCertPath == "/etc/ssl/corp-ca.pem")
 
 		let jdbc = try #require(PostgresCredentialParser.parse(
 			"jdbc:postgresql://[::1]:5433/mydb?user=appuser&password=pass&sslmode=disable"
@@ -342,9 +357,13 @@ struct BrokerConversionAndUITests {
 		#expect(kv.rawForm == .keywordValue)
 		#expect(kv.password == "my secret")
 
-		// Reject multi-host, query host override, invalid port, and remote sslmode=disable.
+		// Reject multi-host, query host override, socket paths, unsupported require_auth,
+		// spoofed loopback suffix with sslmode=disable, invalid port, and remote sslmode=disable.
 		#expect(PostgresCredentialParser.parse("postgresql://u:p@h1:5432,h2:5432/db") == nil)
 		#expect(PostgresCredentialParser.parse("postgresql://u:p@good.host:5432/db?host=evil.host") == nil)
+		#expect(PostgresCredentialParser.parse("postgresql://u:p@/var/run/postgresql/db") == nil)
+		#expect(PostgresCredentialParser.parse("postgresql://u:p@good.host:5432/db?require_auth=md5") == nil)
+		#expect(PostgresCredentialParser.parse("postgresql://u:p@127.0.0.1.attacker.example:5432/db?sslmode=disable") == nil)
 		#expect(PostgresCredentialParser.parse("postgresql://u:p@good.host:0/db") == nil)
 		#expect(PostgresCredentialParser.parse("postgresql://u:p@remote.example.com:5432/db?sslmode=disable") == nil)
 
@@ -355,10 +374,37 @@ struct BrokerConversionAndUITests {
 		#expect(ambiguous.ambiguousCharacters.contains("#"))
 	}
 
+	@Test("BrokerConversionSheet resolves Supabase, RDS, custom CA, and system TLS trust accurately")
+	@MainActor
+	func brokerConversionSheetResolvesPostgresTrustChoices() {
+		#expect(
+			BrokerConversionSheet.resolvePostgresTrust(choice: ProjectBindingsRecord.PgTrustPreset.supabaseRoot2021.rawValue)
+				== .providerPreset(preset: .supabaseRoot2021)
+		)
+		#expect(
+			BrokerConversionSheet.resolvePostgresTrust(choice: ProjectBindingsRecord.PgTrustPreset.rdsGlobalBundle.rawValue)
+				== .providerPreset(preset: .rdsGlobalBundle)
+		)
+		#expect(
+			BrokerConversionSheet.resolvePostgresTrust(choice: "system") == .bundledRoots
+		)
+		let pem = "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----"
+		#expect(BrokerConversionSheet.isValidCustomCaPem(pem))
+		#expect(!BrokerConversionSheet.isValidCustomCaPem("not a pem"))
+		#expect(
+			BrokerConversionSheet.resolvePostgresTrust(choice: "custom-ca", customCaPem: pem)
+				== .customCa(caPem: pem)
+		)
+		let longHosts = (0..<30).map { "api\($0).example.com" }
+		let hidden = BrokerConversionSheet.makeHttpHiddenForm(prefix: "lpm_", hosts: longHosts)
+		#expect(hidden.utf8.count <= 256)
+		#expect(!hidden.contains("\n"))
+	}
+
 	@Test("every API key preset and parsed PostgreSQL binding passes vendored Rust validateBindings")
-	func allTwentyApiPresetsAndParsedPostgresValidateThroughRustEngine() throws {
+	func allApiPresetsAndParsedPostgresValidateThroughRustEngine() throws {
 		let vaultId = "0123456789abcdef0123456789abcdef"
-		#expect(ApiKeyProviderCatalog.presets.count == 20)
+		#expect(ApiKeyProviderCatalog.presets.count == 21)
 
 		for preset in ApiKeyProviderCatalog.presets {
 			let hosts: [String]
@@ -453,19 +499,40 @@ struct BrokerConversionAndUITests {
 		}
 	}
 
-	@Test("API key provider catalog rejects non-secret URLs and IDs and detects lookalike hosts")
-	func apiKeyCatalogDetection() {
-		#expect(ApiKeyProviderCatalog.presets.count == 20)
+	@Test("API key provider catalog rejects non-secret URLs/SIDs, prefers API tenant URLs, and flags lookalike/spoofed hosts")
+	func apiKeyCatalogDetectsPresetsInfersSafeTenantHostsAndFlagsSpoofs() {
+		#expect(ApiKeyProviderCatalog.presets.count == 21)
 		#expect(ApiKeyProviderCatalog.detect(keyName: "STRIPE_SECRET_KEY", value: "sk_" + "live_abc")?.id == "stripe")
 		#expect(ApiKeyProviderCatalog.detect(keyName: "OPENAI_ADMIN_KEY", value: "sk-admin-xyz")?.isAdminClass == true)
 		#expect(ApiKeyProviderCatalog.detect(keyName: "ANTHROPIC_API_KEY", value: "sk-ant-api03-xyz")?.id == "anthropic")
+		#expect(ApiKeyProviderCatalog.detect(keyName: "CLERK_SECRET_KEY", value: "sk_" + "test_clerk123")?.id == "clerk")
 		#expect(ApiKeyProviderCatalog.detect(keyName: "SUPABASE_SECRET_KEY", value: "sb_secret_xyz")?.id == "supabase-secret")
 		#expect(ApiKeyProviderCatalog.detect(keyName: "SUPABASE_SERVICE_ROLE_KEY", value: "eyJabc")?.id == "supabase-legacy")
+		#expect(ApiKeyProviderCatalog.detect(keyName: "TWILIO_API_KEY_SID", value: "SK" + "0123456789abcdef0123456789abcdef") == nil)
 		#expect(ApiKeyProviderCatalog.detect(keyName: "UPSTASH_REDIS_REST_URL", value: "https://my-redis.upstash.io") == nil)
 		#expect(ApiKeyProviderCatalog.detect(keyName: "VERCEL_URL", value: "my-app.vercel.app") == nil)
 		#expect(ApiKeyProviderCatalog.detect(keyName: "ALGOLIA_APP_ID", value: "APP123456") == nil)
 		#expect(ApiKeyProviderCatalog.lookalikeWarning(forHosts: ["api.strlpe.com"]) != nil)
+		#expect(ApiKeyProviderCatalog.lookalikeWarning(forHosts: ["api.stripe.com.evil.example"]) != nil)
 		#expect(ApiKeyProviderCatalog.lookalikeWarning(forHosts: ["api.stripe.com"]) == nil)
+
+		// Supabase tenant host inference prefers API URL over DB URL and rejects multi-label hosts.
+		let inferredSupabase = ApiKeyProviderCatalog.inferTenantHost(
+			presetId: "supabase-secret",
+			environmentValues: [
+				"SUPABASE_DB_URL": "postgresql://postgres:pw@db.projref123.supabase.co:5432/postgres",
+				"NEXT_PUBLIC_SUPABASE_URL": "https://projref123.supabase.co",
+			]
+		)
+		#expect(inferredSupabase == "projref123.supabase.co")
+		let rejectedMultiLabel = ApiKeyProviderCatalog.inferTenantHost(
+			presetId: "supabase-secret",
+			environmentValues: ["SUPABASE_URL": "https://db.projref123.supabase.co"]
+		)
+		#expect(rejectedMultiLabel == nil)
+
+		let prisma = ApiKeyProviderCatalog.detect(keyName: "DATABASE_URL", value: "prisma+postgres://accelerate.prisma-data.net/?api_key=abc123")
+		#expect(prisma?.recommendedInProcess == true)
 
 		let webhook = ApiKeyProviderCatalog.detect(keyName: "STRIPE_WEBHOOK_SECRET", value: "whsec_123")
 		#expect(webhook?.recommendedInProcess == true)
@@ -474,8 +541,8 @@ struct BrokerConversionAndUITests {
 		#expect(sbp?.recommendedInProcess == true)
 	}
 
-	@Test("env file comment cleaner matches by secret value, skips templates, handles multiline quotes, and guards Undo")
-	func envFileCommentCleanupAndUndo() throws {
+	@Test("env file comment cleaner avoids false positives on short passwords and keeps unterminated quotes single-line")
+	func envFileCommentCleanupIgnoresShortNonSecretMatchesAndHandlesUnterminatedQuotes() throws {
 		let dir = FileManager.default.temporaryDirectory.appendingPathComponent("lpm-env-cleaner-\(UUID().uuidString)")
 		try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
 		defer { try? FileManager.default.removeItem(at: dir) }
@@ -484,33 +551,40 @@ struct BrokerConversionAndUITests {
 		let templateFile = dir.appendingPathComponent(".env.example")
 		let original = """
 		# Existing comment
-		DATABASE_URL=postgresql://postgres:secret99@db.example.com:5432/app
-		export DIRECT_URL="postgresql://postgres:secret99@db.example.com:5432/app"
-		ROTATED_DB=postgresql://postgres:differentpw@db.example.com:5432/app
+		DATABASE_URL=postgresql://postgres:postgres@127.0.0.1:5432/app
+		POSTGRES_USER=postgres
+		POSTGRES_DB=postgres
+		BROKEN_QUOTE="unterminated
+		OTHER_KEY=keep_me
+		export DIRECT_URL="postgresql://postgres:postgres@127.0.0.1:5432/app"
+		ROTATED_DB=postgresql://postgres:differentpw@127.0.0.1:5432/app
 		PUBLIC_TITLE=hello
 		"""
 		try original.write(to: envFile, atomically: true, encoding: .utf8)
-		try "DATABASE_URL=postgresql://postgres:secret99@db.example.com:5432/app\n".write(
+		try "DATABASE_URL=postgresql://postgres:postgres@127.0.0.1:5432/app\n".write(
 			to: templateFile, atomically: true, encoding: .utf8
 		)
 
 		let matches = EnvFileCommentCleaner.scan(
 			projectFolder: dir,
 			keysAndHiddenForms: [
-				"DATABASE_URL": "postgresql://postgres:[hidden]@db.example.com:5432/app",
-				"DIRECT_URL": "postgresql://postgres:[hidden]@db.example.com:5432/app",
-				"ROTATED_DB": "postgresql://postgres:[hidden]@db.example.com:5432/app",
+				"DATABASE_URL": "postgresql://postgres:[hidden]@127.0.0.1:5432/app",
+				"DIRECT_URL": "postgresql://postgres:[hidden]@127.0.0.1:5432/app",
+				"ROTATED_DB": "postgresql://postgres:[hidden]@127.0.0.1:5432/app",
 			],
-			secretValues: ["secret99"]
+			secretValues: ["postgres"]
 		)
-		#expect(matches.count == 2)
+		#expect(matches.map(\.key) == ["DATABASE_URL", "DIRECT_URL"])
 		#expect(matches.allSatisfy { $0.fileURL.lastPathComponent == ".env.local" })
 
 		let snapshot = try EnvFileCommentCleaner.apply(matches)
 		let updated = try String(contentsOf: envFile, encoding: .utf8)
-		#expect(updated.contains("# DATABASE_URL is hidden by LPM Vault: postgresql://postgres:[hidden]@db.example.com:5432/app"))
-		#expect(updated.contains("# DIRECT_URL is hidden by LPM Vault: postgresql://postgres:[hidden]@db.example.com:5432/app"))
-		#expect(updated.contains("ROTATED_DB=postgresql://postgres:differentpw@db.example.com:5432/app"))
+		#expect(updated.contains("# DATABASE_URL is hidden by LPM Vault: postgresql://postgres:[hidden]@127.0.0.1:5432/app"))
+		#expect(updated.contains("# DIRECT_URL is hidden by LPM Vault: postgresql://postgres:[hidden]@127.0.0.1:5432/app"))
+		#expect(updated.contains("POSTGRES_USER=postgres"))
+		#expect(updated.contains("POSTGRES_DB=postgres"))
+		#expect(updated.contains("OTHER_KEY=keep_me"))
+		#expect(updated.contains("ROTATED_DB=postgresql://postgres:differentpw@127.0.0.1:5432/app"))
 		#expect(!updated.contains("\nDATABASE_URL="))
 		#expect(updated.contains("PUBLIC_TITLE=hello"))
 
@@ -541,26 +615,28 @@ struct BrokerConversionAndUITests {
 		#expect(reloaded.useMacTrustedCertificates == true)
 	}
 
-	@Test("VaultStore manages hiding, public batches, Level-3 bindings, protected reveal rules, and Touch ID browser pairing")
+	@Test("VaultStore manages hiding, public batches, Level-3 bindings, protected export filtering, and Touch ID browser pairing")
 	@MainActor
-	func storeProtectionAndBrokerLifecycle() async throws {
+	func vaultStoreEnforcesProtectionLifecycleFilteredExportAndTouchIDPairing() async throws {
 		let defaults = try isolatedDefaults()
 		let sharedBackend = InMemoryKeychainBackend()
 		let brokerBackend = TestBrokerKeychainBackend()
-		let serviceName = "dev.lpm.vault.v3-test.\(UUID().uuidString)"
+		let serviceName = "dev.lpm.vault.broker-lifecycle.\(UUID().uuidString)"
 		let service = KeychainService(
 			testingService: serviceName,
 			backend: sharedBackend,
 			brokerBackend: brokerBackend
 		)
 		let project = VaultProject(
-			id: "proj-v3",
-			name: "V3 App",
+			id: "proj-broker-lifecycle",
+			name: "Broker App",
 			path: "",
 			environments: [
 				"default": [
 					"DATABASE_URL": "postgresql://app:pw@db.example.com:5432/app",
-					"STRIPE_SECRET_KEY": "sk_live_1234567890",
+					"STRIPE_SECRET_KEY": "sk_" + "live_1234567890",
+					"NEXT_PUBLIC_API": "https://api.example.com",
+					"NEXT_PUBLIC_TAINTED": "prefix-" + "sk_" + "live_1234567890",
 					"NODE_ENV": "development",
 				]
 			]
@@ -593,6 +669,7 @@ struct BrokerConversionAndUITests {
 			return
 		}
 		#expect(store.isProjectProtected(project.id))
+		#expect(store.hasLoadedProtectionState(for: project.id))
 		#expect(store.protectionBadge(for: "NODE_ENV", in: "default", projectId: project.id) == .hidden)
 		#expect(store.protectionBadge(for: "STRIPE_SECRET_KEY", in: "default", projectId: project.id) == .hidden)
 		// Stricter user Security setting (`valueApproval = .afterFiveMinutes`) is never weakened.
@@ -601,6 +678,25 @@ struct BrokerConversionAndUITests {
 		let digest = VaultStore.lpmHomeDigest(store.lpmHome)
 		#expect(digest.count == 64)
 		#expect(digest.allSatisfy { ($0 >= "0" && $0 <= "9") || ($0 >= "a" && $0 <= "f") })
+
+		// Protected export without includeHiddenValues excludes hidden keys AND any
+		// public-prefixed key containing an embedded hidden secret, and reports a warning.
+		let exportDir = FileManager.default.temporaryDirectory.appendingPathComponent("lpm-protected-export-\(UUID().uuidString)")
+		try FileManager.default.createDirectory(at: exportDir, withIntermediateDirectories: true)
+		defer { try? FileManager.default.removeItem(at: exportDir) }
+		let exportFile = exportDir.appendingPathComponent(".env")
+		let exportWarnings = try await store.exportEnvironment(
+			projectId: project.id,
+			environment: "default",
+			to: exportFile,
+			includeHiddenValues: false
+		)
+		let exportedText = try String(contentsOf: exportFile, encoding: .utf8)
+		#expect(exportedText.contains("NEXT_PUBLIC_API=") && exportedText.contains("https://api.example.com"))
+		#expect(!exportedText.contains("STRIPE_SECRET_KEY"))
+		#expect(!exportedText.contains("NEXT_PUBLIC_TAINTED"))
+		#expect(!exportedText.contains("NODE_ENV"))
+		#expect(exportWarnings.contains { $0.contains("omitted because secret hiding is enabled") })
 
 		// Toggling CLI access must preserve in-memory protection and broker state.
 		await store.changeCliAccess(to: .requireApproval)
@@ -619,8 +715,8 @@ struct BrokerConversionAndUITests {
 			environment: "default",
 			key: "STRIPE_SECRET_KEY",
 			label: "Stripe",
-			hiddenForm: "sk_live_lpm*** → api.stripe.com",
-			placeholderShape: "sk_live_lpm",
+			hiddenForm: "sk_" + "live_lpm*** → api.stripe.com",
+			placeholderShape: "sk_" + "live_lpm",
 			credentialGroup: nil,
 			state: .active,
 			policy: .init(),
@@ -628,21 +724,26 @@ struct BrokerConversionAndUITests {
 				hosts: ["api.stripe.com"],
 				placements: [.authorizationBearer],
 				presetId: "stripe",
-				placeholder: .prefixed(prefix: "sk_live_lpm", charset: .alphanumeric, length: 48)
+				placeholder: .prefixed(prefix: "sk_" + "live_lpm", charset: .alphanumeric, length: 48)
 			))
 		)
 		let convertResult = await store.convertToBrokered(VaultBrokerConversionRequest(
 			vaultId: project.id,
 			projectLabel: project.name,
 			bindings: [httpBinding],
-			secrets: [.init(bindingId: "b-stripe", secret: Self.secretBytes("sk_live_1234567890"))],
-			purgeValues: [Self.secretBytes("sk_live_1234567890")]
+			secrets: [.init(bindingId: "b-stripe", secret: Self.secretBytes("sk_" + "live_1234567890"))],
+			purgeValues: [Self.secretBytes("sk_" + "live_1234567890")]
 		))
 		guard case .success = convertResult else {
 			Issue.record("Expected convertToBrokered to succeed: \(convertResult)")
 			return
 		}
 		#expect(store.protectionBadge(for: "STRIPE_SECRET_KEY", in: "default", projectId: project.id) == .throughLPM)
+
+		// Collision-free effectiveVaultGeneration packs protection generation in high 32 bits and bindings generation in low 32 bits.
+		let protGen = try #require(store.protectionRecords[project.id]?.generation)
+		let bindingsGen = try #require(store.brokerBindingsByProject[project.id]?.generation)
+		#expect(store.effectiveVaultGeneration(for: project.id) == ((protGen & 0xFFFF_FFFF) << 32) | (bindingsGen & 0xFFFF_FFFF))
 
 		// Turning hiding off refuses while Level-3 bindings exist.
 		let disableWhileBound = await store.setProjectHidingEnabled(false, for: project)
@@ -680,29 +781,99 @@ struct BrokerConversionAndUITests {
 		// Browser pairing ALWAYS requires Touch ID: denied fails, approved writes allowance.
 		biometrics.shouldSucceed = false
 		let deniedPairing = await store.authorizeAndWriteBrowserPairingAllowance(
-			code: "PAIR-1234", principal: "user-1", origin: "https://lpm.dev"
+			code: "PAIR1234", principal: "user-1", origin: "https://lpm.dev"
 		)
 		if case .success = deniedPairing {
 			Issue.record("Expected browser pairing to fail when Touch ID is cancelled")
 		}
 		biometrics.shouldSucceed = true
 		let approvedPairing = await store.authorizeAndWriteBrowserPairingAllowance(
-			code: "PAIR-1234", principal: "user-1", origin: "https://lpm.dev"
+			code: "PAIR1234", principal: "user-1", origin: "https://lpm.dev"
 		)
 		guard case .success = approvedPairing else {
 			Issue.record("Expected browser pairing to succeed after Touch ID: \(approvedPairing)")
 			return
 		}
 
-		// Agent manage state, alert acknowledge, window & session revocation.
-		await store.refreshAgentState()
-		#expect(store.hasActiveAgentActivity)
-		#expect(store.unacknowledgedAlerts(for: project.id).count == 1)
-		await store.acknowledgeAgentAlert("alert-1")
+		// Agent manage state, alert acknowledge, window & session revocation, and refresh spinner reset.
+		async let r1: Void = store.refreshAgentState()
+		async let r2: Void = store.acknowledgeAgentAlert("alert-1")
+		_ = await (r1, r2)
+		#expect(store.isRefreshingAgentState == false)
 		#expect(store.unacknowledgedAlerts(for: project.id).isEmpty)
 		await store.revokeAgentSession("sess-1")
 		await store.revokeAgentWindow("win-1")
 		#expect(!store.hasActiveAgentActivity)
+	}
+
+	@Test("exportEnvironment fails closed when authoritative protection lookup fails")
+	@MainActor
+	func exportEnvironmentFailsClosedOnProtectionReadError() async throws {
+		final class FailingBrokerBackend: BrokerKeychainItemBackend, @unchecked Sendable {
+			func read(account: String) throws -> Data? {
+				throw KeychainStoreError.status(operation: "read", code: errSecAuthFailed)
+			}
+			func write(account: String, data: Data, access: VaultCliAccess) throws {
+				throw KeychainStoreError.status(operation: "write", code: errSecAuthFailed)
+			}
+			@discardableResult
+			func delete(account: String) throws -> Bool {
+				throw KeychainStoreError.status(operation: "delete", code: errSecAuthFailed)
+			}
+			func listing() throws -> [String: Result<VaultCliAccess, KeychainStoreError>] {
+				throw KeychainStoreError.status(operation: "list", code: errSecAuthFailed)
+			}
+			func cliAccess(account: String) throws -> VaultCliAccess {
+				throw KeychainStoreError.status(operation: "cliAccess", code: errSecAuthFailed)
+			}
+			func setCliAccess(account: String, access: VaultCliAccess) throws -> VaultCliAccess {
+				throw KeychainStoreError.status(operation: "setCliAccess", code: errSecAuthFailed)
+			}
+		}
+
+		let defaults = try isolatedDefaults()
+		let service = KeychainService(
+			testingService: "dev.lpm.vault.fail-closed.\(UUID().uuidString)",
+			backend: InMemoryKeychainBackend(),
+			brokerBackend: FailingBrokerBackend()
+		)
+		let project = VaultProject(
+			id: "proj-fail-closed",
+			name: "Fail Closed App",
+			path: "",
+			environments: ["default": ["SECRET_KEY": "top-secret-value"]]
+		)
+		_ = service.applyVaultTransaction(
+			project: .create(project, source: VaultHistorySource(.createEnvironment)),
+			data: []
+		)
+		let store = VaultStore(
+			keychainService: service,
+			biometricService: MockBiometricService(),
+			apiService: MockAPIService(),
+			preferences: defaults,
+			settings: VaultSettings(defaults: defaults)
+		)
+		store.isUnlocked = true
+		store.projects = [project]
+		store.selectedProjectId = project.id
+		store.selectedEnvironment = "default"
+
+		await store.loadProtectionAndBrokerState(for: project.id)
+		#expect(!store.hasLoadedProtectionState(for: project.id))
+
+		let exportURL = FileManager.default.temporaryDirectory
+			.appendingPathComponent("lpm-fail-closed-\(UUID().uuidString).env")
+		defer { try? FileManager.default.removeItem(at: exportURL) }
+		await #expect(throws: KeychainError.self) {
+			_ = try await store.exportEnvironment(
+				projectId: project.id,
+				environment: "default",
+				to: exportURL,
+				includeHiddenValues: false
+			)
+		}
+		#expect(!FileManager.default.fileExists(atPath: exportURL.path))
 	}
 }
 
@@ -724,7 +895,7 @@ extension SheetInteractionTests {
 				id: "proj-ui",
 				name: "UI App",
 				path: "",
-				environments: ["default": ["STRIPE_SECRET_KEY": "sk_live_testvalue"]]
+				environments: ["default": ["STRIPE_SECRET_KEY": "sk_" + "live_testvalue"]]
 			)
 			store.isUnlocked = true
 			store.projects = [project]

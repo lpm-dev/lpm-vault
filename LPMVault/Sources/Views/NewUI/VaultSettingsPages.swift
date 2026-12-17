@@ -173,6 +173,7 @@ struct VaultAgentHelperSettingsSection: View {
 	@State private var isUpdateDeferred = false
 	@State private var isBusy = false
 	@State private var errorMessage: String?
+	@State private var statusGeneration: UInt64 = 0
 
 	var body: some View {
 		VaultSettingsRows {
@@ -213,26 +214,34 @@ struct VaultAgentHelperSettingsSection: View {
 	}
 
 	private func refreshStatus() async {
+		statusGeneration &+= 1
+		let gen = statusGeneration
 		let result = await BlockingWork.run {
 			(AgentRegistrationService.shared.status, AgentRegistrationService.shared.isUpdateReregistrationDeferred)
 		}
-		guard !Task.isCancelled else { return }
+		guard !Task.isCancelled, statusGeneration == gen else { return }
 		status = result.0
 		isUpdateDeferred = result.1
 	}
 
 	private func enableHelper() {
+		guard !isBusy else { return }
+		statusGeneration &+= 1
+		let gen = statusGeneration
 		isBusy = true
 		errorMessage = nil
 		Task {
 			defer { isBusy = false }
 			do {
-				let updated = try await BlockingWork.run {
-					try AgentRegistrationService.shared.registerIfNeeded()
+				let result = try await BlockingWork.run {
+					let updated = try AgentRegistrationService.shared.registerIfNeeded()
+					return (updated, AgentRegistrationService.shared.isUpdateReregistrationDeferred)
 				}
-				status = updated
-				isUpdateDeferred = AgentRegistrationService.shared.isUpdateReregistrationDeferred
+				guard !Task.isCancelled, statusGeneration == gen else { return }
+				status = result.0
+				isUpdateDeferred = result.1
 			} catch {
+				guard !Task.isCancelled, statusGeneration == gen else { return }
 				errorMessage = error.localizedDescription
 			}
 		}

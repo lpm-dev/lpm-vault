@@ -41,6 +41,7 @@ struct BrokerConversionSheet: View {
 	@State private var pgParseError: String?
 	@State private var confirmedHost: String = ""
 	@State private var trustPreset: String = "system"
+	@State private var customCaPem: String = ""
 	@State private var trustEdited = false
 	@State private var aliasMatches: [PostgresCredentialAliasMatch] = []
 	// API key state
@@ -59,10 +60,13 @@ struct BrokerConversionSheet: View {
 	@State private var customPlaceholderPrefix: String = "lpm_"
 	// Disk cleanup preview
 	@State private var diskMatches: [EnvFileCleanupMatch] = []
+	@State private var selectedDiskMatchIds: Set<String> = []
 	@State private var cleanDiskCopies = true
 	@State private var undoSnapshot: EnvFileCleanupSnapshot?
+	@State private var initializedTargetId: String?
 	// Submission & confirmations
 	@State private var isSubmitting = false
+	@State private var isUndoing = false
 	@State private var confirmsRemoval = false
 	@State private var localError: String?
 	@State private var completionSummary: String?
@@ -101,6 +105,15 @@ struct BrokerConversionSheet: View {
 	private var hasObservedSessions: Bool {
 		guard let sessions = store.agentSnapshot?.sessions else { return false }
 		return sessions.contains { $0.vaultId == project.id }
+	}
+
+	private var isUnsupportedInBroker: Bool {
+		let candidate = activePreset ?? detectedPreset
+		return candidate?.rustPresetId == "prisma-accelerate"
+	}
+
+	private var scanTriggerId: String {
+		"\(target.id)|\(kind.rawValue)|\(selectedPresetId)"
 	}
 
 	var body: some View {
@@ -173,8 +186,11 @@ struct BrokerConversionSheet: View {
 		}
 		.frame(width: 580, height: 610)
 		.background(VaultPalette.content)
-		.onAppear(perform: initializeState)
-		.task(id: target.id) {
+		.task(id: scanTriggerId) {
+			if initializedTargetId != target.id {
+				initializeState()
+				initializedTargetId = target.id
+			}
 			await scanDiskMatches()
 		}
 		.vaultConfirmation(isPresented: $confirmsRemoval) {
@@ -296,16 +312,31 @@ struct BrokerConversionSheet: View {
 					}
 				}
 
+				if let rootCert = pg.sslRootCertPath {
+					VaultInlineWarning(text: "This connection string references sslrootcert=\(rootCert.escapingDirectionControls). Paste the PEM CA certificate below or choose a built-in trust store before converting.")
+				}
+
 				VStack(alignment: .leading, spacing: 6) {
 					Text("TLS TRUST").vaultSectionLabel()
 					Picker("TLS Trust", selection: $trustPreset) {
 						Text("System roots").tag("system")
-						Text("Supabase Root 2021").tag("supabase-root-2021")
-						Text("RDS Global Bundle").tag("rds-global-bundle")
+						Text("Supabase Root 2021").tag(ProjectBindingsRecord.PgTrustPreset.supabaseRoot2021.rawValue)
+						Text("RDS Global Bundle").tag(ProjectBindingsRecord.PgTrustPreset.rdsGlobalBundle.rawValue)
+						Text("Custom CA").tag("custom-ca")
 					}
 					.pickerStyle(.segmented)
 					.labelsHidden()
 					.onChange(of: trustPreset) { _, _ in trustEdited = true }
+
+					if trustPreset == "custom-ca" {
+						TextEditor(text: $customCaPem)
+							.font(VaultTypography.tabular(11))
+							.frame(height: 80)
+							.padding(6)
+							.background(RoundedRectangle(cornerRadius: 7).fill(VaultPalette.control))
+							.overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(VaultPalette.inputBorder, lineWidth: 1))
+							.onChange(of: customCaPem) { _, _ in trustEdited = true }
+					}
 				}
 			} else if let existing = existingBinding, case .postgresql(let pgSpec) = existing.spec {
 				VStack(alignment: .leading, spacing: 6) {
@@ -321,19 +352,30 @@ struct BrokerConversionSheet: View {
 				if case .firstContactPin = pgSpec.trust {
 					VaultInlineWarning(text: "This binding uses a first-contact certificate pin. Changing TLS trust below will replace the pin.")
 				} else if case .customCa = pgSpec.trust {
-					VaultInlineWarning(text: "This binding uses a custom CA certificate. Changing TLS trust below will replace it.")
+					VaultInlineWarning(text: "This binding uses a custom CA certificate. Editing it below replaces the stored CA.")
 				}
 
 				VStack(alignment: .leading, spacing: 6) {
 					Text("TLS TRUST").vaultSectionLabel()
 					Picker("TLS Trust", selection: $trustPreset) {
 						Text("System roots").tag("system")
-						Text("Supabase Root 2021").tag("supabase-root-2021")
-						Text("RDS Global Bundle").tag("rds-global-bundle")
+						Text("Supabase Root 2021").tag(ProjectBindingsRecord.PgTrustPreset.supabaseRoot2021.rawValue)
+						Text("RDS Global Bundle").tag(ProjectBindingsRecord.PgTrustPreset.rdsGlobalBundle.rawValue)
+						Text("Custom CA").tag("custom-ca")
 					}
 					.pickerStyle(.segmented)
 					.labelsHidden()
 					.onChange(of: trustPreset) { _, _ in trustEdited = true }
+
+					if trustPreset == "custom-ca" {
+						TextEditor(text: $customCaPem)
+							.font(VaultTypography.tabular(11))
+							.frame(height: 80)
+							.padding(6)
+							.background(RoundedRectangle(cornerRadius: 7).fill(VaultPalette.control))
+							.overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(VaultPalette.inputBorder, lineWidth: 1))
+							.onChange(of: customCaPem) { _, _ in trustEdited = true }
+					}
 				}
 			} else {
 				VaultInlineWarning(text: pgParseError ?? "This value isn’t a supported single-host PostgreSQL URI, keyword/value string, or jdbc:postgresql URL.")
@@ -345,13 +387,15 @@ struct BrokerConversionSheet: View {
 
 	private var apiKeySection: some View {
 		VStack(alignment: .leading, spacing: 12) {
-			if let detectedPreset, detectedPreset.recommendedInProcess {
-				if let warning = detectedPreset.warning {
+			if let advisoryPreset = activePreset ?? detectedPreset, advisoryPreset.recommendedInProcess {
+				if let warning = advisoryPreset.warning {
 					VaultInlineWarning(text: warning)
 				}
-				Toggle("Convert anyway (not recommended for this key type)", isOn: $allowInProcessOverride)
-					.toggleStyle(.checkbox)
-					.font(.system(size: 12))
+				if !isUnsupportedInBroker {
+					Toggle("Convert anyway (not recommended for this key type)", isOn: $allowInProcessOverride)
+						.toggleStyle(.checkbox)
+						.font(.system(size: 12))
+				}
 			}
 
 			if existingBinding == nil {
@@ -488,11 +532,28 @@ struct BrokerConversionSheet: View {
 			.toggleStyle(.checkbox)
 
 			ForEach(diskMatches) { match in
-				Text("\(match.fileURL.lastPathComponent):\(match.lineNumber) → \(match.replacementComment)")
-					.font(VaultTypography.tabular(11))
-					.foregroundStyle(VaultPalette.textSecondary)
-					.lineLimit(1)
-					.truncationMode(.middle)
+				let lineSpan = match.endLineNumber > match.lineNumber
+					? "\(match.lineNumber)-\(match.endLineNumber)"
+					: "\(match.lineNumber)"
+				let isSelected = Binding<Bool>(
+					get: { selectedDiskMatchIds.contains(match.id) },
+					set: { checked in
+						if checked {
+							selectedDiskMatchIds.insert(match.id)
+						} else {
+							selectedDiskMatchIds.remove(match.id)
+						}
+					}
+				)
+				Toggle(isOn: isSelected) {
+					Text("\(match.fileURL.lastPathComponent):\(lineSpan) → \(match.replacementComment)")
+						.font(VaultTypography.tabular(11))
+						.foregroundStyle(VaultPalette.textSecondary)
+						.lineLimit(1)
+						.truncationMode(.middle)
+				}
+				.toggleStyle(.checkbox)
+				.disabled(!cleanDiskCopies)
 			}
 		}
 		.padding(12)
@@ -509,8 +570,11 @@ struct BrokerConversionSheet: View {
 				.foregroundStyle(VaultPalette.textPrimary)
 			Spacer()
 			if let snapshot = undoSnapshot {
-				VaultBarButton(title: "Undo .env Edit", height: 24) {
+				VaultBarButton(title: "Undo .env Edit", disabled: isUndoing, height: 24) {
+					guard !isUndoing else { return }
+					isUndoing = true
 					Task {
+						defer { isUndoing = false }
 						do {
 							try await BlockingWork.run { try EnvFileCommentCleaner.undo(snapshot) }
 							undoSnapshot = nil
@@ -552,6 +616,9 @@ struct BrokerConversionSheet: View {
 	private var canSubmit: Bool {
 		switch kind {
 		case .database:
+			if trustPreset == "custom-ca", !Self.isValidCustomCaPem(customCaPem) {
+				return false
+			}
 			if existingBinding != nil { return true }
 			guard let pg = parsedPG else { return false }
 			if !pg.ambiguousCharacters.isEmpty {
@@ -559,8 +626,15 @@ struct BrokerConversionSheet: View {
 			}
 			return true
 		case .apiKey:
-			if existingBinding == nil, detectedPreset?.recommendedInProcess == true, !allowInProcessOverride {
-				return false
+			if existingBinding == nil {
+				if isUnsupportedInBroker { return false }
+				let advisory = activePreset ?? detectedPreset
+				if advisory?.recommendedInProcess == true, !allowInProcessOverride {
+					return false
+				}
+				if activePreset == nil, customPlaceholderPrefix.utf8.count > 64 {
+					return false
+				}
 			}
 			guard !parsedHosts.isEmpty else { return false }
 			if placementChoice == .header, headerName.trimmingCharacters(in: .whitespaces).isEmpty { return false }
@@ -579,21 +653,30 @@ struct BrokerConversionSheet: View {
 		trustEdited = false
 		placementEdited = false
 		pathPolicyEdited = false
+		customCaPem = ""
 
 		if let existing = existingBinding {
 			switch existing.spec {
 			case .postgresql(let pg):
 				kind = .database
-				if case .providerPreset(let preset) = pg.trust {
+				switch pg.trust {
+				case .providerPreset(let preset):
 					trustPreset = preset.rawValue
-				} else {
+				case .customCa(let pem):
+					trustPreset = "custom-ca"
+					customCaPem = pem
+				case .bundledRoots, .firstContactPin:
 					trustPreset = "system"
 				}
 			case .http(let http):
 				kind = .apiKey
 				stickyAdminClass = http.isAdminClass
 				hostsText = http.hosts.joined(separator: "\n")
-				if let presetId = http.presetId { selectedPresetId = presetId }
+				if let presetId = http.presetId {
+					selectedPresetId = ApiKeyProviderCatalog.presets.first {
+						$0.id == presetId || $0.rustPresetId == presetId
+					}?.id ?? "custom"
+				}
 				if let firstPlacement = http.placements.first {
 					switch firstPlacement {
 					case .authorizationBearer, .rawAuthorization, .authorizationScheme:
@@ -631,7 +714,9 @@ struct BrokerConversionSheet: View {
 			parsedPG = pg
 			// Leave confirmedHost empty when ambiguous characters appear so the user must explicitly confirm.
 			confirmedHost = pg.ambiguousCharacters.isEmpty ? pg.host : ""
-			if case .providerPreset(let preset) = pg.trustPreset {
+			if pg.sslRootCertPath != nil {
+				trustPreset = "custom-ca"
+			} else if case .providerPreset(let preset) = pg.trustPreset {
 				trustPreset = preset.rawValue
 			} else {
 				trustPreset = "system"
@@ -698,6 +783,7 @@ struct BrokerConversionSheet: View {
 		}
 		guard !Task.isCancelled else { return }
 		diskMatches = matches
+		selectedDiskMatchIds = Set(matches.map(\.id))
 	}
 
 	private func applyPreset(id: String) {
@@ -752,15 +838,59 @@ struct BrokerConversionSheet: View {
 		hostsText = current.joined(separator: "\n")
 	}
 
-	private func resolvePgTrust(existing: ProjectBindingsRecord.PgUpstreamTrust? = nil) -> ProjectBindingsRecord.PgUpstreamTrust {
+	static func isValidCustomCaPem(_ pem: String) -> Bool {
+		let trimmed = pem.trimmingCharacters(in: .whitespacesAndNewlines)
+		return trimmed.contains("-----BEGIN CERTIFICATE-----")
+			&& trimmed.contains("-----END CERTIFICATE-----")
+	}
+
+	static func resolvePostgresTrust(
+		choice: String,
+		customCaPem: String = "",
+		existing: ProjectBindingsRecord.PgUpstreamTrust? = nil,
+		trustEdited: Bool = true
+	) -> ProjectBindingsRecord.PgUpstreamTrust {
 		if let existing, !trustEdited {
 			return existing
 		}
-		switch trustPreset {
-		case "supabase-root-2021": return .providerPreset(preset: .supabaseRoot2021)
-		case "rds-global-bundle": return .providerPreset(preset: .rdsGlobalBundle)
-		default: return .bundledRoots
+		switch choice {
+		case ProjectBindingsRecord.PgTrustPreset.supabaseRoot2021.rawValue:
+			return .providerPreset(preset: .supabaseRoot2021)
+		case ProjectBindingsRecord.PgTrustPreset.rdsGlobalBundle.rawValue:
+			return .providerPreset(preset: .rdsGlobalBundle)
+		case "custom-ca":
+			return .customCa(caPem: customCaPem.trimmingCharacters(in: .whitespacesAndNewlines))
+		default:
+			return .bundledRoots
 		}
+	}
+
+	static func makeHttpHiddenForm(prefix: String, hosts: [String]) -> String {
+		let sanitizedPrefix = String(prefix.unicodeScalars.filter { $0.value >= 0x20 && $0.value != 0x7F })
+		let sanitizedHosts = hosts.map { host in
+			String(host.unicodeScalars.filter { $0.value >= 0x20 && $0.value != 0x7F })
+		}
+		let raw = "\(sanitizedPrefix)*** → \(sanitizedHosts.joined(separator: ", "))"
+		if raw.utf8.count <= 256 { return raw }
+		var result = ""
+		var usedBytes = 0
+		let ellipsisBytes = "…".utf8.count
+		for scalar in raw.unicodeScalars {
+			let bytes = scalar.utf8.count
+			if usedBytes + bytes + ellipsisBytes > 256 { break }
+			result.unicodeScalars.append(scalar)
+			usedBytes += bytes
+		}
+		return result + "…"
+	}
+
+	private func resolvePgTrust(existing: ProjectBindingsRecord.PgUpstreamTrust? = nil) -> ProjectBindingsRecord.PgUpstreamTrust {
+		Self.resolvePostgresTrust(
+			choice: trustPreset,
+			customCaPem: customCaPem,
+			existing: existing,
+			trustEdited: trustEdited
+		)
 	}
 
 	private func makeHttpPlacements(existing: [ProjectBindingsRecord.HttpPlacement]? = nil) -> [ProjectBindingsRecord.HttpPlacement] {
@@ -804,6 +934,7 @@ struct BrokerConversionSheet: View {
 	}
 
 	private func submit() {
+		guard !isSubmitting else { return }
 		localError = nil
 		isSubmitting = true
 		Task {
@@ -821,6 +952,7 @@ struct BrokerConversionSheet: View {
 					http.pathPolicy = makeHttpPathPolicy(existing: http.pathPolicy)
 					http.isAdminClass = http.isAdminClass || effectiveIsAdminClass
 					updated.spec = .http(http)
+					updated.hiddenForm = Self.makeHttpHiddenForm(prefix: updated.placeholderShape, hosts: http.hosts)
 				}
 				switch await store.updateBrokeredBinding(updated, for: project) {
 				case .success:
@@ -858,10 +990,15 @@ struct BrokerConversionSheet: View {
 						let matchId = UUID().uuidString.lowercased()
 						let isPrimary = match.environment == target.environment && match.key == target.key
 						let hostForBinding = isPrimary ? effectiveHost : matchPg.host
-						let syntax: ProjectBindingsRecord.PgUrlSyntax = switch matchPg.rawForm {
-						case .uri: .uri
-						case .keywordValue: .keywordValue
-						case .jdbc: .jdbc
+						let syntax: ProjectBindingsRecord.PgUrlSyntax
+						if match.discreteKeys != nil {
+							syntax = .discreteVars
+						} else {
+							syntax = switch matchPg.rawForm {
+							case .uri: .uri
+							case .keywordValue: .keywordValue
+							case .jdbc: .jdbc
+							}
 						}
 						let pgSpec = ProjectBindingsRecord.PostgresqlBinding(
 							host: hostForBinding,
@@ -877,7 +1014,8 @@ struct BrokerConversionSheet: View {
 							requireAuth: matchPg.requireAuth,
 							plaintextLoopback: matchPg.plaintextLoopback,
 							trust: isPrimary ? resolvePgTrust() : matchPg.trustPreset,
-							routingOptions: matchPg.routingOptions
+							routingOptions: matchPg.routingOptions,
+							discreteKeys: match.discreteKeys
 						)
 						let rec = ProjectBindingsRecord.BindingRecord(
 							id: matchId,
@@ -934,7 +1072,7 @@ struct BrokerConversionSheet: View {
 					environment: target.environment,
 					key: target.key,
 					label: label,
-					hiddenForm: "\(previewPrefix)*** → \(parsedHosts.joined(separator: ", "))",
+					hiddenForm: Self.makeHttpHiddenForm(prefix: previewPrefix, hosts: parsedHosts),
 					placeholderShape: previewPrefix,
 					credentialGroup: nil,
 					state: .active,
@@ -966,8 +1104,10 @@ struct BrokerConversionSheet: View {
 
 			switch await store.convertToBrokered(request) {
 			case .success(let outcome):
-				if cleanDiskCopies, !diskMatches.isEmpty {
-					let matchesToApply = diskMatches
+				let matchesToApply = cleanDiskCopies
+					? diskMatches.filter { selectedDiskMatchIds.contains($0.id) }
+					: []
+				if !matchesToApply.isEmpty {
 					do {
 						undoSnapshot = try await BlockingWork.run {
 							try EnvFileCommentCleaner.apply(matchesToApply)
@@ -985,6 +1125,7 @@ struct BrokerConversionSheet: View {
 	}
 
 	private func removeBinding(_ binding: ProjectBindingsRecord.BindingRecord) {
+		guard !isSubmitting else { return }
 		isSubmitting = true
 		localError = nil
 		Task {

@@ -362,7 +362,7 @@ struct VaultProjectSettingsView: View {
 			))
 			.toggleStyle(VaultSwitchStyle())
 			.controlSize(.small)
-			.disabled(store.isUpdatingProtection || !store.canUseLocalSecrets || (isProtected && hasBindings))
+			.disabled(!store.hasLoadedProtectionState(for: project.id) || store.isUpdatingProtection || !store.canUseLocalSecrets || (isProtected && hasBindings))
 			.accessibilityIdentifier("project-settings-hide-secrets")
 		}
 	}

@@ -12,6 +12,7 @@ struct VaultSessionsSheet: View {
 	@State private var logEntries: [AgentSessionLogEntry] = []
 	@State private var logError: String?
 	@State private var isLoadingLog = false
+	@State private var logLoadGeneration: UInt64 = 0
 	@State private var isMutating = false
 
 	enum Tab: String, CaseIterable, Identifiable {
@@ -49,7 +50,7 @@ struct VaultSessionsSheet: View {
 				VaultBarButton(
 					systemImage: "arrow.clockwise",
 					title: store.isRefreshingAgentState ? "Refreshing…" : "Refresh",
-					disabled: store.isRefreshingAgentState || isMutating,
+					disabled: store.isRefreshingAgentState || isLoadingLog || isMutating,
 					height: 26
 				) {
 					Task {
@@ -340,7 +341,10 @@ struct VaultSessionsSheet: View {
 								runMutation { await store.acknowledgeAgentAlert(alert.alertId) }
 							}
 						}
-						if alert.holdsBinding, let bindingId = alert.bindingId {
+						if alert.holdsBinding,
+							let bindingId = alert.bindingId,
+							snapshot?.heldBindings[alert.vaultId]?.contains(bindingId) == true
+						{
 							VaultBarButton(title: "Release Held Binding", filled: true, disabled: isMutating, height: 24) {
 								runMutation { await store.releaseHeldBinding(vaultId: alert.vaultId, bindingId: bindingId) }
 							}
@@ -435,10 +439,18 @@ struct VaultSessionsSheet: View {
 	}
 
 	private func loadLog() async {
+		logLoadGeneration &+= 1
+		let gen = logLoadGeneration
 		isLoadingLog = true
 		logError = nil
-		defer { isLoadingLog = false }
-		switch await store.fetchSessionLog(vaultId: store.selectedProjectId, limit: 200) {
+		defer {
+			if logLoadGeneration == gen {
+				isLoadingLog = false
+			}
+		}
+		let result = await store.fetchSessionLog(vaultId: store.selectedProjectId, limit: 200)
+		guard !Task.isCancelled, logLoadGeneration == gen else { return }
+		switch result {
 		case .success(let entries):
 			logEntries = entries
 		case .failure(let err):

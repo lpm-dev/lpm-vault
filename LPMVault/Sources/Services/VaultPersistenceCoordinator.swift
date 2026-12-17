@@ -474,6 +474,12 @@ actor VaultPersistenceCoordinator {
 		service.brokerBindingsResult(vaultId: vaultId)
 	}
 
+	func protectionAndBrokerState(
+		vaultId: String
+	) -> (protection: Result<ProtectionRecord?, KeychainError>, bindings: Result<ProjectBindingsRecord?, KeychainError>) {
+		service.protectionAndBrokerStateResult(vaultId: vaultId)
+	}
+
 	func hasBrokeredBindings(vaultId: String) -> Result<Bool, KeychainError> {
 		service.hasBrokeredBindingsResult(vaultId: vaultId)
 	}

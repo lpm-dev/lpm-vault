@@ -107,8 +107,8 @@ struct VaultReviewNewKeysBanner: View {
 		return currentKeys.subtracting(excluded)
 	}
 
-	private var collapsedPreview: String {
-		let selected = suggestions.filter { effectiveSelection.contains($0.key) }.map(\.key)
+	private func collapsedPreview(selection: Set<String>) -> String {
+		let selected = suggestions.filter { selection.contains($0.key) }.map(\.key)
 		let shown = selected.prefix(3)
 		if shown.isEmpty {
 			return "Review suggested keys before marking any public. Keys from lpm.json start unchecked."
@@ -119,6 +119,7 @@ struct VaultReviewNewKeysBanner: View {
 	}
 
 	var body: some View {
+		let selection = effectiveSelection
 		VStack(alignment: .leading, spacing: 8) {
 			HStack(spacing: 10) {
 				Image(systemName: "sparkles")
@@ -130,7 +131,7 @@ struct VaultReviewNewKeysBanner: View {
 					Text("Review \(suggestions.count.counted("key")) in \(environmentName)")
 						.font(.system(size: 12.5, weight: .semibold))
 						.foregroundStyle(VaultPalette.textPrimary)
-					Text(collapsedPreview)
+					Text(collapsedPreview(selection: selection))
 						.font(.system(size: 11.5))
 						.foregroundStyle(VaultPalette.textSecondary)
 						.lineLimit(2)
@@ -151,21 +152,21 @@ struct VaultReviewNewKeysBanner: View {
 				}
 
 				VaultBarButton(
-					title: "Mark \(effectiveSelection.count) Public",
+					title: "Mark \(selection.count) Public",
 					filled: true,
-					disabled: isBusy || effectiveSelection.isEmpty,
+					disabled: isBusy || selection.isEmpty,
 					height: 26
 				) {
-					onMakePublic(effectiveSelection)
+					onMakePublic(selection)
 				}
 				.accessibilityIdentifier("vault-review-mark-public")
 			}
 
 			if expanded {
 				ScrollView {
-					VStack(alignment: .leading, spacing: 4) {
+					LazyVStack(alignment: .leading, spacing: 4) {
 						ForEach(suggestions) { item in
-							let isSelected = effectiveSelection.contains(item.key)
+							let isSelected = selection.contains(item.key)
 							HStack(spacing: 8) {
 								Toggle("Mark \(item.key) public", isOn: Binding(
 									get: { isSelected },

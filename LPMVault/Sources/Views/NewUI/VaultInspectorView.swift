@@ -56,9 +56,17 @@ struct VaultInspectorView: View {
 		return nil
 	}
 
-	/// A key stays editable while any environment has it or the draft adds it somewhere.
+	/// A key stays editable while any environment has it, a broker binding owns it, or the draft adds it somewhere.
 	private func isEditable(_ key: String) -> Bool {
 		project.environments.values.contains { $0[key] != nil }
+			|| store.brokerBindings(for: project.id).contains { binding in
+				binding.key == key || {
+					if case .postgresql(let pg) = binding.spec, let discrete = pg.discreteKeys {
+						return discrete.allKeys.contains(key)
+					}
+					return false
+				}()
+			}
 			|| store.keyDrafts.draft(VaultKeyDraft.ID(projectID: project.id, key: key)).map { !$0.isOrphaned } == true
 	}
 
@@ -436,9 +444,10 @@ private struct VaultKeyEditor: View {
 
 	@ViewBuilder
 	private func revealAllControl(cards: [String]) -> some View {
+		let allPublic = !cards.isEmpty && cards.allSatisfy { isPublic(in: $0) }
 		let allRevealed = store.canUseLocalSecrets
-			&& (isPublic || revealedKeys.contains(key) || (!cards.isEmpty && cards.allSatisfy(revealedEnvironments.contains)))
-		if !isPublic, cards.count > 1 {
+			&& (allPublic || revealedKeys.contains(key) || (!cards.isEmpty && cards.allSatisfy { isPublic(in: $0) || revealedEnvironments.contains($0) }))
+		if !allPublic, cards.count > 1 {
 			// Named, as the page's own Reveal All is, beside the menu that sets every environment; just the eye where a narrow inspector has no room.
 			let name = allRevealed ? "Hide this key in all environments" : "Reveal this key in all environments"
 			ViewThatFits(in: .horizontal) {
@@ -618,7 +627,7 @@ private struct VaultKeyEditor: View {
 					}
 					.disabled(!store.canUseLocalSecrets)
 					.opacity(store.canUseLocalSecrets ? 1 : 0.45)
-					.hidden(isPublic)
+					.hidden(isPublic(in: environment))
 					valueControls(
 						environment,
 						canGenerate: store.canUseLocalSecrets && !isSaving && !hasConflict && !isOrphan,
@@ -924,9 +933,10 @@ private struct VaultKeyEditor: View {
 						.lineLimit(1)
 						.truncationMode(.middle)
 				}
-				if let rule, rule.isPublic || !rule.badges.isEmpty || rule.source != nil {
+				let showsRulePublicBadge = rule?.isPublic == true && !store.isProjectProtected(project.id) && store.hasLoadedProtectionState(for: project.id)
+				if let rule, showsRulePublicBadge || !rule.badges.isEmpty || rule.source != nil {
 					VaultFlowLayout {
-						if rule.isPublic { VaultPublicBadge() }
+						if showsRulePublicBadge { VaultPublicBadge() }
 						ForEach(rule.badges, id: \.self) { VaultRuleBadge(badge: $0) }
 						if let source = rule.source { VaultSourceBadge(source: source) }
 					}
@@ -1156,11 +1166,19 @@ private struct VaultKeyEditor: View {
 		}
 	}
 
-	/// Public values show unmasked; their rules say frameworks expose them to the browser.
-	private var isPublic: Bool { store.publicKeys(in: project.id).contains(key) }
+	/// Public values show unmasked; under secret hiding, Vault's `ProtectionRecord`
+	/// is authoritative rather than `lpm.json`.
+	private func isPublic(in environment: String) -> Bool {
+		if store.isProjectProtected(project.id) {
+			return VaultSecretClassifier.hasPublicPrefix(key)
+				|| store.publicKeysInProtection(in: environment, projectId: project.id).contains(key)
+		}
+		guard store.hasLoadedProtectionState(for: project.id) else { return false }
+		return store.publicKeys(in: project.id).contains(key)
+	}
 
 	private func isRevealed(_ environment: String) -> Bool {
-		store.canUseLocalSecrets && (isPublic || revealedKeys.contains(key) || revealedEnvironments.contains(environment))
+		store.canUseLocalSecrets && (isPublic(in: environment) || revealedKeys.contains(key) || revealedEnvironments.contains(environment))
 	}
 
 	private func toggleRevealAll(_ allRevealed: Bool) {

@@ -576,6 +576,9 @@ protocol KeychainServiceProtocol: Sendable {
 	func disableProtectionResult(vaultId: String) -> Result<Void, KeychainError>
 	func protectionRecordResult(vaultId: String) -> Result<ProtectionRecord?, KeychainError>
 	func brokerBindingsResult(vaultId: String) -> Result<ProjectBindingsRecord?, KeychainError>
+	func protectionAndBrokerStateResult(
+		vaultId: String
+	) -> (protection: Result<ProtectionRecord?, KeychainError>, bindings: Result<ProjectBindingsRecord?, KeychainError>)
 	func hasBrokeredBindingsResult(vaultId: String) -> Result<Bool, KeychainError>
 	func convertToBrokeredResult(_ request: VaultBrokerConversionRequest) -> Result<VaultBrokerConversionResult, KeychainError>
 	func updateBrokeredBindingResult(vaultId: String, binding: ProjectBindingsRecord.BindingRecord) -> Result<ProjectBindingsRecord, KeychainError>
@@ -652,6 +655,11 @@ extension KeychainServiceProtocol {
 	}
 	func protectionRecordResult(vaultId: String) -> Result<ProtectionRecord?, KeychainError> { .success(nil) }
 	func brokerBindingsResult(vaultId: String) -> Result<ProjectBindingsRecord?, KeychainError> { .success(nil) }
+	func protectionAndBrokerStateResult(
+		vaultId: String
+	) -> (protection: Result<ProtectionRecord?, KeychainError>, bindings: Result<ProjectBindingsRecord?, KeychainError>) {
+		(protection: protectionRecordResult(vaultId: vaultId), bindings: brokerBindingsResult(vaultId: vaultId))
+	}
 	func hasBrokeredBindingsResult(vaultId: String) -> Result<Bool, KeychainError> { .success(false) }
 	func convertToBrokeredResult(_ request: VaultBrokerConversionRequest) -> Result<VaultBrokerConversionResult, KeychainError> {
 		.failure(.unexpectedStatus(errSecUnimplemented))
@@ -4590,6 +4598,49 @@ final class KeychainService: KeychainServiceProtocol, @unchecked Sendable {
 		} catch let error as KeychainStoreError { return .failure(keychainError(from: error)) }
 		catch let error as BrokeredEngine.Failure { return .failure(.brokered(code: error.code, message: error.message)) }
 		catch { return .failure(.unexpectedStatus(errSecInternalComponent)) }
+	}
+
+	func protectionAndBrokerStateResult(
+		vaultId: String
+	) -> (protection: Result<ProtectionRecord?, KeychainError>, bindings: Result<ProjectBindingsRecord?, KeychainError>) {
+		guard EnvValidation.isSafeVaultId(vaultId) else {
+			return (protection: .failure(.accessDenied), bindings: .failure(.accessDenied))
+		}
+		do {
+			return try VaultKeychainTransactionLock.withLock {
+				let protection: Result<ProtectionRecord?, KeychainError>
+				do {
+					try store.ensureRecoveredUnlocked()
+					protection = .success(try store.effectiveProtectionUnlocked(vaultId: vaultId))
+				} catch let error as KeychainStoreError {
+					protection = .failure(keychainError(from: error))
+				} catch let error as BrokeredEngine.Failure {
+					protection = .failure(.brokered(code: error.code, message: error.message))
+				} catch {
+					protection = .failure(.unexpectedStatus(errSecInternalComponent))
+				}
+
+				let bindings: Result<ProjectBindingsRecord?, KeychainError>
+				do {
+					try store.ensureRecoveredUnlocked()
+					bindings = .success(try store.brokerStore?.readBindings(vaultId: vaultId)?.record)
+				} catch let error as KeychainStoreError {
+					bindings = .failure(keychainError(from: error))
+				} catch let error as BrokeredEngine.Failure {
+					bindings = .failure(.brokered(code: error.code, message: error.message))
+				} catch {
+					bindings = .failure(.unexpectedStatus(errSecInternalComponent))
+				}
+
+				return (protection: protection, bindings: bindings)
+			}
+		} catch let error as KeychainStoreError {
+			let mapped = keychainError(from: error)
+			return (protection: .failure(mapped), bindings: .failure(mapped))
+		} catch {
+			let mapped = KeychainError.unexpectedStatus(errSecInternalComponent)
+			return (protection: .failure(mapped), bindings: .failure(mapped))
+		}
 	}
 
 	func hasBrokeredBindingsResult(vaultId: String) -> Result<Bool, KeychainError> {
