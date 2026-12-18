@@ -53,8 +53,14 @@ struct VaultSettingsEntry: Hashable, Identifiable, Sendable {
 
 	static let cliStatus = Self("cli-status", .cli, "LPM CLI",
 		["lpm", "command line", "terminal", "shell", "install", "version", "PATH"])
+	static let agentHelper = Self("agent-helper", .cli, "LPM Vault Agent",
+		["helper", "agent", "background", "login items", "broker", "sessions", "relay"])
 	static let cliApproval = Self("cli-approval", .cli, "Ask before the CLI reads a new project",
 		["Touch ID", "password", "approval", "access", "new projects"])
+	static let newProjectHideSecrets = Self("new-project-hide-secrets", .cli, "New projects hide secrets from AI agents",
+		["hide", "agents", "AI", "secret hiding", "protection", "broker", "new projects"])
+	static let useMacTrustedCertificates = Self("use-mac-trusted-certificates", .cli, "Use this Mac’s trusted certificates",
+		["TLS", "CA", "certificates", "corporate proxy", "HTTPS", "broker"])
 	static let lpmHome = Self("lpm-home", .cli, "LPM home",
 		["LPM_HOME", "~/.lpm", "folder", "directory", "location", "move"])
 
@@ -98,7 +104,7 @@ struct VaultSettingsEntry: Hashable, Identifiable, Sendable {
 		clipboardClear, clipboardStaysLocal, hideFromCapture,
 		theme,
 		account, registryServer,
-		cliStatus, cliApproval, lpmHome,
+		cliStatus, agentHelper, cliApproval, newProjectHideSecrets, useMacTrustedCertificates, lpmHome,
 		connectedPlatforms, addPlatform, revokePlatformAccess,
 		exportBackup, restoreBackup, backupReminder,
 		installedVersion, automaticChecks, backgroundInstall, updateChannel,

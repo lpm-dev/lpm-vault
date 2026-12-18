@@ -167,7 +167,101 @@ struct VaultCLIStatusSettingsSection: View {
 	}
 }
 
-/// Whether new projects ask before the CLI reads their values.
+/// Status and registration controls for `LPM Vault Agent.app`.
+struct VaultAgentHelperSettingsSection: View {
+	@State private var status: AgentRegistrationStatus = .notRegistered
+	@State private var isUpdateDeferred = false
+	@State private var isBusy = false
+	@State private var errorMessage: String?
+	@State private var statusGeneration: UInt64 = 0
+
+	var body: some View {
+		VaultSettingsRows {
+			VaultSettingsRow(
+				.agentHelper,
+				titleText: Text("LPM Vault Agent · \(status.statusLabel)").font(.system(size: 13, weight: .semibold)),
+				detail: detailText
+			) {
+				HStack(spacing: 8) {
+					if status == .requiresApproval {
+						VaultBarButton(title: "Open Login Items…", filled: true, disabled: isBusy, height: 28) {
+							AgentRegistrationService.shared.openLoginItemsSettings()
+						}
+					} else if status == .notRegistered {
+						VaultBarButton(title: isBusy ? "Enabling…" : "Enable Helper", filled: true, disabled: isBusy, height: 28) {
+							enableHelper()
+						}
+					}
+					VaultBarButton(title: "Refresh", disabled: isBusy, height: 28) {
+						Task { await refreshStatus() }
+					}
+				}
+			}
+			if isUpdateDeferred {
+				VaultHairline()
+				Text("Updating finishes when your open approvals end.")
+					.font(.system(size: 11.5))
+					.foregroundStyle(VaultPalette.orangeTintText)
+			}
+			if let errorMessage {
+				VaultHairline()
+				Text(errorMessage)
+					.font(.system(size: 11.5))
+					.foregroundStyle(VaultPalette.redText)
+			}
+		}
+		.task { await refreshStatus() }
+	}
+
+	private func refreshStatus() async {
+		statusGeneration &+= 1
+		let gen = statusGeneration
+		let result = await BlockingWork.run {
+			(AgentRegistrationService.shared.status, AgentRegistrationService.shared.isUpdateReregistrationDeferred)
+		}
+		guard !Task.isCancelled, statusGeneration == gen else { return }
+		status = result.0
+		isUpdateDeferred = result.1
+	}
+
+	private func enableHelper() {
+		guard !isBusy else { return }
+		statusGeneration &+= 1
+		let gen = statusGeneration
+		isBusy = true
+		errorMessage = nil
+		Task {
+			defer { isBusy = false }
+			do {
+				let result = try await BlockingWork.run {
+					let updated = try AgentRegistrationService.shared.registerIfNeeded()
+					return (updated, AgentRegistrationService.shared.isUpdateReregistrationDeferred)
+				}
+				guard !Task.isCancelled, statusGeneration == gen else { return }
+				status = result.0
+				isUpdateDeferred = result.1
+			} catch {
+				guard !Task.isCancelled, statusGeneration == gen else { return }
+				errorMessage = error.localizedDescription
+			}
+		}
+	}
+
+	private var detailText: String {
+		switch status {
+		case .enabled:
+			"Runs on demand to hold temporary CLI approval windows and broker Level-3 database and API credentials."
+		case .requiresApproval:
+			"Turn on LPM Vault Agent in System Settings → General → Login Items & Extensions so CLI sessions can connect."
+		case .notRegistered:
+			"Enable the background helper to share approval windows across runs and broker database and API keys."
+		case .notFound:
+			"The background helper is bundled with release builds of LPM Vault."
+		}
+	}
+}
+
+/// Whether new projects ask before the CLI reads their values and hide secrets from AI agents.
 struct VaultCLIApprovalSettingsSection: View {
 	@Bindable var settings: VaultSettings
 
@@ -176,6 +270,16 @@ struct VaultCLIApprovalSettingsSection: View {
 			VaultSettingsRow(.cliApproval,
 				detail: "New and imported projects ask for Touch ID or your Mac password each time the LPM CLI reads their values. Each project’s own setting is in its Project Settings.") {
 				VaultSettingsSwitch(.cliApproval, isOn: $settings.newProjectsAskBeforeCLIReads)
+			}
+			VaultHairline()
+			VaultSettingsRow(.newProjectHideSecrets,
+				detail: "New projects hide secret values from AI agents and mask them in CLI output by default. Each project’s own switch is in its Project Settings.") {
+				VaultSettingsSwitch(.newProjectHideSecrets, isOn: $settings.newProjectsHideSecretsFromAgents)
+			}
+			VaultHairline()
+			VaultSettingsRow(.useMacTrustedCertificates,
+				detail: "Trust custom corporate roots installed on this Mac when proxying HTTPS API bindings.") {
+				VaultSettingsSwitch(.useMacTrustedCertificates, isOn: $settings.useMacTrustedCertificates)
 			}
 		}
 	}

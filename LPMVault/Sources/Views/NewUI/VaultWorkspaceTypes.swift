@@ -903,14 +903,15 @@ struct VaultContentDerivation: Equatable {
     revealedKeys: Set<String>,
     publicKeys: Set<String> = [],
     invalidKeys: Set<String> = [],
-    unstoredKeys: Set<String> = []
+    unstoredKeys: Set<String> = [],
+    brokeredKeys: Set<String> = []
   ) {
     let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
     switch mode {
     case .matrix:
       // Matching walks the A-to-Z keys alongside their lowercased forms, then
       // reverses the matches in place for Z to A.
-      let extra = unstoredKeys.filter { snapshot.summaries[$0] == nil }
+      let extra = unstoredKeys.union(brokeredKeys).filter { snapshot.summaries[$0] == nil }
       let ascendingKeys: [String]
       if extra.isEmpty {
         ascendingKeys = snapshot.allSecretKeys
@@ -949,8 +950,10 @@ struct VaultContentDerivation: Equatable {
     case .environment:
       allKeys = snapshot.keys(sortOrder)
       filteredKeys = []
-      let extra = unstoredKeys.filter { project.value(for: $0, in: selectedEnvironment) == nil }
-      environmentUnsetCount = extra.count
+      let extraUnstored = unstoredKeys.filter { project.value(for: $0, in: selectedEnvironment) == nil && !brokeredKeys.contains($0) }
+      let extraBrokered = brokeredKeys.filter { project.value(for: $0, in: selectedEnvironment) == nil }
+      let extra = extraUnstored.union(extraBrokered)
+      environmentUnsetCount = extraUnstored.count
       environmentKeyCount = project.secretCount(for: selectedEnvironment) + extra.count
       if extra.isEmpty {
         let ascendingKeys = snapshot.allSecretKeys

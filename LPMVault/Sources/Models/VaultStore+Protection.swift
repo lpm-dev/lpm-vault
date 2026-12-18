@@ -1,0 +1,749 @@
+import CryptoKit
+import Darwin
+import Foundation
+
+extension VaultStore {
+	private static let agentOnboardingKey = "lpm-vault-agent-onboarding-completed"
+
+	/// Minimum LPM CLI version that understands `protected` v1 and `brokered` v1 markers.
+	static let minimumProtectionCLIVersion = "0.91.0"
+
+	var hasCompletedAgentOnboarding: Bool {
+		preferences.bool(forKey: Self.agentOnboardingKey)
+	}
+
+	func markAgentOnboardingCompleted() {
+		preferences.set(true, forKey: Self.agentOnboardingKey)
+	}
+
+	func isProjectProtected(_ projectId: String) -> Bool {
+		protectionRecords[projectId] != nil
+	}
+
+	func hasLoadedProtectionState(for projectId: String) -> Bool {
+		protectionLoadStates[projectId] == .loaded
+	}
+
+	func effectiveVaultGeneration(for projectId: String) -> UInt64 {
+		let protGen = protectionRecords[projectId]?.generation ?? 0
+		let bindingsGen = brokerBindingsByProject[projectId]?.generation ?? 0
+		return Self.combineGenerations(protection: protGen, bindings: bindingsGen)
+	}
+
+	/// Matches `AgentService.combineGenerations(protection:bindings:)` so
+	/// `invalidate_vault` and cached approval windows share one generation space.
+	static func combineGenerations(protection: UInt64, bindings: UInt64) -> UInt64 {
+		if protection == 0 && bindings == 0 {
+			return 0
+		}
+		var raw = Data(capacity: 16)
+		var p = protection.littleEndian
+		var b = bindings.littleEndian
+		withUnsafeBytes(of: &p) { raw.append(contentsOf: $0) }
+		withUnsafeBytes(of: &b) { raw.append(contentsOf: $0) }
+		let digest = SHA256.hash(data: raw)
+		var value: UInt64 = 0
+		for byte in digest.prefix(8) {
+			value = (value << 8) | UInt64(byte)
+		}
+		return max(1, value)
+	}
+
+	func brokerBindings(for projectId: String) -> [ProjectBindingsRecord.BindingRecord] {
+		brokerBindingsByProject[projectId]?.bindings ?? []
+	}
+
+	func brokeredKeys(in environment: String, projectId: String) -> Set<String> {
+		var keys = Set<String>()
+		for binding in brokerBindings(for: projectId) where binding.environment == environment {
+			keys.insert(binding.key)
+			if case .postgresql(let pg) = binding.spec, let discrete = pg.discreteKeys {
+				keys.formUnion(discrete.allKeys)
+			}
+		}
+		return keys
+	}
+
+	func publicKeysInProtection(in environment: String, projectId: String) -> Set<String> {
+		Set(protectionRecords[projectId]?.`public`[environment] ?? [])
+	}
+
+	func binding(for key: String, in environment: String, projectId: String) -> ProjectBindingsRecord.BindingRecord? {
+		brokerBindings(for: projectId).first { binding in
+			binding.environment == environment && (
+				binding.key == key || {
+					if case .postgresql(let pg) = binding.spec, let discrete = pg.discreteKeys {
+						return discrete.allKeys.contains(key)
+					}
+					return false
+				}()
+			)
+		}
+	}
+
+	/// Resolves a key's protection badge solely from Vault's authoritative
+	/// `ProtectionRecord` and `ProjectBindingsRecord` (never from `lpm.json`).
+	func protectionBadge(
+		for key: String,
+		in environment: String,
+		projectId: String
+	) -> VaultKeyProtectionBadgeKind? {
+		guard let record = protectionRecords[projectId] else { return nil }
+		if binding(for: key, in: environment, projectId: projectId) != nil {
+			return .throughLPM
+		}
+		if VaultSecretClassifier.hasPublicPrefix(key)
+			|| record.`public`[environment]?.contains(key) == true
+		{
+			return .publicValue
+		}
+		return .hidden
+	}
+
+	func reviewCandidates(for project: VaultProject, environment: String) -> [VaultKeyReviewSuggestion] {
+		guard let record = protectionRecords[project.id] else { return [] }
+		let values = project.environments[environment] ?? [:]
+		let alreadyPublic = Set(record.`public`[environment] ?? [])
+		let brokered = brokeredKeys(in: environment, projectId: project.id)
+		let schemaPublic = publicKeys(in: project.id)
+		let schemaSecret = schemaSecretKeys(in: project.id)
+		let dismissed = dismissedReviewKeysByProject[project.id]?[environment] ?? []
+		return VaultSecretClassifier.reviewSuggestions(
+			environment: environment,
+			values: values,
+			existingPublic: alreadyPublic,
+			brokeredKeys: brokered,
+			schemaPublicHints: schemaPublic
+		).filter { !dismissed.contains($0.key) && !schemaSecret.contains($0.key) }
+	}
+
+	func unacknowledgedAlerts(for projectId: String) -> [AgentSecurityAlert] {
+		(agentSnapshot?.alerts ?? []).filter { $0.vaultId == projectId && !$0.acknowledged }
+	}
+
+	var hasActiveAgentActivity: Bool {
+		guard let snapshot = agentSnapshot else { return false }
+		return snapshot.hasOpenApprovalsOrSessions || snapshot.unacknowledgedAlertCount > 0
+	}
+
+	var observedHostsBySelectedProject: [String] {
+		guard let id = selectedProjectId else { return [] }
+		return agentSnapshot?.observedHostsByVault[id] ?? []
+	}
+
+	func loadProtectionAndBrokerState(for projectId: String) async {
+		guard isUnlocked else { return }
+		let session = currentVaultSessionGeneration
+		let nextGen = (protectionLoadGenerations[projectId] ?? 0) &+ 1
+		protectionLoadGenerations[projectId] = nextGen
+
+		let loaded = await persistence.protectionAndBrokerState(vaultId: projectId)
+		guard !Task.isCancelled,
+			isUnlocked,
+			session == currentVaultSessionGeneration,
+			protectionLoadGenerations[projectId] == nextGen
+		else {
+			return
+		}
+		switch (loaded.protection, loaded.bindings) {
+		case (.success(let record), .success(let bindings)):
+			protectionRecords[projectId] = record
+			brokerBindingsByProject[projectId] = bindings
+			protectionLoadStates[projectId] = .loaded
+		default:
+			protectionRecords.removeValue(forKey: projectId)
+			brokerBindingsByProject.removeValue(forKey: projectId)
+			protectionLoadStates[projectId] = .failed
+		}
+	}
+
+	/// Turns secret hiding on or off for `project`. Turning hiding on starts
+	/// with an empty `public` map so every non-prefix key starts hidden until
+	/// explicitly reviewed by the user in the review banner.
+	@discardableResult
+	func setProjectHidingEnabled(_ enabled: Bool, for project: VaultProject) async -> Result<Void, Error> {
+		guard isUnlocked else {
+			return .failure(VaultSyncError("Unlock LPM Vault first."))
+		}
+		let session = currentVaultSessionGeneration
+		protectionLoadGenerations[project.id] = (protectionLoadGenerations[project.id] ?? 0) &+ 1
+		let write = writes.begin()
+		protectionMutationCount += 1
+		protectionActionError = nil
+		defer {
+			if session == currentVaultSessionGeneration {
+				protectionMutationCount = max(0, protectionMutationCount - 1)
+			}
+			writes.end(write)
+		}
+
+		if enabled {
+			let existing = protectionRecords[project.id]
+			let nextGen = (existing?.generation ?? 0) + 1
+			let record = ProtectionRecord(
+				vaultId: project.id,
+				generation: nextGen,
+				public: existing?.`public` ?? [:],
+				destinations: existing?.destinations ?? []
+			)
+			let result = await persistence.enableProtection(vaultId: project.id, record: record, home: lpmHome)
+			guard isUnlocked, session == currentVaultSessionGeneration else {
+				return .failure(CancellationError())
+			}
+			switch result {
+			case .success(let saved):
+				protectionLoadGenerations[project.id] = (protectionLoadGenerations[project.id] ?? 0) &+ 1
+				protectionRecords[project.id] = saved
+				protectionLoadStates[project.id] = .loaded
+				notifyAgentVaultInvalidated(vaultId: project.id, generation: effectiveVaultGeneration(for: project.id))
+				return .success(())
+			case .failure(let err):
+				protectionActionError = err.localizedDescription
+				return .failure(err)
+			}
+		} else {
+			if !brokerBindings(for: project.id).isEmpty {
+				let message = "Remove brokered credentials before turning secret hiding off."
+				protectionActionError = message
+				return .failure(VaultSyncError(message))
+			}
+			let previousGen = effectiveVaultGeneration(for: project.id)
+			let result = await persistence.disableProtection(vaultId: project.id)
+			guard isUnlocked, session == currentVaultSessionGeneration else {
+				return .failure(CancellationError())
+			}
+			switch result {
+			case .success:
+				protectionLoadGenerations[project.id] = (protectionLoadGenerations[project.id] ?? 0) &+ 1
+				protectionRecords.removeValue(forKey: project.id)
+				protectionLoadStates[project.id] = .loaded
+				let updatedGen = effectiveVaultGeneration(for: project.id)
+				notifyAgentVaultInvalidated(
+					vaultId: project.id,
+					generation: updatedGen == previousGen ? (previousGen ^ 1) : updatedGen
+				)
+				return .success(())
+			case .failure(let err):
+				protectionActionError = err.localizedDescription
+				return .failure(err)
+			}
+		}
+	}
+
+	/// Marks a reviewed batch of keys as public in `environment` without extra Touch ID.
+	@discardableResult
+	func setKeysPublic(_ keys: Set<String>, in environment: String, for project: VaultProject) async -> Result<Void, Error> {
+		guard isUnlocked, let existing = protectionRecords[project.id] else {
+			return .failure(VaultSyncError("Turn on secret hiding for this project first."))
+		}
+		let session = currentVaultSessionGeneration
+		protectionLoadGenerations[project.id] = (protectionLoadGenerations[project.id] ?? 0) &+ 1
+		let write = writes.begin()
+		protectionMutationCount += 1
+		protectionActionError = nil
+		defer {
+			if session == currentVaultSessionGeneration {
+				protectionMutationCount = max(0, protectionMutationCount - 1)
+			}
+			writes.end(write)
+		}
+
+		var updated = existing
+		updated.generation += 1
+		var publicSet = Set(updated.`public`[environment] ?? [])
+		publicSet.formUnion(keys)
+		updated.`public`[environment] = publicSet.sorted()
+
+		let result = await persistence.enableProtection(vaultId: project.id, record: updated, home: lpmHome)
+		guard isUnlocked, session == currentVaultSessionGeneration else {
+			return .failure(CancellationError())
+		}
+		switch result {
+		case .success(let saved):
+			protectionLoadGenerations[project.id] = (protectionLoadGenerations[project.id] ?? 0) &+ 1
+			protectionRecords[project.id] = saved
+			protectionLoadStates[project.id] = .loaded
+			dismissedReviewKeysByProject[project.id, default: [:]][environment, default: []].formUnion(keys)
+			notifyAgentVaultInvalidated(vaultId: project.id, generation: effectiveVaultGeneration(for: project.id))
+			return .success(())
+		case .failure(let err):
+			protectionActionError = err.localizedDescription
+			return .failure(err)
+		}
+	}
+
+	/// Returns a key in `environment` to hidden status (removes it from `public`).
+	@discardableResult
+	func setKeyHidden(_ key: String, in environment: String, for project: VaultProject) async -> Result<Void, Error> {
+		guard isUnlocked, let existing = protectionRecords[project.id] else {
+			return .failure(VaultSyncError("Turn on secret hiding for this project first."))
+		}
+		let session = currentVaultSessionGeneration
+		protectionLoadGenerations[project.id] = (protectionLoadGenerations[project.id] ?? 0) &+ 1
+		let write = writes.begin()
+		protectionMutationCount += 1
+		protectionActionError = nil
+		defer {
+			if session == currentVaultSessionGeneration {
+				protectionMutationCount = max(0, protectionMutationCount - 1)
+			}
+			writes.end(write)
+		}
+
+		var updated = existing
+		updated.generation += 1
+		var list = updated.`public`[environment] ?? []
+		list.removeAll { $0 == key }
+		if list.isEmpty {
+			updated.`public`.removeValue(forKey: environment)
+		} else {
+			updated.`public`[environment] = list
+		}
+
+		let result = await persistence.enableProtection(vaultId: project.id, record: updated, home: lpmHome)
+		guard isUnlocked, session == currentVaultSessionGeneration else {
+			return .failure(CancellationError())
+		}
+		switch result {
+		case .success(let saved):
+			protectionLoadGenerations[project.id] = (protectionLoadGenerations[project.id] ?? 0) &+ 1
+			protectionRecords[project.id] = saved
+			protectionLoadStates[project.id] = .loaded
+			notifyAgentVaultInvalidated(vaultId: project.id, generation: effectiveVaultGeneration(for: project.id))
+			return .success(())
+		case .failure(let err):
+			protectionActionError = err.localizedDescription
+			return .failure(err)
+		}
+	}
+
+	/// Updates approved push destinations for a protected project after requiring
+	/// fresh Touch ID confirmation because approving a destination allows secrets
+	/// to leave this Mac.
+	@discardableResult
+	func updateProtectionDestinations(
+		_ destinations: [ProtectionRecord.ApprovedDestination],
+		for project: VaultProject
+	) async -> Result<ProtectionRecord, Error> {
+		guard isUnlocked, protectionRecords[project.id] != nil else {
+			return .failure(VaultSyncError("Turn on secret hiding for this project first."))
+		}
+		let session = currentVaultSessionGeneration
+		let approved = await confirmSensitiveAction(reason: "update approved destinations for \(project.name)")
+		guard approved else {
+			return .failure(VaultSyncError("Touch ID approval was cancelled."))
+		}
+		guard isUnlocked, session == currentVaultSessionGeneration else {
+			return .failure(CancellationError())
+		}
+		guard let currentRecord = protectionRecords[project.id] else {
+			return .failure(VaultSyncError("Turn on secret hiding for this project first."))
+		}
+		protectionLoadGenerations[project.id] = (protectionLoadGenerations[project.id] ?? 0) &+ 1
+		let write = writes.begin()
+		protectionMutationCount += 1
+		protectionActionError = nil
+		defer {
+			if session == currentVaultSessionGeneration {
+				protectionMutationCount = max(0, protectionMutationCount - 1)
+			}
+			writes.end(write)
+		}
+
+		var updated = currentRecord
+		updated.generation += 1
+		updated.destinations = destinations
+		let result = await persistence.enableProtection(vaultId: project.id, record: updated, home: lpmHome)
+		guard isUnlocked, session == currentVaultSessionGeneration else {
+			return .failure(CancellationError())
+		}
+		switch result {
+		case .success(let saved):
+			protectionLoadGenerations[project.id] = (protectionLoadGenerations[project.id] ?? 0) &+ 1
+			protectionRecords[project.id] = saved
+			protectionLoadStates[project.id] = .loaded
+			notifyAgentVaultInvalidated(vaultId: project.id, generation: effectiveVaultGeneration(for: project.id))
+			return .success(saved)
+		case .failure(let err):
+			protectionActionError = err.localizedDescription
+			return .failure(err)
+		}
+	}
+
+	func dismissReviewBanner(for projectId: String, environment: String, keys: [String]) {
+		dismissedReviewKeysByProject[projectId, default: [:]][environment, default: []].formUnion(keys)
+	}
+
+	/// Executes the Level-3 conversion & purge transaction and reloads the project.
+	@discardableResult
+	func convertToBrokered(_ request: VaultBrokerConversionRequest) async -> Result<VaultBrokerConversionResult, Error> {
+		guard isUnlocked else {
+			return .failure(VaultSyncError("Unlock LPM Vault first."))
+		}
+		let session = currentVaultSessionGeneration
+		protectionLoadGenerations[request.vaultId] = (protectionLoadGenerations[request.vaultId] ?? 0) &+ 1
+		let write = writes.begin()
+		protectionMutationCount += 1
+		protectionActionError = nil
+		defer {
+			if session == currentVaultSessionGeneration {
+				protectionMutationCount = max(0, protectionMutationCount - 1)
+			}
+			writes.end(write)
+		}
+
+		let result = await persistence.convertToBrokered(request)
+		guard isUnlocked, session == currentVaultSessionGeneration else {
+			return .failure(CancellationError())
+		}
+		switch result {
+		case .success(let outcome):
+			protectionLoadGenerations[request.vaultId] = (protectionLoadGenerations[request.vaultId] ?? 0) &+ 1
+			brokerBindingsByProject[request.vaultId] = outcome.bindings
+			if case .success(let reloaded?) = await persistence.loadProject(vaultId: request.vaultId),
+				isUnlocked,
+				session == currentVaultSessionGeneration,
+				let index = projects.firstIndex(where: { $0.id == request.vaultId })
+			{
+				projects[index] = reloaded
+			}
+			notifyAgentVaultInvalidated(vaultId: request.vaultId, generation: effectiveVaultGeneration(for: request.vaultId))
+			return .success(outcome)
+		case .failure(let err):
+			protectionActionError = err.localizedDescription
+			return .failure(err)
+		}
+	}
+
+	/// Widens or updates an existing brokered binding's allow-listed metadata
+	/// without retyping the secret or prompting for extra Touch ID inside the unlocked app.
+	@discardableResult
+	func updateBrokeredBinding(
+		_ binding: ProjectBindingsRecord.BindingRecord,
+		for project: VaultProject
+	) async -> Result<ProjectBindingsRecord, Error> {
+		guard isUnlocked else {
+			return .failure(VaultSyncError("Unlock LPM Vault first."))
+		}
+		let session = currentVaultSessionGeneration
+		protectionLoadGenerations[project.id] = (protectionLoadGenerations[project.id] ?? 0) &+ 1
+		let write = writes.begin()
+		protectionMutationCount += 1
+		protectionActionError = nil
+		defer {
+			if session == currentVaultSessionGeneration {
+				protectionMutationCount = max(0, protectionMutationCount - 1)
+			}
+			writes.end(write)
+		}
+
+		let result = await persistence.updateBrokeredBinding(vaultId: project.id, binding: binding)
+		guard isUnlocked, session == currentVaultSessionGeneration else {
+			return .failure(CancellationError())
+		}
+		switch result {
+		case .success(let updated):
+			protectionLoadGenerations[project.id] = (protectionLoadGenerations[project.id] ?? 0) &+ 1
+			brokerBindingsByProject[project.id] = updated
+			notifyAgentVaultInvalidated(vaultId: project.id, generation: effectiveVaultGeneration(for: project.id))
+			return .success(updated)
+		case .failure(let err):
+			protectionActionError = err.localizedDescription
+			return .failure(err)
+		}
+	}
+
+	/// Removes a brokered binding without extra Touch ID inside the unlocked app.
+	@discardableResult
+	func removeBrokeredBinding(vaultId: String, bindingId: String) async -> Result<Void, Error> {
+		guard isUnlocked else {
+			return .failure(VaultSyncError("Unlock LPM Vault first."))
+		}
+		let session = currentVaultSessionGeneration
+		protectionLoadGenerations[vaultId] = (protectionLoadGenerations[vaultId] ?? 0) &+ 1
+		let write = writes.begin()
+		protectionMutationCount += 1
+		protectionActionError = nil
+		defer {
+			if session == currentVaultSessionGeneration {
+				protectionMutationCount = max(0, protectionMutationCount - 1)
+			}
+			writes.end(write)
+		}
+
+		let previousGen = effectiveVaultGeneration(for: vaultId)
+		let result = await persistence.removeBrokeredBinding(vaultId: vaultId, bindingId: bindingId)
+		guard isUnlocked, session == currentVaultSessionGeneration else {
+			return .failure(CancellationError())
+		}
+		switch result {
+		case .success:
+			await loadProtectionAndBrokerState(for: vaultId)
+			let updatedGen = effectiveVaultGeneration(for: vaultId)
+			let nextGen = updatedGen == previousGen ? (previousGen ^ 1) : updatedGen
+			notifyAgentVaultInvalidated(vaultId: vaultId, generation: nextGen)
+			return .success(())
+		case .failure(let err):
+			protectionActionError = err.localizedDescription
+			return .failure(err)
+		}
+	}
+
+	// MARK: - Browser pairing allowance (always asks for Touch ID)
+
+	/// Approves a browser pairing allowance (capped to 10 minutes) in the shared
+	/// Keychain group. Always asks for Touch ID because pairing authorizes off-Mac access.
+	@discardableResult
+	func authorizeAndWriteBrowserPairingAllowance(
+		code: String,
+		principal: String,
+		origin: String,
+		ttlSeconds: UInt64 = 600
+	) async -> Result<Void, Error> {
+		guard isUnlocked else {
+			return .failure(VaultSyncError("Unlock LPM Vault first."))
+		}
+		let approved = await confirmSensitiveAction(reason: "approve browser pairing for \(origin)")
+		guard approved else {
+			return .failure(VaultSyncError("Touch ID approval was cancelled."))
+		}
+		let session = currentVaultSessionGeneration
+		let write = writes.begin()
+		defer { writes.end(write) }
+		let clampedTtl = min(ttlSeconds, 600)
+		let expiresAt = UInt64(Date().timeIntervalSince1970) + clampedTtl
+		let result = await persistence.writePairingAllowance(
+			code: code,
+			principal: principal,
+			origin: origin,
+			expiresAt: expiresAt
+		)
+		guard isUnlocked, session == currentVaultSessionGeneration else {
+			return .failure(CancellationError())
+		}
+		switch result {
+		case .success:
+			return .success(())
+		case .failure(let err):
+			return .failure(err)
+		}
+	}
+
+	// MARK: - LPM Vault Agent management
+
+	/// Silently refreshes Agent state and retries deferred update re-registration
+	/// after unlock when the background helper is enabled.
+	func refreshAgentStateOnUnlock() async {
+		guard isUnlocked else { return }
+		let session = currentVaultSessionGeneration
+		let status = await BlockingWork.run { AgentRegistrationService.shared.status }
+		guard !Task.isCancelled, isUnlocked, session == currentVaultSessionGeneration, status == .enabled else {
+			return
+		}
+		let client = agentManageClient
+		await BlockingWork.run {
+			_ = try? AgentRegistrationService.shared.reregisterAfterUpdateIfIdle(manageClient: client)
+		}
+		guard !Task.isCancelled, isUnlocked, session == currentVaultSessionGeneration else { return }
+		await refreshAgentState(suppressUnavailableError: true)
+	}
+
+	func refreshAgentState(suppressUnavailableError: Bool = false) async {
+		guard isUnlocked else { return }
+		let session = currentVaultSessionGeneration
+		agentSnapshotGeneration &+= 1
+		let gen = agentSnapshotGeneration
+		activeAgentRefreshCount += 1
+		isRefreshingAgentState = true
+		defer {
+			if session == currentVaultSessionGeneration {
+				activeAgentRefreshCount = max(0, activeAgentRefreshCount - 1)
+				isRefreshingAgentState = activeAgentRefreshCount > 0
+			}
+		}
+		let client = agentManageClient
+		let result: Result<AgentManageSnapshot, AgentManageError> = await BlockingWork.run {
+			do { return .success(try client.listState()) }
+			catch let err as AgentManageError { return .failure(err) }
+			catch { return .failure(.unavailable) }
+		}
+		guard !Task.isCancelled,
+			isUnlocked,
+			session == currentVaultSessionGeneration,
+			agentSnapshotGeneration == gen
+		else {
+			return
+		}
+		switch result {
+		case .success(let snapshot):
+			agentSnapshot = snapshot
+			agentManageError = nil
+		case .failure(let err):
+			if suppressUnavailableError && err == .unavailable {
+				agentSnapshot = nil
+			} else {
+				agentManageError = Self.describeAgentManageError(err)
+			}
+		}
+	}
+
+	func revokeAgentWindow(_ windowId: String) async {
+		await runAgentManageAction { try $0.revokeWindow(windowId) }
+	}
+
+	func revokeAllAgentWindows(vaultId: String? = nil) async {
+		await runAgentManageAction { try $0.revokeAllWindows(vaultId: vaultId) }
+	}
+
+	func revokeAgentSession(_ sessionId: String) async {
+		await runAgentManageAction { try $0.revokeSession(sessionId) }
+	}
+
+	func revokeAllAgentSessions(vaultId: String? = nil) async {
+		await runAgentManageAction { try $0.revokeAllSessions(vaultId: vaultId) }
+	}
+
+	func releaseHeldBinding(vaultId: String, bindingId: String) async {
+		await runAgentManageAction { try $0.releaseHeldBinding(vaultId: vaultId, bindingId: bindingId) }
+	}
+
+	func acknowledgeAgentAlert(_ alertId: String) async {
+		await runAgentManageAction { try $0.acknowledgeAlert(alertId) }
+	}
+
+	func fetchSessionLog(
+		vaultId: String? = nil,
+		sessionId: String? = nil,
+		limit: UInt32 = 200
+	) async -> Result<[AgentSessionLogEntry], AgentManageError> {
+		guard isUnlocked else {
+			return .failure(.unavailable)
+		}
+		let session = currentVaultSessionGeneration
+		let client = agentManageClient
+		let homeDigest = Self.lpmHomeDigest(lpmHome)
+		let result: Result<[AgentSessionLogEntry], AgentManageError> = await BlockingWork.run {
+			do {
+				return .success(try client.querySessionLog(
+					homeDigest: homeDigest,
+					vaultId: vaultId,
+					sessionId: sessionId,
+					limit: limit
+				))
+			} catch let err as AgentManageError {
+				return .failure(err)
+			} catch {
+				return .failure(.unavailable)
+			}
+		}
+		guard isUnlocked, session == currentVaultSessionGeneration else {
+			return .failure(.unavailable)
+		}
+		return result
+	}
+
+	private func runAgentManageAction(
+		_ action: @escaping @Sendable (any AgentManaging) throws -> AgentManageResponse
+	) async {
+		guard isUnlocked else { return }
+		let session = currentVaultSessionGeneration
+		let client = agentManageClient
+		let result: Result<AgentManageResponse, AgentManageError> = await BlockingWork.run {
+			do { return .success(try action(client)) }
+			catch let err as AgentManageError { return .failure(err) }
+			catch { return .failure(.unavailable) }
+		}
+		guard !Task.isCancelled, isUnlocked, session == currentVaultSessionGeneration else { return }
+		switch result {
+		case .success(let response):
+			if let state = response.state {
+				agentSnapshotGeneration &+= 1
+				agentSnapshot = state
+				agentManageError = nil
+			} else {
+				await refreshAgentState()
+			}
+		case .failure(let err):
+			agentManageError = Self.describeAgentManageError(err)
+		}
+	}
+
+	func notifyAgentVaultInvalidated(vaultId: String, generation: UInt64) {
+		let session = currentVaultSessionGeneration
+		let nextSeq = (agentVaultInvalidationGenerations[vaultId] ?? 0) &+ 1
+		agentVaultInvalidationGenerations[vaultId] = nextSeq
+		let client = agentManageClient
+		Task { [weak self] in
+			let outcome: Result<Void, AgentManageError> = await BlockingWork.run {
+				do {
+					_ = try client.invalidateVault(vaultId: vaultId, newGeneration: generation)
+					return .success(())
+				} catch let err as AgentManageError {
+					return .failure(err)
+				} catch {
+					return .failure(.unavailable)
+				}
+			}
+			guard let self,
+				self.isUnlocked,
+				session == self.currentVaultSessionGeneration,
+				self.agentVaultInvalidationGenerations[vaultId] == nextSeq
+			else {
+				return
+			}
+			if case .failure(let err) = outcome, err != .unavailable {
+				self.agentManageError = "Couldn’t notify LPM Vault Agent of policy change: \(Self.describeAgentManageError(err))"
+			}
+		}
+	}
+
+	/// Full 64-character lowercase SHA-256 hex digest matching Rust `HomeScope.home_digest`.
+	/// Resolves `/tmp`, `/var`, and `/etc` symlinks via `realpath(3)` (matching Rust
+	/// `std::fs::canonicalize`) even when the leaf directory has not yet been created.
+	static func lpmHomeDigest(_ home: LPMHome) -> String {
+		let canonicalPath = canonicalizePath(home.url.path)
+		let digest = SHA256.hash(data: Data(canonicalPath.utf8))
+		return digest.map { String(format: "%02x", $0) }.joined()
+	}
+
+	private static func canonicalizePath(_ rawPath: String) -> String {
+		var current = URL(fileURLWithPath: rawPath).standardizedFileURL
+		var trailing: [String] = []
+		while true {
+			if let resolved = resolveRealpath(current.path) {
+				var url = URL(fileURLWithPath: resolved)
+				for component in trailing.reversed() {
+					url.appendPathComponent(component)
+				}
+				return url.path
+			}
+			let parent = current.deletingLastPathComponent()
+			if parent.path == current.path {
+				return URL(fileURLWithPath: rawPath).resolvingSymlinksInPath().path
+			}
+			trailing.append(current.lastPathComponent)
+			current = parent
+		}
+	}
+
+	private static func resolveRealpath(_ path: String) -> String? {
+		guard let cResolved = Darwin.realpath(path, nil) else { return nil }
+		defer { Darwin.free(cResolved) }
+		return String(cString: cResolved)
+	}
+
+	static func describeAgentManageError(_ error: AgentManageError) -> String {
+		switch error {
+		case .unavailable:
+			return "LPM Vault Agent isn’t running. Turn it on in Settings → CLI or System Settings → Login Items & Extensions."
+		case .impostor:
+			return "Another program is answering for LPM Vault’s helper. Re-register LPM Vault Agent in Settings → CLI."
+		case .incompatible(let detail):
+			return "LPM Vault Agent is incompatible: \(detail)"
+		case .timedOut:
+			return "LPM Vault Agent did not respond in time."
+		case .refused(_, let message):
+			return message
+		}
+	}
+}

@@ -18,6 +18,8 @@ struct VaultInspectorView: View {
 	var onOpenRules: (_ key: String) -> Void = { _ in }
 	/// Finds where the stored value of the key in an environment is used.
 	var onFindValue: (_ key: String, _ environment: String) -> Void = { _, _ in }
+	/// Opens the "Send through LPM" conversion / binding sheet.
+	var onSendThroughLPM: ((_ key: String, _ environment: String) -> Void)? = nil
 
 	var body: some View {
 		Group {
@@ -36,7 +38,8 @@ struct VaultInspectorView: View {
 					onAddElsewhere: onAddElsewhere,
 					onRenamed: onRenamed,
 					onOpenRules: onOpenRules,
-					onFindValue: onFindValue
+					onFindValue: onFindValue,
+					onSendThroughLPM: onSendThroughLPM
 				)
 				// Reveal and focus state belong to one key in one view of the project.
 				.id(VaultKeyEditor.Identity(projectID: project.id, key: key, environment: store.selectedEnvironment, singleEnvironment: singleEnvironment))
@@ -53,9 +56,17 @@ struct VaultInspectorView: View {
 		return nil
 	}
 
-	/// A key stays editable while any environment has it or the draft adds it somewhere.
+	/// A key stays editable while any environment has it, a broker binding owns it, or the draft adds it somewhere.
 	private func isEditable(_ key: String) -> Bool {
 		project.environments.values.contains { $0[key] != nil }
+			|| store.brokerBindings(for: project.id).contains { binding in
+				binding.key == key || {
+					if case .postgresql(let pg) = binding.spec, let discrete = pg.discreteKeys {
+						return discrete.allKeys.contains(key)
+					}
+					return false
+				}()
+			}
 			|| store.keyDrafts.draft(VaultKeyDraft.ID(projectID: project.id, key: key)).map { !$0.isOrphaned } == true
 	}
 
@@ -109,6 +120,7 @@ private struct VaultKeyEditor: View {
 	let onRenamed: (String, String) -> Void
 	let onOpenRules: (String) -> Void
 	let onFindValue: (String, String) -> Void
+	var onSendThroughLPM: ((String, String) -> Void)? = nil
 
 	@State private var revealedEnvironments: Set<String> = []
 	/// Whether the key looks secret, by its rules, its name and its stored
@@ -156,10 +168,18 @@ private struct VaultKeyEditor: View {
 			schema: store.keyDescriptions[project.id]?.schema)
 	}
 
+	private func configuredEnvironments() -> [String] {
+		environments.filter {
+			project.value(for: key, in: $0) != nil
+				|| store.binding(for: key, in: $0, projectId: project.id) != nil
+		}
+	}
+
 	var body: some View {
 		let draft = store.keyDrafts.draft(id)
 		let issue = Self.issue(for: draft, in: project)
 		let saved = environments.filter { project.value(for: key, in: $0) != nil }
+		let configuredCount = configuredEnvironments().count
 		let cards = cardEnvironments(draft)
 		let descriptions = store.keyDescriptions[project.id]
 		let edits = unsavedValues(draft, cards: cards)
@@ -169,7 +189,7 @@ private struct VaultKeyEditor: View {
 		VStack(spacing: 0) {
 			ScrollView {
 				VStack(alignment: .leading, spacing: 0) {
-					header(draft, issue: issue, saved: saved, cards: cards)
+					header(draft, issue: issue, saved: saved, configuredCount: configuredCount, cards: cards)
 					nameSection(draft, issue: issue, saved: saved, descriptions: descriptions)
 					VaultHairline()
 					valuesSection(draft, cards: cards, checks: checks)
@@ -315,7 +335,7 @@ private struct VaultKeyEditor: View {
 	/// Every inspector's header: what it shows and what acts on all of it on
 	/// the first line, with closing last; the name, renamed in place with the
 	/// pencil beside it; then where its values are kept.
-	private func header(_ draft: VaultKeyDraft?, issue: VaultKeyEditError?, saved: [String], cards: [String]) -> some View {
+	private func header(_ draft: VaultKeyDraft?, issue: VaultKeyEditError?, saved: [String], configuredCount: Int, cards: [String]) -> some View {
 		VStack(alignment: .leading, spacing: 0) {
 			HStack(spacing: 4) {
 				Text("KEY").vaultSectionLabel()
@@ -335,11 +355,57 @@ private struct VaultKeyEditor: View {
 				Image(systemName: "lock.fill")
 					.font(.system(size: 9, weight: .semibold))
 					.accessibilityHidden(true)
-				Text("Encrypted · \(saved.count == 1 ? "in 1 env" : "in \(saved.count) envs")")
+				Text("Encrypted · \(configuredCount == 1 ? "in 1 env" : "in \(configuredCount) envs")")
 					.font(.system(size: 11.5))
 					.lineLimit(1)
 			}
 			.foregroundStyle(VaultPalette.textTertiary)
+
+			let activeEnv = singleEnvironment ?? store.selectedEnvironment
+			if let badge = store.protectionBadge(for: key, in: activeEnv, projectId: project.id) {
+				VStack(alignment: .leading, spacing: 6) {
+					HStack(spacing: 8) {
+						VaultKeyProtectionBadge(kind: badge)
+						if let onSendThroughLPM, badge != .publicValue {
+							Button(badge == .throughLPM ? "Manage Binding…" : "Send Through LPM…") {
+								onSendThroughLPM(key, activeEnv)
+							}
+							.buttonStyle(.plain)
+							.font(.system(size: 11.5, weight: .medium))
+							.foregroundStyle(VaultPalette.accentForeground)
+							.vaultPointingHand()
+						}
+						if badge == .publicValue, !VaultSecretClassifier.hasPublicPrefix(key) {
+							Button("Make Hidden") {
+								Task { _ = await store.setKeyHidden(key, in: activeEnv, for: project) }
+							}
+							.buttonStyle(.plain)
+							.font(.system(size: 11.5, weight: .medium))
+							.foregroundStyle(VaultPalette.textSecondary)
+							.disabled(store.isUpdatingProtection)
+							.vaultPointingHand()
+						} else if badge == .hidden {
+							Button("Make Public") {
+								Task { _ = await store.setKeysPublic([key], in: activeEnv, for: project) }
+							}
+							.buttonStyle(.plain)
+							.font(.system(size: 11.5, weight: .medium))
+							.foregroundStyle(VaultPalette.textSecondary)
+							.disabled(store.isUpdatingProtection)
+							.vaultPointingHand()
+						}
+						Spacer(minLength: 0)
+					}
+					if let binding = store.binding(for: key, in: activeEnv, projectId: project.id) {
+						Text("Brokered: \(binding.hiddenForm.escapingDirectionControls)")
+							.font(VaultTypography.tabular(11))
+							.foregroundStyle(VaultPalette.greenTintText)
+							.lineLimit(2)
+							.truncationMode(.middle)
+					}
+				}
+				.padding(.top, 8)
+			}
 		}
 		.padding(.leading, 16)
 		.padding(.trailing, 12)
@@ -386,9 +452,10 @@ private struct VaultKeyEditor: View {
 
 	@ViewBuilder
 	private func revealAllControl(cards: [String]) -> some View {
+		let allPublic = !cards.isEmpty && cards.allSatisfy { isPublic(in: $0) }
 		let allRevealed = store.canUseLocalSecrets
-			&& (isPublic || revealedKeys.contains(key) || (!cards.isEmpty && cards.allSatisfy(revealedEnvironments.contains)))
-		if !isPublic, cards.count > 1 {
+			&& (allPublic || revealedKeys.contains(key) || (!cards.isEmpty && cards.allSatisfy { isPublic(in: $0) || revealedEnvironments.contains($0) }))
+		if !allPublic, cards.count > 1 {
 			// Named, as the page's own Reveal All is, beside the menu that sets every environment; just the eye where a narrow inspector has no room.
 			let name = allRevealed ? "Hide this key in all environments" : "Reveal this key in all environments"
 			ViewThatFits(in: .horizontal) {
@@ -469,7 +536,17 @@ private struct VaultKeyEditor: View {
 	}
 
 	private func valuesSection(_ draft: VaultKeyDraft?, cards: [String], checks: VaultValueCheckPresentation) -> some View {
-		let addable = environments.filter { project.value(for: key, in: $0) == nil && draft?.values[$0] == nil }
+		let brokeredEnvs = environments.filter { env in
+			project.value(for: key, in: env) == nil
+				&& draft?.values[env] == nil
+				&& store.binding(for: key, in: env, projectId: project.id) != nil
+				&& (singleEnvironment == nil || singleEnvironment == env)
+		}
+		let addable = environments.filter {
+			project.value(for: key, in: $0) == nil
+				&& draft?.values[$0] == nil
+				&& store.binding(for: key, in: $0, projectId: project.id) == nil
+		}
 		return VStack(alignment: .leading, spacing: 12) {
 			HStack(spacing: 8) {
 				Text(singleEnvironment == nil ? "VALUES" : "VALUE").vaultSectionLabel()
@@ -488,10 +565,52 @@ private struct VaultKeyEditor: View {
 				card(environment, draft: draft, cards: cards, problem: checks.reason(for: checkedKey, in: environment),
 					sameAs: sameValues.others(of: environment))
 			}
+			ForEach(brokeredEnvs, id: \.self) { environment in
+				if let binding = store.binding(for: key, in: environment, projectId: project.id) {
+					brokeredEnvironmentCard(environment, binding: binding)
+				}
+			}
 			addRows(addable, draft: draft, checks: checks)
 		}
 		.padding(.horizontal, 16)
 		.padding(.vertical, 12)
+	}
+
+	private func brokeredEnvironmentCard(_ environment: String, binding: ProjectBindingsRecord.BindingRecord) -> some View {
+		let displayName = VaultProject.displayName(for: environment)
+		return VStack(alignment: .leading, spacing: 6) {
+			HStack(spacing: 6) {
+				VaultEnvSwatch(color: environments.firstIndex(of: environment).map(VaultPalette.environment) ?? VaultPalette.textFaint)
+				Text(displayName)
+					.font(.system(size: 12, weight: .semibold))
+					.foregroundStyle(VaultPalette.textPrimary)
+					.lineLimit(1)
+					.truncationMode(.middle)
+				VaultKeyProtectionBadge(kind: .throughLPM, compact: true)
+				Spacer(minLength: 4)
+				if let onSendThroughLPM {
+					Button("Manage Binding…") {
+						onSendThroughLPM(key, environment)
+					}
+					.buttonStyle(.plain)
+					.font(.system(size: 11, weight: .medium))
+					.foregroundStyle(VaultPalette.accentForeground)
+					.vaultPointingHand()
+				}
+			}
+			.frame(height: 18)
+
+			Text(binding.hiddenForm.escapingDirectionControls)
+				.font(VaultTypography.tabular(11.5))
+				.foregroundStyle(VaultPalette.greenTintText)
+				.lineLimit(2)
+				.truncationMode(.middle)
+				.frame(maxWidth: .infinity, alignment: .leading)
+				.padding(.horizontal, 10)
+				.padding(.vertical, 8)
+				.background(RoundedRectangle(cornerRadius: 7).fill(VaultPalette.card))
+				.overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(VaultPalette.border, lineWidth: 1))
+		}
 	}
 
 	private func sameValueMenu(_ draft: VaultKeyDraft?, cards: [String]) -> some View {
@@ -568,7 +687,7 @@ private struct VaultKeyEditor: View {
 					}
 					.disabled(!store.canUseLocalSecrets)
 					.opacity(store.canUseLocalSecrets ? 1 : 0.45)
-					.hidden(isPublic)
+					.hidden(isPublic(in: environment))
 					valueControls(
 						environment,
 						canGenerate: store.canUseLocalSecrets && !isSaving && !hasConflict && !isOrphan,
@@ -874,9 +993,10 @@ private struct VaultKeyEditor: View {
 						.lineLimit(1)
 						.truncationMode(.middle)
 				}
-				if let rule, rule.isPublic || !rule.badges.isEmpty || rule.source != nil {
+				let showsRulePublicBadge = rule?.isPublic == true && !store.isProjectProtected(project.id) && store.hasLoadedProtectionState(for: project.id)
+				if let rule, showsRulePublicBadge || !rule.badges.isEmpty || rule.source != nil {
 					VaultFlowLayout {
-						if rule.isPublic { VaultPublicBadge() }
+						if showsRulePublicBadge { VaultPublicBadge() }
 						ForEach(rule.badges, id: \.self) { VaultRuleBadge(badge: $0) }
 						if let source = rule.source { VaultSourceBadge(source: source) }
 					}
@@ -1106,11 +1226,19 @@ private struct VaultKeyEditor: View {
 		}
 	}
 
-	/// Public values show unmasked; their rules say frameworks expose them to the browser.
-	private var isPublic: Bool { store.publicKeys(in: project.id).contains(key) }
+	/// Public values show unmasked; under secret hiding, Vault's `ProtectionRecord`
+	/// is authoritative rather than `lpm.json`.
+	private func isPublic(in environment: String) -> Bool {
+		guard store.hasLoadedProtectionState(for: project.id) else { return false }
+		if store.isProjectProtected(project.id) {
+			return VaultSecretClassifier.hasPublicPrefix(key)
+				|| store.publicKeysInProtection(in: environment, projectId: project.id).contains(key)
+		}
+		return store.publicKeys(in: project.id).contains(key)
+	}
 
 	private func isRevealed(_ environment: String) -> Bool {
-		store.canUseLocalSecrets && (isPublic || revealedKeys.contains(key) || revealedEnvironments.contains(environment))
+		store.canUseLocalSecrets && (isPublic(in: environment) || revealedKeys.contains(key) || revealedEnvironments.contains(environment))
 	}
 
 	private func toggleRevealAll(_ allRevealed: Bool) {

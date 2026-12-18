@@ -60,7 +60,8 @@ struct VaultSettingsContent: View {
 		case .account: accountSections
 		case .cli:
 			settingsSection("LPM CLI") { VaultCLIStatusSettingsSection(store: store) }
-			settingsSection("APPROVAL") { VaultCLIApprovalSettingsSection(settings: store.settings) }
+			settingsSection("BACKGROUND HELPER") { VaultAgentHelperSettingsSection() }
+			settingsSection("APPROVAL & HIDING") { VaultCLIApprovalSettingsSection(settings: store.settings) }
 			settingsSection("LPM HOME") { VaultLPMHomeSettingsSection(store: store) }
 		case .backup:
 			settingsSection {

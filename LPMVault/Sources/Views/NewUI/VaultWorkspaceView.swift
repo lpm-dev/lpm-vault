@@ -69,6 +69,10 @@ struct VaultWorkspaceView: View {
 	@State private var rawTextSaved: VaultRawTextSaved?
 	@State private var rawTextReview: VaultRawTextReview?
 	@State private var copyFeedback: VaultCopyFeedback?
+	@State private var showSessionsSheet = false
+	@State private var showAgentOnboarding = false
+	@State private var brokerConversionTarget: BrokerConversionTarget?
+	@State private var dismissedEnableHidingProjects: Set<String> = []
 
 	private var project: VaultProject? { store.selectedProject }
 
@@ -272,6 +276,7 @@ struct VaultWorkspaceView: View {
 			conflictTarget = nil
 			pushTarget = nil
 			pullTarget = nil
+			brokerConversionTarget = nil
 			shownMenu = nil
 		}
 		.onChange(of: publishMenuDestinations.isEmpty) { _, empty in
@@ -284,6 +289,12 @@ struct VaultWorkspaceView: View {
 		}
 		.onChange(of: isObscured) { _, obscured in
 			if obscured { dismissNativeDialogsForPrivacy() }
+		}
+		.onReceive(NotificationCenter.default.publisher(for: NSApplication.didResignActiveNotification)) { _ in
+			if let project, store.isProjectProtected(project.id) || store.protectionLoadStates[project.id] == .failed {
+				revealedKeys.removeAll()
+				store.valueAccess.hideRevealed()
+			}
 		}
 		.onDisappear {
 			exportTask?.cancel()
@@ -369,7 +380,8 @@ struct VaultWorkspaceView: View {
 				onShowAllKeys: {
 					mode = .matrix
 					filter = .all
-				}
+				},
+				onOpenSessions: { showSessionsSheet = true }
 			)
 			.simultaneousGesture(TapGesture().onEnded { dismissSearchFocus() })
 			VaultHairline(color: VaultPalette.titleBarBorder)
@@ -384,6 +396,7 @@ struct VaultWorkspaceView: View {
 			}
 			if !isObscured, let project {
 				companionBanners(for: project)
+				protectionBanners(for: project)
 			}
 
 			GeometryReader { geometry in
@@ -579,7 +592,15 @@ struct VaultWorkspaceView: View {
 								},
 								onRenamed: followRename,
 								onOpenRules: { openSchemaRules(of: $0, in: project) },
-								onFindValue: findStoredValue
+								onFindValue: findStoredValue,
+								onSendThroughLPM: store.isProjectProtected(project.id) ? { key, env in
+									brokerConversionTarget = BrokerConversionTarget(
+										projectId: project.id,
+										environment: env,
+										key: key,
+										existingBindingId: store.binding(for: key, in: env, projectId: project.id)?.id
+									)
+								} : nil
 							)
 						}
 						.simultaneousGesture(TapGesture().onEnded { dismissSearchFocus() })
@@ -793,6 +814,18 @@ struct VaultWorkspaceView: View {
 				VaultHistoryRemovalSheet(store: store, project: project).vaultPrivacyProtected(isObscured)
 			}
 		}
+		.sheet(isPresented: $showSessionsSheet) {
+			VaultSessionsSheet(store: store).vaultPrivacyProtected(isObscured)
+		}
+		.sheet(isPresented: $showAgentOnboarding) {
+			AgentOnboardingSheet(store: store).vaultPrivacyProtected(isObscured)
+		}
+		.sheet(item: $brokerConversionTarget) { target in
+			if let project = store.projects.first(where: { $0.id == target.projectId }) {
+				BrokerConversionSheet(store: store, project: project, target: target)
+					.vaultPrivacyProtected(isObscured)
+			}
+		}
 	}
 
 	private var valueSearchHandling: some View {
@@ -928,6 +961,74 @@ struct VaultWorkspaceView: View {
 				store.dismissCompanionNotice(for: project.id)
 			}
 		}
+	}
+
+	@ViewBuilder
+	private func protectionBanners(for project: VaultProject) -> some View {
+		let alerts = store.unacknowledgedAlerts(for: project.id)
+		if !alerts.isEmpty {
+			VaultProjectSecurityAlertBanner(alerts: alerts) {
+				showSessionsSheet = true
+			}
+		}
+		if store.isProjectProtected(project.id) {
+			let env = store.selectedEnvironment
+			let candidates = store.reviewCandidates(for: project, environment: env)
+			if !candidates.isEmpty {
+				VaultReviewNewKeysBanner(
+					suggestions: candidates,
+					environmentName: VaultProject.displayName(for: env),
+					isBusy: store.isUpdatingProtection,
+					onMakePublic: { keys in
+						Task { _ = await store.setKeysPublic(keys, in: env, for: project) }
+					},
+					onKeepHidden: { keys in
+						store.dismissReviewBanner(for: project.id, environment: env, keys: keys)
+					}
+				)
+				.id("\(project.id):\(env)")
+			}
+		} else if project.hasLoadedEnvironments,
+			store.hasLoadedProtectionState(for: project.id),
+			let cliStatus = store.cliStatus,
+			!dismissedEnableHidingProjects.contains(project.id)
+		{
+			let versionWarning: String? = switch cliStatus {
+			case .found(_, let version):
+				version.flatMap { Self.isCLIVersionCompatible($0) ? nil : "Update LPM CLI from \($0) to \(VaultStore.minimumProtectionCLIVersion) or newer before turning hiding on." }
+			case .notFound, .unavailable:
+				"Install LPM CLI \(VaultStore.minimumProtectionCLIVersion) or newer to use secret hiding from the terminal."
+			}
+			VaultEnableHidingCard(
+				projectName: project.name,
+				cliVersionWarning: versionWarning,
+				isBusy: store.isUpdatingProtection,
+				onEnable: {
+					Task {
+						let outcome = await store.setProjectHidingEnabled(true, for: project)
+						if case .success = outcome, !store.hasCompletedAgentOnboarding {
+							showAgentOnboarding = true
+						}
+					}
+				},
+				onDismiss: {
+					dismissedEnableHidingProjects.insert(project.id)
+				}
+			)
+		}
+	}
+
+	private static func isCLIVersionCompatible(_ version: String) -> Bool {
+		let cleaned = version.trimmingCharacters(in: .whitespacesAndNewlines)
+			.split(separator: "-").first.map(String.init) ?? version
+		let parts = cleaned.split(separator: ".").compactMap { Int($0) }
+		let minParts = VaultStore.minimumProtectionCLIVersion.split(separator: ".").compactMap { Int($0) }
+		for idx in 0..<max(parts.count, minParts.count) {
+			let lhs = idx < parts.count ? parts[idx] : 0
+			let rhs = idx < minParts.count ? minParts[idx] : 0
+			if lhs != rhs { return lhs > rhs }
+		}
+		return true
 	}
 
 	/// A repair of one project's damaged newer data, waiting for the person's
@@ -1579,6 +1680,7 @@ struct VaultWorkspaceView: View {
 	private func resetProjectPresentation() {
 		companionRepair = nil
 		importRequest = nil
+		brokerConversionTarget = nil
 		rawTextSaved = nil
 		mode = pendingProjectSettings != nil && pendingProjectSettings == store.selectedProjectId ? .projectSettings : .matrix
 		pendingProjectSettings = nil
@@ -1646,7 +1748,39 @@ struct VaultWorkspaceView: View {
 			onExport: exportCurrentEnvironment,
 			onProjectSettings: { openProjectSettings(project, focusingName: false) },
 			editedKeys: store.keyDrafts.editedKeys(in: project.id),
-			publicKeys: store.publicKeys(in: project.id),
+			publicKeys: {
+				guard store.hasLoadedProtectionState(for: project.id) else { return [] }
+				if let record = store.protectionRecords[project.id] {
+					if case .environment(let env) = mode {
+						var keys = Set(record.`public`[env] ?? [])
+						for key in project.environments[env]?.keys ?? Dictionary<String, String>().keys
+							where VaultSecretClassifier.hasPublicPrefix(key)
+						{
+							keys.insert(key)
+						}
+						return keys
+					} else {
+						var keys = Set<String>()
+						var allKeys = Set<String>()
+						for envValues in project.environments.values {
+							allKeys.formUnion(envValues.keys)
+						}
+						let publicByEnv = record.`public`.mapValues(Set.init)
+						for key in allKeys {
+							if VaultSecretClassifier.hasPublicPrefix(key) {
+								keys.insert(key)
+								continue
+							}
+							let presentEnvs = project.environments.compactMap { $0.value[key] != nil ? $0.key : nil }
+							if !presentEnvs.isEmpty && presentEnvs.allSatisfy({ publicByEnv[$0]?.contains(key) == true }) {
+								keys.insert(key)
+							}
+						}
+						return keys
+					}
+				}
+				return store.publicKeys(in: project.id)
+			}(),
 			valueChecks: VaultValueCheckPresentation(
 				check: store.valueChecks[project.id],
 				rules: store.keyDescriptions[project.id]?.schema?.overview,
@@ -1669,7 +1803,49 @@ struct VaultWorkspaceView: View {
 			onShowValueSearch: { presentValueSearch(store.valueSearch.find == nil ? .reuse : .find) },
 			onClearValueSearch: { store.valueSearch.clearResults() },
 			foundValues: store.valueSearch.foundEnvironments(in: project.id),
-			onFindValue: findStoredValue
+			onFindValue: findStoredValue,
+			protectionBadge: {
+				let record = store.protectionRecords[project.id]
+				let publicByEnv = record?.`public`.mapValues(Set.init) ?? [:]
+				let bindings = store.brokerBindings(for: project.id)
+				var brokeredByEnv: [String: Set<String>] = [:]
+				for binding in bindings {
+					brokeredByEnv[binding.environment, default: []].insert(binding.key)
+					if case .postgresql(let pg) = binding.spec, let discrete = pg.discreteKeys {
+						brokeredByEnv[binding.environment, default: []].formUnion(discrete.allKeys)
+					}
+				}
+				return { key, env in
+					guard record != nil else { return nil }
+					if brokeredByEnv[env]?.contains(key) == true { return .throughLPM }
+					if VaultSecretClassifier.hasPublicPrefix(key)
+						|| publicByEnv[env]?.contains(key) == true
+					{
+						return .publicValue
+					}
+					return .hidden
+				}
+			}(),
+			brokeredHiddenFormsByEnvironment: {
+				var map: [String: [String: String]] = [:]
+				for binding in store.brokerBindings(for: project.id) {
+					map[binding.environment, default: [:]][binding.key] = binding.hiddenForm
+					if case .postgresql(let pg) = binding.spec, let discrete = pg.discreteKeys {
+						for discreteKey in discrete.allKeys {
+							map[binding.environment, default: [:]][discreteKey] = binding.hiddenForm
+						}
+					}
+				}
+				return map
+			}(),
+			onSendThroughLPM: store.isProjectProtected(project.id) ? { key, env in
+				brokerConversionTarget = BrokerConversionTarget(
+					projectId: project.id,
+					environment: env,
+					key: key,
+					existingBindingId: store.binding(for: key, in: env, projectId: project.id)?.id
+				)
+			} : nil
 		)
 	}
 

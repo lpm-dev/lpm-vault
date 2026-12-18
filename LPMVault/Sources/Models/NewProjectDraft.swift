@@ -22,6 +22,7 @@ final class NewProjectDraft {
 	var name = ""
 	var asksBeforeCLIReads: Bool
 	var keepsHistory: Bool
+	var hidesSecretsFromAgents: Bool
 	private(set) var icon: ProjectIconChoice = .automatic
 	private(set) var folder: ProjectFolderChoice?
 	/// Another project on this Mac whose folder the chosen one is, which
@@ -44,6 +45,7 @@ final class NewProjectDraft {
 		self.store = store
 		asksBeforeCLIReads = store.settings.newProjectsAskBeforeCLIReads
 		keepsHistory = store.settings.newProjectsKeepHistory
+		hidesSecretsFromAgents = store.settings.newProjectsHideSecretsFromAgents
 	}
 
 	var normalizedName: String? { EnvValidation.normalizedProjectName(name) }
@@ -58,7 +60,11 @@ final class NewProjectDraft {
 
 	var setup: NewProjectSetup {
 		NewProjectSetup(folder: folder?.path ?? "", icon: icon,
-			defaults: NewProjectDefaults(asksBeforeCLIReads: asksBeforeCLIReads, keepsHistory: keepsHistory))
+			defaults: NewProjectDefaults(
+				asksBeforeCLIReads: asksBeforeCLIReads,
+				keepsHistory: keepsHistory,
+				hidesSecretsFromAgents: hidesSecretsFromAgents
+			))
 	}
 
 	/// The icon as the project will show it: the one chosen, or the folder's

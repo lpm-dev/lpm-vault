@@ -1248,7 +1248,14 @@ final class VaultStore {
   /// again as the Security settings say.
   @ObservationIgnored private(set) lazy var valueAccess = VaultValueAccess(
     approval: { [settings] in settings.valueApproval },
-    rehide: { [settings] in settings.rehide },
+    rehide: { [weak self, settings] in
+      if let self, let id = self.selectedProjectId,
+        self.protectionRecords[id] != nil || self.protectionLoadStates[id] == .failed
+      {
+        return .thirtySeconds
+      }
+      return settings.rehide
+    },
     confirm: { [weak self] reason in await self?.confirmSensitiveAction(reason: reason) ?? false },
     now: autoLockNow,
     sleep: autoLockSleep
@@ -1403,6 +1410,29 @@ final class VaultStore {
   private var cliAccessChangeAuthorization: CommitAuthorization?
   var isChangingCliAccess: Bool { cliAccessChangeID != nil }
 
+  // Secret hiding and Level-3 broker state
+  enum ProtectionLoadState: Equatable {
+    case loaded
+    case failed
+  }
+  var protectionRecords: [String: ProtectionRecord] = [:]
+  var brokerBindingsByProject: [String: ProjectBindingsRecord] = [:]
+  var protectionLoadStates: [String: ProtectionLoadState] = [:]
+  var dismissedReviewKeysByProject: [String: [String: Set<String>]] = [:]
+  var agentSnapshot: AgentManageSnapshot?
+  var agentManageError: String?
+  var isRefreshingAgentState = false
+  @ObservationIgnored var activeAgentRefreshCount = 0
+  var protectionMutationCount = 0
+  var isUpdatingProtection: Bool { protectionMutationCount > 0 }
+  var protectionActionError: String?
+  @ObservationIgnored var agentManageClient: any AgentManaging = AgentManageClient.shared
+  @ObservationIgnored var protectionLoadTask: Task<Void, Never>?
+  @ObservationIgnored var protectionLoadGenerations: [String: UInt64] = [:]
+  @ObservationIgnored var agentVaultInvalidationGenerations: [String: UInt64] = [:]
+  @ObservationIgnored var agentSnapshotGeneration: UInt64 = 0
+  @ObservationIgnored var agentRefreshTask: Task<Void, Never>?
+
   // Auth state
   var currentUser: LPMUser? {
     didSet {
@@ -1544,7 +1574,7 @@ final class VaultStore {
   // MARK: - Dependencies
 
   private let keychainService: KeychainServiceProtocol
-  private let persistence: VaultPersistenceCoordinator
+  let persistence: VaultPersistenceCoordinator
   let valueSearch = ValueSearchModel()
   /// Lends a value search each project's values, one at a time.
   @ObservationIgnored var valueSearchSource: any ValueSearchSource
@@ -1667,7 +1697,7 @@ final class VaultStore {
   private(set) var isLoadingSelectedProject = false
   private var projectMutationTask: Task<Void, Never>?
   /// Every write running, which quitting lets finish.
-  private let writes = VaultWrites()
+  let writes = VaultWrites()
   /// What sheets still open hold, which quitting would discard.
   private(set) var openSheetWork: [UUID: VaultUnsavedWork.OpenSheet] = [:]
   private var projectMutationRequestId: UUID?
@@ -1679,6 +1709,7 @@ final class VaultStore {
   private var retainedAPIServices: [URL: any LPMAPIServiceProtocol] = [:]
   private var unlockGeneration = 0
   private var vaultSessionGeneration = 0
+  var currentVaultSessionGeneration: Int { vaultSessionGeneration }
   private var activeImportIds: Set<String> = []
   private var localEnvImportRequests: [LocalEnvImportTarget: UUID] = [:]
   private var localEnvCreationRequests: [LocalEnvImportTarget: UUID] = [:]
@@ -2567,6 +2598,10 @@ final class VaultStore {
     selectedProjectCliAccess = nil
     cliAccessLoadTask?.cancel()
     cliAccessLoadTask = Task { [weak self] in await self?.refreshCliAccess() }
+    protectionLoadTask?.cancel()
+    if let projectID = selectedProjectId {
+      protectionLoadTask = Task { [weak self] in await self?.loadProtectionAndBrokerState(for: projectID) }
+    }
     selectedProjectLoadGeneration &+= 1
     let generation = selectedProjectLoadGeneration
     selectedProjectLoadTask?.cancel()
@@ -2698,6 +2733,7 @@ final class VaultStore {
     switch result {
     case .success(let saved):
       projectCliAccess[projectID] = saved
+      notifyAgentVaultInvalidated(vaultId: projectID, generation: effectiveVaultGeneration(for: projectID) ^ 1)
       guard !Task.isCancelled, selectedProjectId == projectID,
         cliAccessChangeID == requestID
       else { return }
@@ -4528,6 +4564,16 @@ final class VaultStore {
     return descriptions.schema?.overview?.publicKeys ?? []
   }
 
+  func schemaSecretKeys(in projectID: String) -> Set<String> {
+    guard canUseLocalSecrets, !isRefreshingLocalState,
+      !unverifiedKeyDescriptionProjects.contains(projectID),
+      let descriptions = keyDescriptions[projectID],
+      let project = projects.first(where: { $0.id == projectID }),
+      descriptions.folder == projectFolder(for: project)
+    else { return [] }
+    return descriptions.schema?.overview?.secretKeys ?? []
+  }
+
   /// Writes `vaultId` into `folder`'s lpm.json, replacing `replacingVaultId`,
   /// then links the folder for the LPM CLI on this Mac, which uses a
   /// project's values only in a folder linked to it.
@@ -6038,6 +6084,8 @@ final class VaultStore {
     Task { [weak self] in await self?.reconcilePublishingRecords() }
     companionMaintenanceTask?.cancel()
     companionMaintenanceTask = Task { [weak self] in await self?.maintainAfterUnlock() }
+    agentRefreshTask?.cancel()
+    agentRefreshTask = Task { [weak self] in await self?.refreshAgentStateOnUnlock() }
     if lpmHomeMoveRecovery == nil, LPMHome.unfinishedMove(in: preferences) != nil {
       lpmHomeMoveRecovery = Task { [weak self] in
         try? await self?.finishUnfinishedLPMHomeMove()
@@ -6566,7 +6614,8 @@ final class VaultStore {
   func exportEnvironment(
     projectId: String,
     environment: String,
-    to destination: URL
+    to destination: URL,
+    includeHiddenValues: Bool = false
   ) async throws -> [String] {
     let write = writes.begin()
     defer { writes.end(write) }
@@ -6575,11 +6624,100 @@ final class VaultStore {
     guard canUseLocalSecrets,
       selectedProjectId == projectId,
       selectedEnvironment == environment,
-      let project = selectedProject
+      let initialProject = selectedProject
     else { throw CancellationError() }
+    let session = vaultSessionGeneration
+
+    let authoritativeProtection: ProtectionRecord?
+    switch await persistence.protectionRecord(vaultId: projectId) {
+    case .success(let record):
+      authoritativeProtection = record
+    case .failure(let error):
+      throw error
+    }
+    let isProtected = authoritativeProtection != nil
+    if isProtected && includeHiddenValues {
+      let approved = await confirmSensitiveAction(reason: "export hidden secrets from \(initialProject.name) to a .env file")
+      guard approved else { throw CancellationError() }
+    }
+    var verifiedSchemaSecrets = Set<String>()
+    var verifiedFolder = ""
+    if isProtected && !includeHiddenValues {
+      verifiedFolder = self.projectFolder(for: initialProject)
+      if !verifiedFolder.isEmpty {
+        let folderURL = URL(fileURLWithPath: verifiedFolder)
+        guard let beforeIdentity = ProjectConfigFile.directoryIdentity(of: folderURL) else {
+          throw VaultSyncError("Couldn’t verify lpm.json rules while exporting with secret hiding enabled.")
+        }
+        let loaded = await ProjectEnvSchemaFile.loadRules(inFolder: verifiedFolder, vaultID: projectId)
+        guard let loadedIdentity = loaded.folderIdentity,
+          loadedIdentity == beforeIdentity,
+          ProjectConfigFile.directoryIdentity(of: folderURL) == beforeIdentity
+        else {
+          throw VaultSyncError("Couldn’t verify lpm.json rules while exporting with secret hiding enabled.")
+        }
+        switch loaded.schema {
+        case .loaded(let overview, _):
+          verifiedSchemaSecrets = overview.secretKeys
+        case .noFolder, .unreadable:
+          throw VaultSyncError("Couldn’t verify lpm.json rules while exporting with secret hiding enabled.")
+        }
+      }
+    }
+    guard canUseLocalSecrets,
+      session == vaultSessionGeneration,
+      selectedProjectId == projectId,
+      selectedEnvironment == environment,
+      let project = selectedProject,
+      !(isProtected && !includeHiddenValues) || self.projectFolder(for: project) == verifiedFolder
+    else { throw CancellationError() }
+
     let requestId = UUID()
     let authorization = EnvFileExportAuthorization()
-    let secrets = project.secrets(for: environment)
+    let rawSecrets = project.secrets(for: environment)
+    let secrets: [String: String]
+    var omittedHiddenCount = 0
+    var omittedTaintedPublicCount = 0
+    if let protectionRecord = authoritativeProtection, !includeHiddenValues {
+      let allowedPublic = Set(protectionRecord.`public`[environment] ?? [])
+      let schemaSecrets = verifiedSchemaSecrets.union(schemaSecretKeys(in: projectId))
+      var uniqueHiddenValues = Set<String>()
+      for (envName, envMap) in project.environments {
+        let envPublic = Set(protectionRecord.`public`[envName] ?? [])
+        for (key, value) in envMap where !value.isEmpty {
+          let isEnvPublic = !schemaSecrets.contains(key)
+            && (VaultSecretClassifier.hasPublicPrefix(key) || envPublic.contains(key))
+          if !isEnvPublic {
+            uniqueHiddenValues.insert(value)
+          }
+        }
+      }
+      let hiddenMatchers = uniqueHiddenValues.map { secret -> (raw: String, encodedLower: String?) in
+        let encoded = secret.utf8.count >= 6
+          ? secret.addingPercentEncoding(withAllowedCharacters: .alphanumerics)
+          : nil
+        let encodedLower = (encoded != nil && encoded != secret) ? encoded?.lowercased() : nil
+        return (raw: secret, encodedLower: encodedLower)
+      }
+      var filtered: [String: String] = [:]
+      filtered.reserveCapacity(rawSecrets.count)
+      for (key, value) in rawSecrets {
+        let isPublic = !schemaSecrets.contains(key)
+          && (VaultSecretClassifier.hasPublicPrefix(key) || allowedPublic.contains(key))
+        guard isPublic else {
+          omittedHiddenCount += 1
+          continue
+        }
+        if Self.publicValueContainsHiddenSecret(value, hiddenMatchers: hiddenMatchers) {
+          omittedTaintedPublicCount += 1
+          continue
+        }
+        filtered[key] = value
+      }
+      secrets = filtered
+    } else {
+      secrets = rawSecrets
+    }
     let projectFolder = self.projectFolder(for: project)
     let task = Task { [envFileExportService] in
       try await envFileExportService.export(
@@ -6596,12 +6734,75 @@ final class VaultStore {
       exportTasks.removeValue(forKey: requestId)
     }
 
-    return try await withTaskCancellationHandler {
+    var warnings = try await withTaskCancellationHandler {
       try await task.value
     } onCancel: {
       authorization.invalidate()
       task.cancel()
     }
+    if omittedHiddenCount > 0 {
+      let noun = omittedHiddenCount == 1 ? "hidden secret was" : "hidden secrets were"
+      warnings.append("\(omittedHiddenCount) \(noun) omitted because secret hiding is enabled.")
+    }
+    if omittedTaintedPublicCount > 0 {
+      let detail = omittedTaintedPublicCount == 1
+        ? "public key was omitted because its value matched a hidden secret."
+        : "public keys were omitted because their values matched a hidden secret."
+      warnings.append("\(omittedTaintedPublicCount) \(detail)")
+    }
+    return warnings
+  }
+
+  private static func lenientPercentDecode(_ raw: String) -> String {
+    guard raw.contains("%") else { return raw }
+    let bytes = Array(raw.utf8)
+    var out: [UInt8] = []
+    out.reserveCapacity(bytes.count)
+    var i = 0
+    while i < bytes.count {
+      if bytes[i] == 0x25, i + 2 < bytes.count,
+        let hi = hexNibble(bytes[i + 1]),
+        let lo = hexNibble(bytes[i + 2])
+      {
+        out.append((hi << 4) | lo)
+        i += 3
+      } else {
+        out.append(bytes[i])
+        i += 1
+      }
+    }
+    return String(decoding: out, as: UTF8.self)
+  }
+
+  private static func hexNibble(_ byte: UInt8) -> UInt8? {
+    switch byte {
+    case 0x30...0x39: return byte - 0x30
+    case 0x41...0x46: return byte - 0x41 + 10
+    case 0x61...0x66: return byte - 0x61 + 10
+    default: return nil
+    }
+  }
+
+  private static func publicValueContainsHiddenSecret(
+    _ value: String,
+    hiddenMatchers: [(raw: String, encodedLower: String?)]
+  ) -> Bool {
+    guard !value.isEmpty, !hiddenMatchers.isEmpty else { return false }
+    let decodedValue = lenientPercentDecode(value)
+    let valueLower = value.contains("%") ? value.lowercased() : nil
+    for matcher in hiddenMatchers where !matcher.raw.isEmpty {
+      if value == matcher.raw || decodedValue == matcher.raw {
+        return true
+      }
+      guard matcher.raw.utf8.count >= 6 else { continue }
+      if value.contains(matcher.raw) || decodedValue.contains(matcher.raw) {
+        return true
+      }
+      if let valueLower, let encodedLower = matcher.encodedLower, valueLower.contains(encodedLower) {
+        return true
+      }
+    }
+    return false
   }
 
   /// What `home` holds that moving it would take; nil when it can't be read.
@@ -6742,6 +6943,23 @@ final class VaultStore {
     cancelCompanionWork()
     cliAccessLoadTask?.cancel()
     cliAccessLoadGeneration &+= 1
+    protectionLoadTask?.cancel()
+    protectionLoadTask = nil
+    agentRefreshTask?.cancel()
+    agentRefreshTask = nil
+    protectionLoadGenerations.removeAll(keepingCapacity: true)
+    agentVaultInvalidationGenerations.removeAll(keepingCapacity: true)
+    agentSnapshotGeneration &+= 1
+    activeAgentRefreshCount = 0
+    isRefreshingAgentState = false
+    protectionRecords.removeAll(keepingCapacity: true)
+    brokerBindingsByProject.removeAll(keepingCapacity: true)
+    protectionLoadStates.removeAll(keepingCapacity: true)
+    dismissedReviewKeysByProject.removeAll(keepingCapacity: true)
+    agentSnapshot = nil
+    agentManageError = nil
+    protectionActionError = nil
+    protectionMutationCount = 0
     selectedProjectCliAccess = nil
     selectedProjectCliAccessContradicts = false
     projectCliAccess.removeAll(keepingCapacity: true)
@@ -6844,7 +7062,12 @@ final class VaultStore {
 
   /// What a project created or imported on this Mac starts with.
   private var newProjectDefaults: NewProjectDefaults {
-    NewProjectDefaults(asksBeforeCLIReads: settings.newProjectsAskBeforeCLIReads, keepsHistory: settings.newProjectsKeepHistory)
+    NewProjectDefaults(
+      asksBeforeCLIReads: settings.newProjectsAskBeforeCLIReads,
+      keepsHistory: settings.newProjectsKeepHistory,
+      hidesSecretsFromAgents: settings.newProjectsHideSecretsFromAgents,
+      home: lpmHome
+    )
   }
 
   /// Applies a setting the running app acts on as soon as it changes.

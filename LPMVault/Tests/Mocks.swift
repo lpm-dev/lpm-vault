@@ -278,6 +278,7 @@ final class MockKeychainService: KeychainServiceProtocol, @unchecked Sendable {
 		set { lock.withLock { storedProjectsNeedingApproval = newValue } }
 	}
 	private var storedProjectsNeedingApproval: Set<String> = []
+	private var storedProtectionRecords: [String: ProtectionRecord] = [:]
 	/// Why a read that can't ask fails for a project, as a Keychain error would.
 	var unpromptedReadFailures: [String: KeychainError] {
 		get { lock.withLock { storedUnpromptedReadFailures } }
@@ -919,6 +920,28 @@ extension MockKeychainService {
 			record.vaultId == vaultId
 		else { return nil }
 		return record.metadata
+	}
+
+	func protectionRecordResult(vaultId: String) -> Result<ProtectionRecord?, KeychainError> {
+		.success(lock.withLock { storedProtectionRecords[vaultId] })
+	}
+
+	func enableProtectionResult(
+		vaultId: String,
+		record: ProtectionRecord,
+		home: LPMHome
+	) -> Result<ProtectionRecord, KeychainError> {
+		lock.withLock {
+			storedProtectionRecords[vaultId] = record
+			return .success(record)
+		}
+	}
+
+	func disableProtectionResult(vaultId: String) -> Result<Void, KeychainError> {
+		lock.withLock {
+			storedProtectionRecords.removeValue(forKey: vaultId)
+			return .success(())
+		}
 	}
 }
 

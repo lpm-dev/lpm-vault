@@ -84,6 +84,8 @@ final class VaultSettings {
 		static let hidesFromCapture = "lpm-vault-hides-from-capture"
 		static let newProjectHistory = "lpm-vault-new-project-history"
 		static let newProjectCLIApproval = "lpm-vault-new-project-cli-approval"
+		static let newProjectHideSecrets = "lpm-vault-new-project-hide-secrets"
+		static let useMacTrustedCertificates = "lpm-vault-use-mac-trusted-certificates"
 		static let backupReminder = "lpm-vault-backup-reminder"
 	}
 
@@ -120,6 +122,14 @@ final class VaultSettings {
 	var newProjectsAskBeforeCLIReads: Bool {
 		didSet { save(newProjectsAskBeforeCLIReads, Key.newProjectCLIApproval) }
 	}
+	/// Whether new projects hide secrets from AI agents by default.
+	var newProjectsHideSecretsFromAgents: Bool {
+		didSet { save(newProjectsHideSecretsFromAgents, Key.newProjectHideSecrets) }
+	}
+	/// Whether brokered HTTPS upstreams also trust this Mac's custom certificates.
+	var useMacTrustedCertificates: Bool {
+		didSet { save(useMacTrustedCertificates, Key.useMacTrustedCertificates) }
+	}
 	/// Whether LPM Vault reminds the person to back up once a month.
 	var remindsToBackUp: Bool {
 		didSet { save(remindsToBackUp, Key.backupReminder) }
@@ -134,6 +144,8 @@ final class VaultSettings {
 		hidesFromCapture = Self.flag(defaults, Key.hidesFromCapture) ?? Self.standard.security.hidesFromCapture
 		newProjectsKeepHistory = Self.flag(defaults, Key.newProjectHistory) ?? Self.standard.newProjectsKeepHistory
 		newProjectsAskBeforeCLIReads = Self.flag(defaults, Key.newProjectCLIApproval) ?? Self.standard.newProjectsAskBeforeCLIReads
+		newProjectsHideSecretsFromAgents = Self.flag(defaults, Key.newProjectHideSecrets) ?? Self.standard.newProjectsHideSecretsFromAgents
+		useMacTrustedCertificates = Self.flag(defaults, Key.useMacTrustedCertificates) ?? Self.standard.useMacTrustedCertificates
 		remindsToBackUp = Self.flag(defaults, Key.backupReminder) ?? Self.standard.remindsToBackUp
 	}
 
@@ -154,6 +166,8 @@ final class VaultSettings {
 		var newProjectsKeepHistory: Bool
 		var newProjectsAskBeforeCLIReads: Bool
 		var remindsToBackUp: Bool
+		var newProjectsHideSecretsFromAgents: Bool = true
+		var useMacTrustedCertificates: Bool = false
 	}
 
 	nonisolated static let standard = Snapshot(
@@ -161,7 +175,9 @@ final class VaultSettings {
 			lockAfter: .standard, valueApproval: .standard, clipboardClear: .standard, rehide: .standard, hidesFromCapture: true),
 		newProjectsKeepHistory: true,
 		newProjectsAskBeforeCLIReads: true,
-		remindsToBackUp: true)
+		remindsToBackUp: true,
+		newProjectsHideSecretsFromAgents: true,
+		useMacTrustedCertificates: false)
 
 	var security: Security {
 		get { Security(lockAfter: lockAfter, valueApproval: valueApproval, clipboardClear: clipboardClear, rehide: rehide, hidesFromCapture: hidesFromCapture) }
@@ -177,13 +193,17 @@ final class VaultSettings {
 	var snapshot: Snapshot {
 		get {
 			Snapshot(security: security, newProjectsKeepHistory: newProjectsKeepHistory,
-				newProjectsAskBeforeCLIReads: newProjectsAskBeforeCLIReads, remindsToBackUp: remindsToBackUp)
+				newProjectsAskBeforeCLIReads: newProjectsAskBeforeCLIReads, remindsToBackUp: remindsToBackUp,
+				newProjectsHideSecretsFromAgents: newProjectsHideSecretsFromAgents,
+				useMacTrustedCertificates: useMacTrustedCertificates)
 		}
 		set {
 			security = newValue.security
 			newProjectsKeepHistory = newValue.newProjectsKeepHistory
 			newProjectsAskBeforeCLIReads = newValue.newProjectsAskBeforeCLIReads
 			remindsToBackUp = newValue.remindsToBackUp
+			newProjectsHideSecretsFromAgents = newValue.newProjectsHideSecretsFromAgents
+			useMacTrustedCertificates = newValue.useMacTrustedCertificates
 		}
 	}
 

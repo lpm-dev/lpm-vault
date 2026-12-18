@@ -245,7 +245,10 @@ struct VaultSettingsPageDefaults {
 				|| settings.newProjectsKeepHistory != standard.newProjectsKeepHistory
 		case .security: return settings.security != standard.security
 		case .appearance: return appearance.map { $0.selection != .system } == true
-		case .cli: return settings.newProjectsAskBeforeCLIReads != standard.newProjectsAskBeforeCLIReads
+		case .cli:
+			return settings.newProjectsAskBeforeCLIReads != standard.newProjectsAskBeforeCLIReads
+				|| settings.newProjectsHideSecretsFromAgents != standard.newProjectsHideSecretsFromAgents
+				|| settings.useMacTrustedCertificates != standard.useMacTrustedCertificates
 		case .backup: return settings.remindsToBackUp != standard.remindsToBackUp
 		case .updates:
 			let automatic = BackupAppSection.AutomaticUpdates.standard
@@ -263,7 +266,10 @@ struct VaultSettingsPageDefaults {
 			settings.newProjectsKeepHistory = standard.newProjectsKeepHistory
 		case .security: settings.security = standard.security
 		case .appearance: appearance?.selection = .system
-		case .cli: settings.newProjectsAskBeforeCLIReads = standard.newProjectsAskBeforeCLIReads
+		case .cli:
+			settings.newProjectsAskBeforeCLIReads = standard.newProjectsAskBeforeCLIReads
+			settings.newProjectsHideSecretsFromAgents = standard.newProjectsHideSecretsFromAgents
+			settings.useMacTrustedCertificates = standard.useMacTrustedCertificates
 		case .backup: settings.remindsToBackUp = standard.remindsToBackUp
 		case .updates:
 			let automatic = BackupAppSection.AutomaticUpdates.standard
