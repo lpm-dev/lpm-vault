@@ -4068,22 +4068,194 @@ final class VaultStore {
     }
   }
 
-  /// Puts an environment that an import or a Raw text save changed back as
-  /// it was, as long as nothing has changed it since, as the LPM CLI could have.
+  /// Puts one or more environments that an import or a Raw text save changed back as
+  /// they were, as long as nothing has changed them since, as the LPM CLI could have.
   func undoEnvironmentChange(_ receipt: EnvironmentChangeReceipt) async -> ProjectMutationOutcome {
     guard isUnlocked, receipt.changed, selectedProjectId == receipt.projectId,
       let project = projects.first(where: { $0.id == receipt.projectId }),
-      project.environments[receipt.environment] != nil
+      receipt.environments.allSatisfy({ project.environments[$0] != nil })
     else { return .unavailable }
     recordUserActivity()
+    let source = VaultHistorySource(.undo, detail: .init(related: receipt.historyEntry))
+    let mutation: VaultProjectMutation = receipt.isMultiEnvironment
+      ? .restoreEnvironments(
+          expectedByEnvironment: receipt.afterByEnvironment,
+          restoredByEnvironment: receipt.beforeByEnvironment,
+          source: source
+        )
+      : .restoreEnvironment(
+          name: receipt.environment,
+          expectedSecrets: receipt.after,
+          restored: receipt.before,
+          source: source
+        )
     return await withCheckedContinuation { continuation in
       enqueueProjectMutation(
         base: project,
-        mutation: .restoreEnvironment(
-          name: receipt.environment, expectedSecrets: receipt.after, restored: receipt.before,
-          source: VaultHistorySource(.undo, detail: .init(related: receipt.historyEntry))),
+        mutation: mutation,
         reportsFailures: false
       ) { continuation.resume(returning: $0) }
+    }
+  }
+
+  /// Prepares an explicit multi-environment bulk import review from durable Keychain state.
+  func prepareMultiEnvImport(
+    _ imported: ImportedEnvFile,
+    from source: EnvImportSource,
+    to projectId: String,
+    environments targetEnvironments: [String]
+  ) async -> Result<MultiEnvImportReview, EnvFileImportError> {
+    guard isUnlocked else { return .failure(.vaultLocked) }
+    guard selectedProjectId == projectId,
+      let project = projects.first(where: { $0.id == projectId }),
+      !targetEnvironments.isEmpty,
+      targetEnvironments.allSatisfy({ project.environments[$0] != nil })
+    else { return .failure(.targetUnavailable) }
+
+    let reviewID = UUID()
+    let session = vaultSessionGeneration
+    func isWanted() -> Bool {
+      isUnlocked && session == vaultSessionGeneration && selectedProjectId == projectId && !Task.isCancelled
+    }
+
+    let durable = await persistence.loadProject(vaultId: projectId)
+    guard isWanted() else { return .failure(.cancelled) }
+    switch durable {
+    case .success(let current?):
+      guard current.name == project.name, current.path == project.path else {
+        return .failure(.targetUnavailable)
+      }
+      let allBrokeredKeys: [String: Set<String>]
+      switch await persistence.brokerBindings(vaultId: projectId) {
+      case .success(let bindings):
+        allBrokeredKeys = VaultSchemaWriteGate.brokeredKeysByEnvironment(from: bindings)
+      case .failure(let failure):
+        return .failure(.persistence(failure.description))
+      }
+      let sensitiveEnvironments: Set<String> = []
+      guard isWanted() else { return .failure(.cancelled) }
+      let loadedSchema: ProjectEnvSchemaFile.Loaded? = if current.path.isEmpty {
+        nil
+      } else {
+        await Task.detached(priority: .userInitiated) {
+          ProjectEnvSchemaFile.load(inFolder: current.path, vaultID: projectId)
+        }.value
+      }
+      guard isWanted() else { return .failure(.cancelled) }
+      let schemaSnapshot = loadedSchema.flatMap(VaultSchemaWriteGate.Snapshot.from)
+      let schemaStateError: String? = if case .unreadable(let problem)? = loadedSchema?.schema {
+        problem.reason
+      } else {
+        nil
+      }
+      do {
+        var review = try await Task.detached(priority: .userInitiated) {
+          try MultiEnvImportReview(
+            id: reviewID,
+            project: current,
+            environments: targetEnvironments,
+            source: source,
+            sessionGeneration: session,
+            imported: imported,
+            schemaSnapshot: schemaSnapshot,
+            schemaStateError: schemaStateError,
+            allBrokeredKeys: allBrokeredKeys,
+            sensitiveEnvironments: sensitiveEnvironments
+          )
+        }.value
+        review.characters = await characterChecker.inspect(values: imported.secrets) ?? [:]
+        guard isWanted() else { return .failure(.cancelled) }
+        return .success(review)
+      } catch let failure as EnvFileImportError {
+        return .failure(failure)
+      } catch {
+        return .failure(.readFailed)
+      }
+    case .success(nil):
+      return .failure(.targetUnavailable)
+    case .failure(let failure):
+      return .failure(.persistence(failure.description))
+    }
+  }
+
+  /// Atomically commits a reviewed multi-environment bulk import in one
+  /// Keychain transaction and one history entry. Refuses Production-class
+  /// targets unless `confirmedProduction` is explicitly true.
+  func applyMultiEnvImport(
+    _ review: MultiEnvImportReview,
+    replacingByEnv: [String: Set<String>] = [:],
+    skippingByEnv: [String: Set<String>] = [:],
+    confirmedProduction: Bool = false
+  ) async -> Result<EnvironmentChangeReceipt, EnvFileImportError> {
+    guard isUnlocked else { return .failure(.vaultLocked) }
+    guard review.sessionGeneration == vaultSessionGeneration,
+      selectedProjectId == review.projectId
+    else { return .failure(.cancelled) }
+    if review.requiresProductionConfirmation && !confirmedProduction {
+      return .failure(.validationFailed("Confirm Production-class target environments before applying."))
+    }
+
+    let write = writes.begin()
+    defer { writes.end(write) }
+
+    var secretsByEnv: [String: [String: String]] = [:]
+    var replacingByEnvClean: [String: Set<String>] = [:]
+    for env in review.environments {
+      guard let envReview = review.perEnvironment[env] else { return .failure(.targetUnavailable) }
+      let replacing = replacingByEnv[env] ?? []
+      let skipping = skippingByEnv[env] ?? []
+      guard replacing.isSubset(of: envReview.changedKeys),
+        skipping.isSubset(of: envReview.addedKeys)
+      else { return .failure(.cancelled) }
+      secretsByEnv[env] = review.imported.secrets.filter { key, _ in
+        !skipping.contains(key) && !envReview.brokeredKeys.contains(key)
+      }
+      replacingByEnvClean[env] = replacing
+    }
+
+    let source = VaultHistorySource(.import, detail: review.source.historyDetail)
+    let commit = await persistence.importSecretsMultiEnvironment(
+      projectId: review.projectId,
+      projectName: review.projectName,
+      projectPath: review.projectPath,
+      baselinesByEnvironment: review.baselinesByEnvironment(),
+      secretsByEnvironment: secretsByEnv,
+      replacingByEnvironment: replacingByEnvClean,
+      source: source,
+      expectedSchemaSnapshot: review.schemaSnapshot
+    )
+
+    switch commit {
+    case .success(let persisted):
+      var afterByEnv: [String: [String: String]] = [:]
+      for env in review.environments {
+        afterByEnv[env] = persisted.project.environments[env] ?? [:]
+      }
+      let receipt = EnvironmentChangeReceipt(
+        projectId: review.projectId,
+        beforeByEnvironment: review.baselinesByEnvironment(),
+        afterByEnvironment: afterByEnv,
+        historyEntry: source.related(side: "after")
+      )
+      if review.sessionGeneration == vaultSessionGeneration, isUnlocked {
+        updateProjectInPlace(persisted.project)
+        applySyncMetadata(persisted.syncMetadata, for: persisted.project.id)
+      }
+      return .success(receipt)
+    case .reviewChanged:
+      return .failure(.reviewChanged)
+    case .schemaChanged:
+      return .failure(.schemaChanged)
+    case .validationFailed(let message):
+      return .failure(.validationFailed(message))
+    case .caseInsensitiveCollision:
+      return .failure(.caseInsensitiveCollisionWithExisting)
+    case .targetUnavailable, .environmentExists:
+      return .failure(.targetUnavailable)
+    case .cancelled:
+      return .failure(.cancelled)
+    case .failure(let persistenceError):
+      return .failure(.persistence(persistenceError.description))
     }
   }
 

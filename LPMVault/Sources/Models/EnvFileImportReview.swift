@@ -255,19 +255,76 @@ struct EnvFileImportReview: Identifiable, Sendable {
 	}
 }
 
-/// What an import or a Raw text save did to an environment, which undoing it reverses.
+/// What an import or a Raw text save did to one or more environments, which undoing it reverses.
 struct EnvironmentChangeReceipt: Sendable, Equatable {
 	let projectId: String
 	let environment: String
 	let before: [String: String]
 	let after: [String: String]
+	let beforeByEnvironment: [String: [String: String]]
+	let afterByEnvironment: [String: [String: String]]
 	/// The history entry the change recorded as, which an undo names.
 	var historyEntry: HistoryEngine.Related?
 
-	var changed: Bool { !before.isExactly(after) }
+	init(
+		projectId: String,
+		environment: String,
+		before: [String: String],
+		after: [String: String],
+		historyEntry: HistoryEngine.Related? = nil
+	) {
+		self.projectId = projectId
+		self.environment = environment
+		self.before = before
+		self.after = after
+		self.beforeByEnvironment = [environment: before]
+		self.afterByEnvironment = [environment: after]
+		self.historyEntry = historyEntry
+	}
+
+	init(
+		projectId: String,
+		beforeByEnvironment: [String: [String: String]],
+		afterByEnvironment: [String: [String: String]],
+		historyEntry: HistoryEngine.Related? = nil
+	) {
+		let primary = beforeByEnvironment.keys.sorted().first ?? "default"
+		self.projectId = projectId
+		self.environment = primary
+		self.before = beforeByEnvironment[primary] ?? [:]
+		self.after = afterByEnvironment[primary] ?? [:]
+		self.beforeByEnvironment = beforeByEnvironment
+		self.afterByEnvironment = afterByEnvironment
+		self.historyEntry = historyEntry
+	}
+
+	var environments: [String] { beforeByEnvironment.keys.sorted() }
+
+	var isMultiEnvironment: Bool { beforeByEnvironment.count > 1 }
+
+	var changed: Bool {
+		for env in Set(beforeByEnvironment.keys).union(afterByEnvironment.keys) {
+			let b = beforeByEnvironment[env] ?? [:]
+			let a = afterByEnvironment[env] ?? [:]
+			if !b.isExactly(a) { return true }
+		}
+		return false
+	}
 
 	static func == (lhs: Self, rhs: Self) -> Bool {
-		lhs.projectId == rhs.projectId && lhs.environment == rhs.environment
-			&& lhs.before.isExactly(rhs.before) && lhs.after.isExactly(rhs.after)
+		guard lhs.projectId == rhs.projectId,
+			lhs.environment == rhs.environment,
+			lhs.before.isExactly(rhs.before),
+			lhs.after.isExactly(rhs.after),
+			Set(lhs.beforeByEnvironment.keys) == Set(rhs.beforeByEnvironment.keys),
+			Set(lhs.afterByEnvironment.keys) == Set(rhs.afterByEnvironment.keys)
+		else { return false }
+		for key in lhs.beforeByEnvironment.keys {
+			guard lhs.beforeByEnvironment[key]?.isExactly(rhs.beforeByEnvironment[key] ?? [:]) == true else { return false }
+		}
+		for key in lhs.afterByEnvironment.keys {
+			guard lhs.afterByEnvironment[key]?.isExactly(rhs.afterByEnvironment[key] ?? [:]) == true else { return false }
+		}
+		return true
 	}
 }

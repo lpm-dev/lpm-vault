@@ -152,6 +152,13 @@ enum VaultProjectMutation: Sendable {
 	/// Sets an environment to `restored`, as a Raw text save or an undone
 	/// import does; `source` says which.
 	case restoreEnvironment(name: String, expectedSecrets: [String: String], restored: [String: String], source: VaultHistorySource)
+	/// Atomically restores multiple environments in one Keychain transaction
+	/// (used to undo a multi-environment bulk import).
+	case restoreEnvironments(
+		expectedByEnvironment: [String: [String: String]],
+		restoredByEnvironment: [String: [String: String]],
+		source: VaultHistorySource
+	)
 	case deleteSecret(environment: String, key: String, expectedValue: String)
 	case editKey(VaultKeyEdit)
 	/// A reviewed rollback or undo, applied as the engine works it out from
@@ -1052,6 +1059,21 @@ actor VaultPersistenceCoordinator {
 			source = restoreSource
 			mutationApplies = project.environments[name]?.isExactly(expectedSecrets) == true
 			if mutationApplies { project.environments[name] = restored }
+		case .restoreEnvironments(let expectedByEnv, let restoredByEnv, let restoreSource):
+			source = restoreSource
+			var allMatch = !expectedByEnv.isEmpty
+			for (env, expected) in expectedByEnv {
+				if project.environments[env]?.isExactly(expected) != true {
+					allMatch = false
+					break
+				}
+			}
+			mutationApplies = allMatch
+			if mutationApplies {
+				for (env, restored) in restoredByEnv {
+					project.environments[env] = restored
+				}
+			}
 		case .deleteSecret(let environment, let key, let expectedValue):
 			source = VaultHistorySource(.delete)
 			mutationApplies = project.environments[environment]?[key].map(ExactText.init) == ExactText(expectedValue)
@@ -1805,6 +1827,157 @@ actor VaultPersistenceCoordinator {
 			authority: authority,
 			source: source
 		)
+	}
+
+	func importSecretsMultiEnvironment(
+		projectId: String,
+		projectName: String,
+		projectPath: String,
+		baselinesByEnvironment: [String: [String: String]],
+		secretsByEnvironment: [String: [String: String]],
+		replacingByEnvironment: [String: Set<String>],
+		source: VaultHistorySource,
+		expectedSchemaSnapshot: VaultSchemaWriteGate.Snapshot? = nil
+	) -> LocalEnvImportPersistenceResult {
+		switch service.withKeychainTransaction({
+			importSecretsMultiEnvironmentUnlocked(
+				projectId: projectId,
+				projectName: projectName,
+				projectPath: projectPath,
+				baselinesByEnvironment: baselinesByEnvironment,
+				secretsByEnvironment: secretsByEnvironment,
+				replacingByEnvironment: replacingByEnvironment,
+				source: source,
+				expectedSchemaSnapshot: expectedSchemaSnapshot
+			)
+		}) {
+		case .success(let result): return result
+		case .failure(let error): return .failure(error)
+		}
+	}
+
+	private func importSecretsMultiEnvironmentUnlocked(
+		projectId: String,
+		projectName: String,
+		projectPath: String,
+		baselinesByEnvironment: [String: [String: String]],
+		secretsByEnvironment: [String: [String: String]],
+		replacingByEnvironment: [String: Set<String>],
+		source: VaultHistorySource,
+		expectedSchemaSnapshot: VaultSchemaWriteGate.Snapshot? = nil
+	) -> LocalEnvImportPersistenceResult {
+		let storedProject: VaultProject
+		switch service.getProjectResult(vaultId: projectId) {
+		case .success(let project?): storedProject = project
+		case .success(nil): return .targetUnavailable
+		case .failure(let error): return .failure(error)
+		}
+		guard storedProject.name == projectName, storedProject.path == projectPath else {
+			return .targetUnavailable
+		}
+		let targetEnvs = baselinesByEnvironment.keys.sorted()
+		guard !targetEnvs.isEmpty else { return .targetUnavailable }
+
+		var updatedEnvironments = storedProject.environments
+		var editsByEnv: [String: [RustSchemaEngine.WriteEdit]] = [:]
+
+		for env in targetEnvs {
+			guard let baseline = baselinesByEnvironment[env],
+				let storedEnv = storedProject.environments[env]
+			else { return .targetUnavailable }
+			guard storedEnv.isExactly(baseline) else { return .reviewChanged }
+
+			let secrets = secretsByEnvironment[env] ?? [:]
+			let replacing = replacingByEnvironment[env] ?? []
+			var importedEnv = storedEnv
+			var exactKeys = Set(importedEnv.keys)
+			for key in secrets.keys where !exactKeys.contains(key) {
+				guard EnvValidation.caseInsensitiveCollision(for: key, in: exactKeys) == nil else {
+					return .caseInsensitiveCollision
+				}
+				exactKeys.insert(key)
+			}
+			var envEdits: [RustSchemaEngine.WriteEdit] = []
+			for key in secrets.keys.sorted() {
+				guard let value = secrets[key], importedEnv[key] == nil || replacing.contains(key) else { continue }
+				importedEnv[key] = value
+				envEdits.append(.set(key, value))
+			}
+			if !envEdits.isEmpty {
+				editsByEnv[env] = envEdits
+			}
+			updatedEnvironments[env] = importedEnv
+		}
+
+		if let preflightError = MultiEnvImportReview.preflightLimits(
+			mergedEnvironments: updatedEnvironments,
+			targetEnvironmentCount: targetEnvs.count
+		) {
+			return .validationFailed(preflightError)
+		}
+
+		if !editsByEnv.isEmpty {
+			switch validateSchemaWriteUnlocked(
+				projectId: projectId,
+				projectPath: projectPath,
+				beforeEnvironments: storedProject.environments,
+				editsByEnvironment: editsByEnv,
+				expectedSnapshot: expectedSchemaSnapshot
+			) {
+			case .failure(let error):
+				return .failure(error)
+			case .success(.allowed):
+				break
+			case .success(.schemaChanged):
+				return .schemaChanged
+			case .success(.invalidSchema(let reason)):
+				return .validationFailed("Could not validate against lpm.json: \(reason)")
+			case .success(.blocked(let problems, let shadowed)):
+				return .validationFailed(
+					VaultSchemaWriteGate.formatBlockingMessage(problems: problems, shadowedBrokered: shadowed)
+				)
+			}
+		}
+
+		let allUnchanged = targetEnvs.allSatisfy { env in
+			storedProject.environments[env]?.isExactly(updatedEnvironments[env] ?? [:]) == true
+		}
+		if allUnchanged {
+			switch readSyncMetadataRecordSnapshotResult(vaultId: projectId) {
+			case .success(let snapshot):
+				return .success(LocalEnvImportPersistenceCommit(project: storedProject, syncMetadata: snapshot.metadata, warning: nil))
+			case .failure(let error):
+				return .failure(error)
+			}
+		}
+
+		let previousMetadata: SyncMetadataRecordSnapshot
+		switch loadSyncMetadataRecordSnapshotResult(vaultId: projectId) {
+		case .success(let snapshot): previousMetadata = snapshot
+		case .failure(let error): return .failure(error)
+		}
+		var item = previousMetadata.metadata ?? SyncMetadata()
+		item.isDirty = true
+		guard let metadataMutation = syncMetadataMutation(item, vaultId: projectId) else {
+			return .failure(.encodingFailed)
+		}
+		let saveResult = service.applyVaultTransaction(
+			project: .update(vaultId: projectId, environments: updatedEnvironments, source: source),
+			data: [metadataMutation]
+		)
+		let warning: String?
+		switch saveResult {
+		case .success: warning = nil
+		case .successWithWarning(let message): warning = message
+		case .failure(let error): return .failure(error)
+		}
+		let committed = VaultProject(
+			id: projectId,
+			name: projectName,
+			path: projectPath,
+			environments: updatedEnvironments
+		)
+		return .success(LocalEnvImportPersistenceCommit(project: committed, syncMetadata: item, warning: warning))
 	}
 
 	func addEnvironment(
