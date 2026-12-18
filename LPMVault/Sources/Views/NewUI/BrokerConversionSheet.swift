@@ -100,12 +100,14 @@ struct BrokerConversionSheet: View {
 		var queryParam: String = "apikey"
 		var pathPrefix: String = ""
 		var httpMethodScope: HttpMethodScope = .allMethods
+		var pathExactMatch: Bool = false
 	}
 
 	nonisolated static let defaultCustomPlaceholderPrefix = "lpm_"
 
 	@State private var pathPrefix: String = ""
 	@State private var httpMethodScope: HttpMethodScope = .allMethods
+	@State private var pathExactMatch: Bool = false
 	@State private var formBaseline = FormBaseline()
 	@State private var customPlaceholderPrefix: String = BrokerConversionSheet.defaultCustomPlaceholderPrefix
 	@State private var previousAppliedPresetId: String?
@@ -176,7 +178,9 @@ struct BrokerConversionSheet: View {
 	}
 
 	private var pathPolicyEdited: Bool {
-		pathPrefix != formBaseline.pathPrefix || httpMethodScope != formBaseline.httpMethodScope
+		pathPrefix != formBaseline.pathPrefix
+			|| httpMethodScope != formBaseline.httpMethodScope
+			|| pathExactMatch != formBaseline.pathExactMatch
 	}
 
 	static func isUnsupportedPreset(
@@ -623,6 +627,13 @@ struct BrokerConversionSheet: View {
 						.frame(width: 190)
 						.disabled(existingMultiRuleAllowListCount > 1)
 					}
+
+					if existingMultiRuleAllowListCount <= 1 {
+						Toggle("Exact path only (do not allow sub-paths)", isOn: $pathExactMatch)
+							.toggleStyle(.checkbox)
+							.font(.system(size: 11.5))
+							.foregroundStyle(VaultPalette.textSecondary)
+					}
 				}
 			}
 		}
@@ -780,7 +791,8 @@ struct BrokerConversionSheet: View {
 			basicUsername: basicUsername,
 			queryParam: queryParam,
 			pathPrefix: pathPrefix,
-			httpMethodScope: httpMethodScope
+			httpMethodScope: httpMethodScope,
+			pathExactMatch: pathExactMatch
 		)
 	}
 
@@ -834,8 +846,10 @@ struct BrokerConversionSheet: View {
 				if case .allowList(let rules) = http.pathPolicy, let firstRule = rules.first {
 					pathPrefix = firstRule.pathPrefix
 					httpMethodScope = HttpMethodScope.from(methods: firstRule.methods)
+					pathExactMatch = firstRule.exact
 				} else {
 					httpMethodScope = .allMethods
+					pathExactMatch = false
 				}
 				if case .prefixed(let prefix, _, _) = http.placeholder {
 					customPlaceholderPrefix = prefix
@@ -1046,10 +1060,13 @@ struct BrokerConversionSheet: View {
 		}
 		if case .allowList(let rules) = preset.defaultPathPolicy, let first = rules.first {
 			pathPrefix = first.pathPrefix
+			pathExactMatch = first.exact
 		} else if case .queryParam = preset.defaultPlacements.first {
 			// Preserve query-param default path prefix assigned above.
+			pathExactMatch = false
 		} else {
 			pathPrefix = ""
+			pathExactMatch = false
 		}
 		previousAppliedPathPrefix = pathPrefix
 	}
@@ -1140,17 +1157,8 @@ struct BrokerConversionSheet: View {
 		}
 		let trimmed = pathPrefix.trimmingCharacters(in: .whitespaces)
 		if !trimmed.isEmpty {
-			let preserveExact: Bool = {
-				if case .allowList(let existingRules) = existing,
-					let first = existingRules.first,
-					first.pathPrefix == trimmed
-				{
-					return first.exact
-				}
-				return false
-			}()
 			return .allowList(allowed: [
-				.init(methods: httpMethodScope.methods, pathPrefix: trimmed, exact: preserveExact)
+				.init(methods: httpMethodScope.methods, pathPrefix: trimmed, exact: pathExactMatch)
 			])
 		}
 		if let preset = activePreset {

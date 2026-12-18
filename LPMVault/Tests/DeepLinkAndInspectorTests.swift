@@ -331,4 +331,36 @@ struct DeepLinkAndInspectorTests {
 		#expect(overview.hasDefault(for: "BUILD_ONLY_DEFAULT", in: "live") == false)
 		#expect(overview.hasDefault(for: "SERVICE_ONLY_DEFAULT", in: "live") == false)
 	}
+
+	@Test("deep link specifying nonexistent environment on loaded project keeps valid selection")
+	@MainActor
+	func deepLinkNonexistentEnvironmentKeepsValidSelection() throws {
+		let suite = "com.lpm.vault.tests.deeplink-missing.\(UUID().uuidString)"
+		let defaults = try #require(UserDefaults(suiteName: suite))
+		defer { defaults.removePersistentDomain(forName: suite) }
+
+		let loaded = VaultProject(
+			id: "proj-loaded",
+			name: "Loaded",
+			path: "/tmp/loaded",
+			environments: ["default": ["APP_NAME": "demo"]]
+		)
+		let store = VaultStore(
+			keychainService: KeychainService(testingService: "test-\(UUID().uuidString)", backend: InMemoryKeychainBackend()),
+			biometricService: MockBiometricService(),
+			apiService: MockAPIService(),
+			preferences: defaults
+		)
+		store.projects = [loaded]
+		store.isUnlocked = true
+		store.openProject(id: "proj-loaded")
+		#expect(store.selectedEnvironment == "default")
+
+		let t0 = Date(timeIntervalSince1970: 2_000_500)
+		let missingEnvURL = try #require(URL(string: "lpm-vault://open?vault=proj-loaded&env=nonexistent&key=APP_NAME"))
+		#expect(store.handleIncomingURL(missingEnvURL, now: t0) == true)
+		_ = store.consumePendingDeepLink(hasBlockingUI: false, now: t0.addingTimeInterval(1))
+		#expect(store.selectedProjectId == "proj-loaded")
+		#expect(store.selectedEnvironment == "default")
+	}
 }

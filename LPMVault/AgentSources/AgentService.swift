@@ -1571,31 +1571,50 @@ final class AgentService: @unchecked Sendable {
 
 	private static func isValidInspectVaultId(_ value: String) -> Bool {
 		guard !value.isEmpty,
-			value.count <= 128,
+			value.utf8.count <= 128,
 			value != ".",
-			value != "..",
 			!value.hasPrefix("__"),
+			!value.hasPrefix("~"),
 			!value.contains("..")
 		else { return false }
 		return value.unicodeScalars.allSatisfy { scalar in
-			let v = scalar.value
-			guard v >= 0x20, v != 0x7F, !(v >= 0x80 && v <= 0x9F) else { return false }
+			guard scalar.properties.generalCategory != .control else { return false }
 			return scalar != "/" && scalar != "\\" && scalar != ":"
 		}
 	}
 
 	private static func isValidInspectEnvironmentName(_ value: String) -> Bool {
 		guard !value.isEmpty,
-			value.count <= 64,
+			value.utf8.count <= 64,
 			value != ".",
 			value != "..",
-			!value.hasPrefix("__"),
-			!value.contains("..")
+			value != "__index__"
 		else { return false }
 		return value.utf8.allSatisfy { b in
 			(b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57)
 				|| b == 45 || b == 95 || b == 46
 		}
+	}
+
+	private static func validateProtectionDocument(_ obj: [String: Any], expectedVaultId: String) -> Bool {
+		guard let recordVaultId = obj["vaultId"] as? String,
+			recordVaultId == expectedVaultId,
+			Self.strictJSONUInt64(obj["schemaVersion"]) == 1
+		else {
+			return false
+		}
+		return true
+	}
+
+	private static func validateBindingsDocument(_ parsed: [String: Any], expectedVaultId: String) -> Bool {
+		guard let recordVaultId = parsed["vaultId"] as? String,
+			recordVaultId == expectedVaultId,
+			Self.strictJSONUInt64(parsed["schemaVersion"]) == 1,
+			parsed["bindings"] is [[String: Any]]
+		else {
+			return false
+		}
+		return true
 	}
 
 	private static func isValidInspectEnvVarName(_ value: String) -> Bool {
@@ -1663,7 +1682,9 @@ final class AgentService: @unchecked Sendable {
 		case .failure(let loadErr):
 			if loadErr.code == "mac_locked",
 				let cached = stateLock.withLock({ cachedProjects[cacheKey]?.metadata }),
-				cached.bindingsDocument != nil
+				let cachedBindings = cached.bindingsDocument,
+				Self.validateBindingsDocument(cachedBindings, expectedVaultId: vaultId),
+				cached.protectionDocument.map({ Self.validateProtectionDocument($0, expectedVaultId: vaultId) }) ?? !cached.isProtected
 			{
 				projectMeta = cached
 			} else {
@@ -1677,7 +1698,7 @@ final class AgentService: @unchecked Sendable {
 
 		let envClass = AgentBlobProjector.classifyEnvironment(environment, sensitiveEnvironments: projectMeta.sensitiveEnvironments)
 		let rawBindings = (projectMeta.bindingsDocument?["bindings"] as? [[String: Any]]) ?? []
-		let recordGeneration = Self.jsonUInt64(projectMeta.bindingsDocument?["generation"]) ?? 0
+		let recordGeneration = Self.strictJSONUInt64(projectMeta.bindingsDocument?["generation"]) ?? 0
 
 		var projected: [[String: Any]] = []
 		for binding in rawBindings {
@@ -1692,21 +1713,28 @@ final class AgentService: @unchecked Sendable {
 			projected.append(Self.projectBindingMetadata(binding, fallbackGeneration: recordGeneration))
 		}
 
-		let response: [String: Any] = [
-			"type": "inspect_bindings",
-			"ok": true,
-			"environment": environment,
-			"environmentClass": envClass,
-			"bindings": projected,
-		]
-		if let encoded = try? JSONSerialization.data(withJSONObject: response),
+		func makeResponse(_ list: [[String: Any]]) -> [String: Any] {
+			[
+				"type": "inspect_bindings",
+				"ok": true,
+				"environment": environment,
+				"environmentClass": envClass,
+				"bindings": list,
+			]
+		}
+		var response = makeResponse(projected)
+		while let encoded = try? JSONSerialization.data(withJSONObject: response),
 			encoded.count > Self.maxInspectReplyBytes
 		{
-			return Self.makeErrorResponse(
-				type: "inspect_bindings",
-				code: "session_refused",
-				message: "Binding metadata response exceeds wire size limit."
-			)
+			if projected.isEmpty {
+				return Self.makeErrorResponse(
+					type: "inspect_bindings",
+					code: "session_refused",
+					message: "Binding metadata response exceeds wire size limit."
+				)
+			}
+			projected.removeLast()
+			response = makeResponse(projected)
 		}
 		return response
 	}
@@ -2769,6 +2797,7 @@ final class AgentService: @unchecked Sendable {
 		let projectLabel: String
 		let sensitiveEnvironments: Set<String>
 		let publicKeysByEnvironment: [String: Set<String>]
+		let protectionDocument: [String: Any]?
 		let bindingsDocument: [String: Any]?
 	}
 
@@ -2912,6 +2941,7 @@ final class AgentService: @unchecked Sendable {
 			projectLabel: vaultId,
 			sensitiveEnvironments: [],
 			publicKeysByEnvironment: [:],
+			protectionDocument: nil,
 			bindingsDocument: nil
 		)
 		updateCachedProject(
@@ -3022,21 +3052,19 @@ final class AgentService: @unchecked Sendable {
 		var protGen: UInt64 = 0
 		var sensitive = Set<String>()
 		var publicByEnv: [String: Set<String>] = [:]
+		var protectionDoc: [String: Any]?
 		if let protData {
-			guard let obj = (try? JSONSerialization.jsonObject(with: protData)) as? [String: Any] else {
+			guard let obj = (try? JSONSerialization.jsonObject(with: protData)) as? [String: Any],
+				Self.validateProtectionDocument(obj, expectedVaultId: vaultId)
+			else {
 				return .failure(InspectMetadataLoadError(
 					code: "session_refused",
 					message: "Stored protection metadata is unreadable."
 				))
 			}
-			if let recordVaultId = obj["vaultId"] as? String, recordVaultId != vaultId {
-				return .failure(InspectMetadataLoadError(
-					code: "session_refused",
-					message: "Stored protection metadata belongs to a different project."
-				))
-			}
+			protectionDoc = obj
 			isProtected = true
-			protGen = Self.jsonUInt64(obj["generation"]) ?? 0
+			protGen = Self.strictJSONUInt64(obj["generation"]) ?? 0
 			sensitive = Set((obj["sensitiveEnvironments"] as? [String]) ?? [])
 			if let pubMap = obj["public"] as? [String: [String]] {
 				for (env, keys) in pubMap {
@@ -3062,10 +3090,7 @@ final class AgentService: @unchecked Sendable {
 		var projectLabel = vaultId
 		if let bindingsData {
 			guard let parsed = (try? JSONSerialization.jsonObject(with: bindingsData)) as? [String: Any],
-				let recordVaultId = parsed["vaultId"] as? String,
-				recordVaultId == vaultId,
-				Self.jsonUInt64(parsed["version"]) == 1,
-				parsed["bindings"] is [[String: Any]]
+				Self.validateBindingsDocument(parsed, expectedVaultId: vaultId)
 			else {
 				return .failure(InspectMetadataLoadError(
 					code: "session_refused",
@@ -3073,7 +3098,7 @@ final class AgentService: @unchecked Sendable {
 				))
 			}
 			bindingsDoc = parsed
-			bindingsGen = Self.jsonUInt64(parsed["generation"]) ?? 1
+			bindingsGen = Self.strictJSONUInt64(parsed["generation"]) ?? 1
 			if let label = parsed["projectLabel"] as? String, !label.isEmpty {
 				projectLabel = label
 			}
@@ -3088,6 +3113,7 @@ final class AgentService: @unchecked Sendable {
 			projectLabel: projectLabel,
 			sensitiveEnvironments: sensitive,
 			publicKeysByEnvironment: publicByEnv,
+			protectionDocument: protectionDoc,
 			bindingsDocument: bindingsDoc
 		))
 	}
@@ -3115,6 +3141,7 @@ final class AgentService: @unchecked Sendable {
 		var protGen: UInt64 = 0
 		var sensitive = Set<String>()
 		var publicByEnv: [String: Set<String>] = [:]
+		var protectionDoc: [String: Any]?
 		if let data = protRead?.data.copiedData(),
 			let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
 		{
@@ -3125,6 +3152,9 @@ final class AgentService: @unchecked Sendable {
 				for (env, keys) in pubMap {
 					publicByEnv[env] = Set(keys)
 				}
+			}
+			if Self.validateProtectionDocument(obj, expectedVaultId: vaultId) {
+				protectionDoc = obj
 			}
 		}
 
@@ -3138,10 +3168,11 @@ final class AgentService: @unchecked Sendable {
 			authContext: nil,
 			nonInteractive: true
 		),
-			let parsed = try? JSONSerialization.jsonObject(with: bindingsRead.data.copiedData()) as? [String: Any]
+			let parsed = try? JSONSerialization.jsonObject(with: bindingsRead.data.copiedData()) as? [String: Any],
+			Self.validateBindingsDocument(parsed, expectedVaultId: vaultId)
 		{
 			bindingsDoc = parsed
-			bindingsGen = Self.jsonUInt64(parsed["generation"]) ?? 1
+			bindingsGen = Self.strictJSONUInt64(parsed["generation"]) ?? 1
 			if let label = parsed["projectLabel"] as? String, !label.isEmpty {
 				projectLabel = label
 			}
@@ -3156,15 +3187,34 @@ final class AgentService: @unchecked Sendable {
 			projectLabel: projectLabel,
 			sensitiveEnvironments: sensitive,
 			publicKeysByEnvironment: publicByEnv,
+			protectionDocument: protectionDoc,
 			bindingsDocument: bindingsDoc
 		)
 	}
 
-	private static func jsonUInt64(_ raw: Any?) -> UInt64? {
+	private static func strictJSONUInt64(_ raw: Any?) -> UInt64? {
+		guard let raw else { return nil }
+		// Check NSNumber + CFBoolean BEFORE `is Bool`/`as? Int` because Foundation
+		// bridges `NSNumber(1)` to `Bool` and `NSNumber(true)` to `Int`.
+		if let n = raw as? NSNumber {
+			if CFGetTypeID(n) == CFBooleanGetTypeID() { return nil }
+			switch Character(UnicodeScalar(UInt8(bitPattern: n.objCType.pointee))) {
+			case "c", "i", "s", "l", "q":
+				let signed = n.int64Value
+				return signed >= 0 ? UInt64(signed) : nil
+			case "C", "I", "S", "L", "Q":
+				return n.uint64Value
+			default:
+				return nil
+			}
+		}
 		if let u = raw as? UInt64 { return u }
 		if let i = raw as? Int, i >= 0 { return UInt64(i) }
-		if let n = raw as? NSNumber { return n.uint64Value }
 		return nil
+	}
+
+	private static func jsonUInt64(_ raw: Any?) -> UInt64? {
+		strictJSONUInt64(raw)
 	}
 
 	private func validateBatchWithCore(

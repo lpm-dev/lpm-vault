@@ -107,7 +107,8 @@ enum VaultSchemaWriteGate {
 		effectiveSchema: Data?,
 		beforeEnvironments: [String: [String: String]],
 		editsByEnvironment: [String: [RustSchemaEngine.WriteEdit]],
-		brokeredKeys: [String: Set<String>]
+		brokeredKeys: [String: Set<String>],
+		cancellable: Bool = false
 	) -> Verdict {
 		var allBlocking: [RustSchemaEngine.WritePreviewProblem] = []
 		var allShadowed: [String] = []
@@ -115,6 +116,9 @@ enum VaultSchemaWriteGate {
 
 		let defaultBrokered = brokeredKeys["default"] ?? []
 		for environment in editsByEnvironment.keys.sorted() {
+			if cancellable && Task.isCancelled {
+				return .allowed(fallbackDroppedByEnv: [:])
+			}
 			let edits = editsByEnvironment[environment] ?? []
 			if edits.isEmpty { continue }
 			let envBrokered = brokeredKeys[environment] ?? []

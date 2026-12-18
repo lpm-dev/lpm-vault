@@ -167,7 +167,19 @@ struct MultiEnvImportReview: Identifiable, Sendable {
 		var totalBlocked = 0
 
 		for env in environments {
-			if Task.isCancelled { break }
+			if Task.isCancelled {
+				return ValidationSummary(
+					perEnvironment: perEnvSummary,
+					preflightError: nil,
+					totalOutcome: EnvFileImportReview.Outcome(
+						added: totalAdded,
+						replaced: totalReplaced,
+						kept: totalKept,
+						skipped: totalSkipped,
+						blocked: totalBlocked
+					)
+				)
+			}
 			guard let review = perEnvironment[env] else { continue }
 			let replacing = replacingByEnv[env] ?? []
 			let skipping = skippingByEnv[env] ?? []
@@ -178,6 +190,19 @@ struct MultiEnvImportReview: Identifiable, Sendable {
 			totalKept += outcome.kept
 			totalSkipped += outcome.skipped
 			totalBlocked += outcome.blocked
+		}
+		if Task.isCancelled {
+			return ValidationSummary(
+				perEnvironment: perEnvSummary,
+				preflightError: nil,
+				totalOutcome: EnvFileImportReview.Outcome(
+					added: totalAdded,
+					replaced: totalReplaced,
+					kept: totalKept,
+					skipped: totalSkipped,
+					blocked: totalBlocked
+				)
+			)
 		}
 
 		let merged = mergedEnvironments(replacingByEnv: replacingByEnv, skippingByEnv: skippingByEnv)

@@ -1752,11 +1752,12 @@ struct AgentCoreAndSecurityTests {
 		let brokerService = AgentKeychainGroup.brokerService(credentialScope: nil)
 		let bindingsAccount = AgentKeychainGroup.bindingsAccount(vaultId: vaultId)
 
-		// Canonical persisted JSON shape matching Rust `BindingRecord` / Swift `ProjectBindingsRecord`.
+		// Canonical persisted JSON shape matching Rust `ProjectBindingsRecord` / Swift `ProjectBindingsRecord`.
 		let bindingsDoc: [String: Any] = [
-			"version": 1,
+			"schemaVersion": 1,
 			"vaultId": vaultId,
 			"generation": 4,
+			"projectLabel": "cf-demo",
 			"bindings": [
 				[
 					"id": "bind_cf_1",
@@ -1908,8 +1909,8 @@ struct AgentCoreAndSecurityTests {
 			#expect((pgResp["bindings"] as? [[String: Any]])?.count == 1, "Expected match for \(companionKey)")
 		}
 
-		// Uppercase and leading-underscore environment names (e.g. QA, _preview) are valid per Rust contract.
-		for validEnv in ["QA", "_preview"] {
+		// Uppercase and leading-underscore environment names (e.g. QA, _preview, __qa) are valid per Rust contract.
+		for validEnv in ["QA", "_preview", "__qa"] {
 			let envResp = service.handleInspectBindings([
 				"type": "inspect_bindings",
 				"home": ["homeDigest": homeDigest],
@@ -1919,32 +1920,58 @@ struct AgentCoreAndSecurityTests {
 			#expect(envResp["ok"] as? Bool == true, "Expected \(validEnv) to be accepted")
 		}
 
-		// Reserved `__` prefix and `.` vault/env names are rejected.
-		let reservedVault = service.handleInspectBindings([
+		// Reserved `__` vaultId, leading `~`, >128 UTF-8 byte vaultId, and `__index__` env are rejected.
+		for badVaultId in ["__reserved", "~proj", String(repeating: "é", count: 65)] {
+			let reservedVault = service.handleInspectBindings([
+				"type": "inspect_bindings",
+				"home": ["homeDigest": homeDigest],
+				"vaultId": badVaultId,
+				"environment": "live",
+			])
+			#expect(reservedVault["ok"] as? Bool == false, "Expected vaultId \(badVaultId.prefix(12)) rejected")
+		}
+		let reservedEnv = service.handleInspectBindings([
 			"type": "inspect_bindings",
 			"home": ["homeDigest": homeDigest],
-			"vaultId": "__reserved",
-			"environment": "live",
+			"vaultId": vaultId,
+			"environment": "__index__",
 		])
-		#expect(reservedVault["ok"] as? Bool == false)
+		#expect(reservedEnv["ok"] as? Bool == false)
 
-		// Malformed stored bindings record (wrong vaultId or non-array bindings) fails closed with a valid wire error code.
-		let badVaultDoc = try JSONSerialization.data(withJSONObject: [
-			"version": 1,
-			"vaultId": "different-vault",
-			"generation": 1,
-			"bindings": [],
-		])
-		fakeKeychain.put(group: AgentKeychainGroup.broker, service: brokerService, account: bindingsAccount, data: badVaultDoc)
-		let badRecordResp = service.handleInspectBindings([
+		// Malformed stored bindings records (wrong vaultId, legacy `version` without `schemaVersion`,
+		// boolean/fractional `schemaVersion`, or foreign cached record during lock) fail closed with `session_refused`.
+		let malformedBindingDocs: [[String: Any]] = [
+			["schemaVersion": 1, "vaultId": "different-vault", "generation": 1, "projectLabel": "other", "bindings": []],
+			["version": 1, "vaultId": vaultId, "generation": 1, "bindings": []],
+			["schemaVersion": true, "vaultId": vaultId, "generation": 1, "bindings": []],
+			["schemaVersion": 1.7, "vaultId": vaultId, "generation": 1, "bindings": []],
+		]
+		for badDoc in malformedBindingDocs {
+			let badData = try JSONSerialization.data(withJSONObject: badDoc)
+			fakeKeychain.put(group: AgentKeychainGroup.broker, service: brokerService, account: bindingsAccount, data: badData)
+			let badRecordResp = service.handleInspectBindings([
+				"type": "inspect_bindings",
+				"home": ["homeDigest": homeDigest],
+				"vaultId": vaultId,
+				"environment": "live",
+			])
+			#expect(badRecordResp["ok"] as? Bool == false)
+			#expect((badRecordResp["error"] as? [String: Any])?["code"] as? String == "session_refused")
+		}
+		// Malformed protection record (null vaultId or wrong schemaVersion) also fails closed.
+		let protAccount = AgentKeychainGroup.protectionAccount(vaultId: vaultId)
+		let badProt = try JSONSerialization.data(withJSONObject: ["schemaVersion": 99, "vaultId": NSNull()])
+		fakeKeychain.put(group: AgentKeychainGroup.broker, service: brokerService, account: bindingsAccount, data: encoded)
+		fakeKeychain.put(group: AgentKeychainGroup.broker, service: brokerService, account: protAccount, data: badProt)
+		let badProtResp = service.handleInspectBindings([
 			"type": "inspect_bindings",
 			"home": ["homeDigest": homeDigest],
 			"vaultId": vaultId,
 			"environment": "live",
 		])
-		#expect(badRecordResp["ok"] as? Bool == false)
-		#expect((badRecordResp["error"] as? [String: Any])?["code"] as? String == "session_refused")
-		fakeKeychain.put(group: AgentKeychainGroup.broker, service: brokerService, account: bindingsAccount, data: encoded)
+		#expect(badProtResp["ok"] as? Bool == false)
+		#expect((badProtResp["error"] as? [String: Any])?["code"] as? String == "session_refused")
+		_ = try fakeKeychain.deleteItem(group: AgentKeychainGroup.broker, service: brokerService, account: protAccount, authContext: nil)
 
 		// Malformed requests (non-hex digest, mismatched credentialScope, non-string key, bad env) are rejected.
 		let badDigest = service.handleInspectBindings([
@@ -1982,5 +2009,49 @@ struct AgentCoreAndSecurityTests {
 		])
 		#expect(lockedResp["ok"] as? Bool == false)
 		#expect((lockedResp["error"] as? [String: Any])?["code"] as? String == "mac_locked")
+
+		// Locked-cache fallback MUST NOT serve a foreign bindings document even if warmed earlier.
+		fakeKeychain.failReadsWith = nil
+		let foreignDoc = try JSONSerialization.data(withJSONObject: [
+			"schemaVersion": 1,
+			"vaultId": "foreign-vault",
+			"generation": 1,
+			"projectLabel": "foreign",
+			"bindings": [
+				[
+					"id": "bind_foreign",
+					"generation": 1,
+					"environment": "live",
+					"key": "FOREIGN_TOKEN",
+					"label": "api.foreign.com",
+					"hiddenForm": "lpm_••••",
+					"placeholderShape": "alnum32",
+					"state": ["status": "active"],
+					"spec": [
+						"kind": "http",
+						"hosts": ["api.foreign.com"],
+						"placements": [["kind": "authorization-bearer"]],
+						"pathPolicy": ["mode": "deny-list", "denied": []],
+						"isAdminClass": false,
+					],
+				]
+			],
+		])
+		fakeKeychain.put(group: AgentKeychainGroup.broker, service: brokerService, account: bindingsAccount, data: foreignDoc)
+		_ = service.handleInspectBindings([
+			"type": "inspect_bindings",
+			"home": ["homeDigest": homeDigest],
+			"vaultId": vaultId,
+			"environment": "live",
+		])
+		fakeKeychain.failReadsWith = .macLocked
+		let lockedForeignResp = service.handleInspectBindings([
+			"type": "inspect_bindings",
+			"home": ["homeDigest": homeDigest],
+			"vaultId": vaultId,
+			"environment": "live",
+		])
+		#expect(lockedForeignResp["ok"] as? Bool == false)
+		#expect((lockedForeignResp["error"] as? [String: Any])?["code"] as? String == "mac_locked")
 	}
 }

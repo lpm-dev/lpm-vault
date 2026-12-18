@@ -1300,7 +1300,7 @@ private struct VaultKeyEditor: View {
 
 	private func writeGateInput(_ draft: VaultKeyDraft?, descriptions: ProjectKeyDescriptions?) -> GateInput? {
 		guard let draft, draft.unsavedChangeCount > 0 else { return nil }
-		let hasValueOrNameChanges = draft.isRenamed || draft.values.values.contains { $0.draft != $0.baseline }
+		let hasValueOrNameChanges = draft.isRenamed || !draft.additions.isEmpty || draft.values.values.contains(where: \.isDirty)
 		guard hasValueOrNameChanges else { return nil }
 		var brokeredByEnv: [String: Set<String>] = [:]
 		for env in project.environments.keys {
@@ -1376,7 +1376,8 @@ private struct VaultKeyEditor: View {
 				effectiveSchema: effectiveSchema,
 				beforeEnvironments: beforeEnvs,
 				editsByEnvironment: editsByEnv,
-				brokeredKeys: brokeredByEnv
+				brokeredKeys: brokeredByEnv,
+				cancellable: true
 			)
 		}
 		guard !Task.isCancelled else { return }

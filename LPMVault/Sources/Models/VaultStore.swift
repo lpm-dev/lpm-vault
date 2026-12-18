@@ -1522,8 +1522,11 @@ final class VaultStore {
     let session = vaultSessionGeneration
     let generation = (personalOverrideLoadGenerations[projectId] ?? 0) &+ 1
     personalOverrideLoadGenerations[projectId] = generation
-    if personalOverridePresenceByProject[projectId] == nil {
+    switch personalOverridePresenceByProject[projectId] {
+    case .unavailable?, nil:
       personalOverridePresenceByProject[projectId] = .loading
+    case .loaded?, .loading?:
+      break
     }
     switch await persistence.personalOverridePresence(vaultId: projectId) {
     case .success(let presence):
@@ -1954,10 +1957,10 @@ final class VaultStore {
     openProject(id: projectId, isUserInitiated: isUserInitiated)
     guard let selectedProject, selectedProject.id == projectId else { return }
     if selectedProject.hasLoadedEnvironments || selectedProject.environmentNames.contains(environment) {
-      if isUserInitiated {
-        selectEnvironment(environment)
-      } else {
+      if selectedProject.environmentNames.contains(environment) {
+        if selectedEnvironment != environment { cancelExports() }
         selectedEnvironment = environment
+        if isUserInitiated { resetAutoLock() }
       }
     } else {
       requestedEnvironment = (projectId, environment)
@@ -1985,12 +1988,13 @@ final class VaultStore {
     } else {
       account = .personal
     }
-    if isUserInitiated, selectedAccount != account || selectedProjectId != projectId { cancelExports() }
+    if selectedAccount != account || selectedProjectId != projectId { cancelExports() }
     if selectedAccount != account {
       selectedProjectId = nil
       selectedAccount = account
     }
     if selectedProjectId != projectId {
+      personalOverrideLoadGenerations[projectId] = (personalOverrideLoadGenerations[projectId] ?? 0) &+ 1
       personalOverridePresenceByProject.removeValue(forKey: projectId)
     }
     accountPage = nil
@@ -2682,6 +2686,11 @@ final class VaultStore {
         selectedProjectLoadFailure = .companion(refusal)
       }
       reloadKeyDescriptions()
+      if let projectID {
+        Task { @MainActor [weak self] in
+          await self?.refreshPersonalOverridePresence(for: projectID)
+        }
+      }
       return
     }
     failLocalStateRefresh(.unavailable)
@@ -4029,6 +4038,11 @@ final class VaultStore {
   ) async -> Result<EnvironmentChangeReceipt, EnvFileImportError> {
     let target = LocalEnvImportTarget(projectId: review.projectId, environment: review.environment)
     guard isUnlocked else { return .failure(.vaultLocked) }
+    if let project = projects.first(where: { $0.id == review.projectId }),
+      projectFolder(for: project) != review.schemaFolder
+    {
+      return .failure(.schemaChanged)
+    }
     guard !review.createsEnvironment, review.sessionGeneration == vaultSessionGeneration,
       localEnvReviewIDs[target] == review.id,
       replacingKeys.isSubset(of: review.changedKeys),
@@ -4877,6 +4891,7 @@ final class VaultStore {
         ProjectCLILink.rememberFolder(folder, vaultId: vaultId, defaults: preferences)
       }
       projectFolderRevision &+= 1
+      cancelLocalEnvImports(projectId: vaultId)
       followProjectIcons()
     }
     if selectedProjectId == vaultId { reloadKeyDescriptions() }
@@ -7557,8 +7572,9 @@ final class VaultStore {
 
   private func invalidateProjectLoad() {
     invalidateLocalStateRefresh()
-    personalOverridePresenceByProject.removeAll()
-    personalOverrideLoadGenerations.removeAll()
+    for key in personalOverrideLoadGenerations.keys {
+      personalOverrideLoadGenerations[key] = (personalOverrideLoadGenerations[key] ?? 0) &+ 1
+    }
     projectLoadGeneration &+= 1
     projectLoadTask?.cancel()
     projectLoadTask = nil

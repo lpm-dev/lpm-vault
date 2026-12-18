@@ -294,7 +294,77 @@ enum RustSchemaEngine {
 		if environment != "default" {
 			relevantEnvs.append("default")
 		}
+		let sortedEnvs: [(String, [(key: String, value: String)])] = relevantEnvs.sorted().compactMap { envName in
+			guard let values = environments[envName] else { return nil }
+			return (envName, values.sorted(by: { $0.key < $1.key }))
+		}
+		let sortedBrokered = (brokeredKeys[environment] ?? []).sorted()
+		let sortedDefaultBrokered = (brokeredKeys["default"] ?? []).sorted()
+
+		func jsonStringByteLength(_ value: String) -> Int {
+			var length = 2
+			for byte in value.utf8 {
+				switch byte {
+				case 0x22, 0x5C, 0x08, 0x0C, 0x0A, 0x0D, 0x09:
+					length += 2
+				case 0x00...0x1F:
+					length += 6
+				default:
+					length += 1
+				}
+			}
+			return length
+		}
+
+		// Compute the exact serialized UTF-8 byte size first so `requestData`
+		// is allocated once with zero reallocations that could leave unzeroed
+		// secret slabs on the heap, and oversized inputs fail before copying.
+		var totalBytes = 15 // {"environment":
+			+ jsonStringByteLength(environment)
+			+ 17 // ,"environments":{
+		for (envIdx, (envName, pairs)) in sortedEnvs.enumerated() {
+			if envIdx > 0 { totalBytes += 1 }
+			totalBytes += jsonStringByteLength(envName) + 2 // :{
+			for (pairIdx, pair) in pairs.enumerated() {
+				if pairIdx > 0 { totalBytes += 1 }
+				totalBytes += jsonStringByteLength(pair.key) + 1 + jsonStringByteLength(pair.value)
+				if totalBytes > inputLimit { return nil }
+			}
+			totalBytes += 1 // }
+		}
+		totalBytes += 11 // },"edits":[
+		for (editIdx, edit) in edits.enumerated() {
+			if editIdx > 0 { totalBytes += 1 }
+			totalBytes += 7 + jsonStringByteLength(edit.key) // {"key":
+			if let value = edit.value {
+				totalBytes += 21 + jsonStringByteLength(value) // ,"op":"set","value":
+			} else {
+				totalBytes += 15 // ,"op":"remove"
+			}
+			totalBytes += 1 // }
+			if totalBytes > inputLimit { return nil }
+		}
+		totalBytes += 18 // ],"brokeredKeys":[
+		for (idx, k) in sortedBrokered.enumerated() {
+			if idx > 0 { totalBytes += 1 }
+			totalBytes += jsonStringByteLength(k)
+			if totalBytes > inputLimit { return nil }
+		}
+		totalBytes += 25 // ],"defaultBrokeredKeys":[
+		for (idx, k) in sortedDefaultBrokered.enumerated() {
+			if idx > 0 { totalBytes += 1 }
+			totalBytes += jsonStringByteLength(k)
+			if totalBytes > inputLimit { return nil }
+		}
+		totalBytes += 10 + jsonStringByteLength(stage) // ],"stage":
+		if let service {
+			totalBytes += 11 + jsonStringByteLength(service) // ,"service":
+		}
+		totalBytes += 1 // }
+		guard totalBytes <= inputLimit else { return nil }
+
 		var requestData = Data()
+		requestData.reserveCapacity(totalBytes)
 		defer {
 			if !requestData.isEmpty {
 				requestData.resetBytes(in: 0..<requestData.count)
@@ -324,34 +394,24 @@ enum RustSchemaEngine {
 			requestData.append(0x22)
 		}
 
-		// Encode directly into a single wipeable UTF-8 buffer without building
-		// an intermediate unwiped String copy of project secrets.
 		appendBytes("{\"environment\":")
 		appendJSONString(environment)
 		appendBytes(",\"environments\":{")
-		var firstEnv = true
-		for envName in relevantEnvs.sorted() {
-			guard let values = environments[envName] else { continue }
-			if !firstEnv { requestData.append(0x2C) }
-			firstEnv = false
+		for (envIdx, (envName, pairs)) in sortedEnvs.enumerated() {
+			if envIdx > 0 { requestData.append(0x2C) }
 			appendJSONString(envName)
 			appendBytes(":{")
-			var firstPair = true
-			for (k, v) in values.sorted(by: { $0.key < $1.key }) {
-				if !firstPair { requestData.append(0x2C) }
-				firstPair = false
-				appendJSONString(k)
+			for (pairIdx, pair) in pairs.enumerated() {
+				if pairIdx > 0 { requestData.append(0x2C) }
+				appendJSONString(pair.key)
 				requestData.append(0x3A)
-				appendJSONString(v)
-				if requestData.count > inputLimit { return nil }
+				appendJSONString(pair.value)
 			}
 			requestData.append(0x7D)
 		}
 		appendBytes("},\"edits\":[")
-		var firstEdit = true
-		for edit in edits {
-			if !firstEdit { requestData.append(0x2C) }
-			firstEdit = false
+		for (editIdx, edit) in edits.enumerated() {
+			if editIdx > 0 { requestData.append(0x2C) }
 			appendBytes("{\"key\":")
 			appendJSONString(edit.key)
 			if let value = edit.value {
@@ -361,15 +421,14 @@ enum RustSchemaEngine {
 				appendBytes(",\"op\":\"remove\"")
 			}
 			requestData.append(0x7D)
-			if requestData.count > inputLimit { return nil }
 		}
 		appendBytes("],\"brokeredKeys\":[")
-		for (idx, k) in (brokeredKeys[environment] ?? []).sorted().enumerated() {
+		for (idx, k) in sortedBrokered.enumerated() {
 			if idx > 0 { requestData.append(0x2C) }
 			appendJSONString(k)
 		}
 		appendBytes("],\"defaultBrokeredKeys\":[")
-		for (idx, k) in (brokeredKeys["default"] ?? []).sorted().enumerated() {
+		for (idx, k) in sortedDefaultBrokered.enumerated() {
 			if idx > 0 { requestData.append(0x2C) }
 			appendJSONString(k)
 		}
