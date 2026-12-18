@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 
 /// Target for opening the "Send through LPM" conversion or binding-edit sheet.
@@ -11,8 +12,7 @@ struct BrokerConversionTarget: Identifiable, Equatable {
 	var id: String { "\(projectId)/\(environment)/\(key)/\(existingBindingId ?? "new")" }
 }
 
-/// Sheet for converting a database URL or API key to a Level-3 brokered
-/// credential ("Send through LPM") or editing/removing an existing binding.
+/// Task-first sheet for setting up or editing a Level-3 brokered credential ("Send through LPM").
 struct BrokerConversionSheet: View {
 	enum ConversionKind: String, CaseIterable, Identifiable {
 		case database = "Database"
@@ -29,30 +29,6 @@ struct BrokerConversionSheet: View {
 		var id: String { rawValue }
 	}
 
-	@Bindable var store: VaultStore
-	let project: VaultProject
-	let target: BrokerConversionTarget
-
-	@Environment(\.dismiss) private var dismiss
-
-	@State private var kind: ConversionKind = .apiKey
-	// Database state
-	@State private var parsedPG: ParsedPostgresCredential?
-	@State private var pgParseError: String?
-	@State private var confirmedHost: String = ""
-	@State private var trustPreset: String = "system"
-	@State private var customCaPem: String = ""
-	@State private var aliasMatches: [PostgresCredentialAliasMatch] = []
-	// API key state
-	@State private var selectedPresetId: String = "custom"
-	@State private var detectedPreset: ApiKeyProviderPreset?
-	@State private var allowInProcessOverride = false
-	@State private var stickyAdminClass = false
-	@State private var hostsText: String = ""
-	@State private var placementChoice: PlacementChoice = .bearer
-	@State private var headerName: String = "x-api-key"
-	@State private var basicUsername: String = ""
-	@State private var queryParam: String = "apikey"
 	enum HttpMethodScope: Hashable, Identifiable, Equatable {
 		case allMethods
 		case getOnly
@@ -105,6 +81,45 @@ struct BrokerConversionSheet: View {
 
 	nonisolated static let defaultCustomPlaceholderPrefix = "lpm_"
 
+	@Bindable var store: VaultStore
+	let project: VaultProject
+	let target: BrokerConversionTarget
+	var agentRegistration: AgentRegistrationService = .shared
+
+	@Environment(\.dismiss) private var dismiss
+
+	// Task-first provider & action selection
+	@State private var selectedProviderId: String = BrokerTaskCatalog.customProviderId
+	@State private var selectedActionId: String = BrokerTaskCatalog.customActionId
+	@State private var repoSuggestion: BrokerConversionSuggestion?
+	@State private var showAdvanced = false
+
+	// Optional direct credential input when setting up a missing key
+	@State private var enteredSecretValue: String = ""
+
+	// Cloudflare task input
+	@State private var cloudflareZoneId: String = ""
+	@State private var cloudflareZonePrefill: CloudflareZonePrefill = .absent
+	@State private var lastGeneratedCloudflarePath: String = ""
+
+	// Database state
+	@State private var parsedPG: ParsedPostgresCredential?
+	@State private var pgParseError: String?
+	@State private var confirmedHost: String = ""
+	@State private var allowSuperuserRoleOverride = false
+	@State private var trustPreset: String = "system"
+	@State private var customCaPem: String = ""
+	@State private var aliasMatches: [PostgresCredentialAliasMatch] = []
+
+	// API key technical settings
+	@State private var detectedPreset: ApiKeyProviderPreset?
+	@State private var allowInProcessOverride = false
+	@State private var stickyAdminClass = false
+	@State private var hostsText: String = ""
+	@State private var placementChoice: PlacementChoice = .bearer
+	@State private var headerName: String = "x-api-key"
+	@State private var basicUsername: String = ""
+	@State private var queryParam: String = "apikey"
 	@State private var pathPrefix: String = ""
 	@State private var httpMethodScope: HttpMethodScope = .allMethods
 	@State private var pathExactMatch: Bool = false
@@ -113,12 +128,20 @@ struct BrokerConversionSheet: View {
 	@State private var previousAppliedPresetId: String?
 	@State private var previousAppliedHostsText: String?
 	@State private var previousAppliedPathPrefix: String?
+
+	// Background helper inline enablement
+	@State private var helperStatus: AgentRegistrationStatus?
+	@State private var isEnablingHelper = false
+	@State private var helperError: String?
+	@State private var helperJustEnabled = false
+
 	// Disk cleanup preview
 	@State private var diskMatches: [EnvFileCleanupMatch] = []
 	@State private var selectedDiskMatchIds: Set<String> = []
 	@State private var cleanDiskCopies = true
 	@State private var undoSnapshot: EnvFileCleanupSnapshot?
 	@State private var initializedTargetId: String?
+
 	// Submission & confirmations
 	@State private var isSubmitting = false
 	@State private var isUndoing = false
@@ -133,12 +156,35 @@ struct BrokerConversionSheet: View {
 		return store.binding(for: target.key, in: target.environment, projectId: project.id)
 	}
 
+	private var activeProvider: BrokerTaskProvider {
+		BrokerTaskCatalog.provider(for: selectedProviderId)
+			?? BrokerTaskCatalog.provider(for: BrokerTaskCatalog.customProviderId)!
+	}
+
+	private var activeAction: BrokerTaskAction {
+		BrokerTaskCatalog.action(id: selectedActionId, forProviderId: activeProvider.id)
+	}
+
+	private var kind: ConversionKind {
+		if case .postgresql = activeProvider.kind { return .database }
+		return .apiKey
+	}
+
+	private var isCustomProvider: Bool {
+		activeProvider.kind == .customHttp
+	}
+
+	private var activePreset: ApiKeyProviderPreset? {
+		guard case .http(let presetId) = activeProvider.kind else { return nil }
+		return ApiKeyProviderCatalog.presets.first { $0.id == presetId }
+	}
+
 	private var currentRawValue: String {
 		project.value(for: target.key, in: target.environment) ?? ""
 	}
 
-	private var activePreset: ApiKeyProviderPreset? {
-		ApiKeyProviderCatalog.presets.first { $0.id == selectedPresetId }
+	private var effectiveRawValue: String {
+		currentRawValue.isEmpty ? enteredSecretValue : currentRawValue
 	}
 
 	private var effectiveIsAdminClass: Bool {
@@ -164,6 +210,10 @@ struct BrokerConversionSheet: View {
 
 	private var isUnsupportedInBroker: Bool {
 		Self.isUnsupportedPreset(activePreset: activePreset, detectedPreset: detectedPreset)
+	}
+
+	private var helperBlocksSubmission: Bool {
+		helperStatus == .notRegistered || helperStatus == .requiresApproval
 	}
 
 	private var trustEdited: Bool {
@@ -192,7 +242,45 @@ struct BrokerConversionSheet: View {
 	}
 
 	private var scanTriggerId: String {
-		"\(target.id)|\(kind.rawValue)|\(selectedPresetId)"
+		"\(target.id)|\(selectedProviderId)|\(selectedActionId)"
+	}
+
+	private var effectivePlacementLabel: String {
+		if !placementEdited, let existing = existingBinding, case .http(let http) = existing.spec, !http.placements.isEmpty {
+			return Self.describePlacements(http.placements)
+		}
+		if !placementEdited, activeAction.isCloudflareDnsRead {
+			return "Authorization: Bearer"
+		}
+		if !placementEdited, let preset = activePreset, !preset.defaultPlacements.isEmpty {
+			return Self.describePlacements(preset.defaultPlacements)
+		}
+		switch placementChoice {
+		case .bearer: return "Authorization: Bearer"
+		case .header:
+			let name = headerName.trimmingCharacters(in: .whitespaces).lowercased()
+			return name.isEmpty ? "Header" : "Header: \(name)"
+		case .basicUsername: return "HTTP Basic (username)"
+		case .basicPassword: return "HTTP Basic (password)"
+		case .query:
+			let name = queryParam.trimmingCharacters(in: .whitespaces)
+			return name.isEmpty ? "Query parameter" : "Query: \(name)"
+		}
+	}
+
+	private static func describePlacements(_ placements: [ProjectBindingsRecord.HttpPlacement]) -> String {
+		placements.map { placement in
+			switch placement {
+			case .authorizationBearer: "Authorization: Bearer"
+			case .rawAuthorization: "Authorization"
+			case .authorizationScheme(let scheme): "Authorization: \(scheme)"
+			case .basicUsername: "HTTP Basic (username)"
+			case .basicPassword: "HTTP Basic (password)"
+			case .header(let name): "Header: \(name)"
+			case .queryParam(let name, _): "Query: \(name)"
+			case .websocketJsonField: "WebSocket JSON field"
+			}
+		}.joined(separator: ", ")
 	}
 
 	var body: some View {
@@ -201,26 +289,32 @@ struct BrokerConversionSheet: View {
 			VaultHairline()
 
 			ScrollView {
-				VStack(alignment: .leading, spacing: 16) {
+				VStack(alignment: .leading, spacing: 14) {
 					explanationBanner
+
+					if helperBlocksSubmission || helperJustEnabled {
+						helperStatusSection
+					}
 
 					if let existing = existingBinding {
 						existingBindingStatus(existing)
 					} else {
-						Picker("Credential type", selection: $kind) {
-							ForEach(ConversionKind.allCases) { option in
-								Text(option.rawValue).tag(option)
-							}
-						}
-						.pickerStyle(.segmented)
-						.labelsHidden()
+						providerAndTaskSection
 					}
 
 					switch kind {
 					case .database:
-						databaseSection
+						databaseSetupSection
 					case .apiKey:
-						apiKeySection
+						httpSetupSection
+					}
+
+					if let summary = currentReviewSummary {
+						reviewSummaryCard(summary)
+					}
+
+					if !isCustomProvider {
+						advancedDisclosureSection
 					}
 
 					if existingBinding == nil, !diskMatches.isEmpty {
@@ -263,8 +357,16 @@ struct BrokerConversionSheet: View {
 				}
 			}
 		}
-		.frame(width: 580, height: 610)
+		.frame(width: 600, height: 640)
 		.background(VaultPalette.content)
+		.task {
+			await refreshHelperStatus()
+		}
+		.onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+			if helperBlocksSubmission {
+				Task { await refreshHelperStatus(markEnabledOnTransition: true) }
+			}
+		}
 		.task(id: scanTriggerId) {
 			if initializedTargetId != target.id {
 				let previousTrigger = scanTriggerId
@@ -275,6 +377,9 @@ struct BrokerConversionSheet: View {
 				}
 			}
 			await scanDiskMatches()
+		}
+		.onDisappear {
+			enteredSecretValue = ""
 		}
 		.vaultConfirmation(isPresented: $confirmsRemoval) {
 			VaultConfirmation(
@@ -313,7 +418,7 @@ struct BrokerConversionSheet: View {
 	}
 
 	private var explanationBanner: some View {
-		Text("Hide this password from AI agents. Your app and your agents get a stand-in that only works through LPM on this Mac. There’s nothing to retype, and from now on nothing to rotate. If an agent or a tool has already seen this password, only changing it fixes that.")
+		Text("Your app receives a stand-in. LPM uses the credential for requests allowed by this binding. If an agent or tool has already seen this credential, rotate it at the provider.")
 			.font(.system(size: 12))
 			.foregroundStyle(VaultPalette.textSecondary)
 			.fixedSize(horizontal: false, vertical: true)
@@ -321,6 +426,118 @@ struct BrokerConversionSheet: View {
 			.frame(maxWidth: .infinity, alignment: .leading)
 			.background(RoundedRectangle(cornerRadius: 8).fill(VaultPalette.card))
 			.overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(VaultPalette.border, lineWidth: 1))
+	}
+
+	// MARK: - Inline Background Helper
+
+	@ViewBuilder
+	private var helperStatusSection: some View {
+		if helperStatus == .notRegistered {
+			VStack(alignment: .leading, spacing: 8) {
+				HStack(spacing: 8) {
+					Image(systemName: "bolt.shield")
+						.foregroundStyle(VaultPalette.orangeTintText)
+					Text("Background helper required")
+						.font(.system(size: 12.5, weight: .semibold))
+						.foregroundStyle(VaultPalette.textPrimary)
+					Spacer()
+					VaultBarButton(
+						title: isEnablingHelper ? "Enabling…" : "Enable Helper",
+						filled: true,
+						disabled: isEnablingHelper,
+						height: 26
+					) {
+						enableHelperInline()
+					}
+					.accessibilityIdentifier("broker-enable-helper")
+				}
+				Text("Enable the LPM Vault background helper so LPM can broker requests for this binding. Your choices below stay ready while it turns on.")
+					.font(.system(size: 11.5))
+					.foregroundStyle(VaultPalette.textSecondary)
+					.fixedSize(horizontal: false, vertical: true)
+				if let helperError {
+					Text(helperError)
+						.font(.system(size: 11))
+						.foregroundStyle(VaultPalette.redText)
+						.fixedSize(horizontal: false, vertical: true)
+				}
+			}
+			.padding(12)
+			.background(RoundedRectangle(cornerRadius: 8).fill(VaultPalette.card))
+			.overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(VaultPalette.orangeTintText.opacity(0.4), lineWidth: 1))
+		} else if helperStatus == .requiresApproval {
+			VStack(alignment: .leading, spacing: 8) {
+				HStack(spacing: 8) {
+					Image(systemName: "exclamationmark.shield")
+						.foregroundStyle(VaultPalette.orangeTintText)
+					Text("Approve LPM Vault Agent in Login Items")
+						.font(.system(size: 12.5, weight: .semibold))
+						.foregroundStyle(VaultPalette.textPrimary)
+					Spacer()
+					VaultBarButton(title: "Open Login Items…", filled: true, disabled: isEnablingHelper, height: 26) {
+						agentRegistration.openLoginItemsSettings()
+					}
+					VaultBarButton(title: "Check Again", disabled: isEnablingHelper, height: 26) {
+						Task { await refreshHelperStatus(markEnabledOnTransition: true) }
+					}
+				}
+				Text("Turn on LPM Vault Agent in System Settings → General → Login Items & Extensions. Return here to resume setup automatically.")
+					.font(.system(size: 11.5))
+					.foregroundStyle(VaultPalette.textSecondary)
+					.fixedSize(horizontal: false, vertical: true)
+			}
+			.padding(12)
+			.background(RoundedRectangle(cornerRadius: 8).fill(VaultPalette.card))
+			.overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(VaultPalette.orangeTintText.opacity(0.4), lineWidth: 1))
+		} else if helperJustEnabled, helperStatus == .enabled {
+			HStack(spacing: 8) {
+				Image(systemName: "checkmark.circle.fill")
+					.foregroundStyle(VaultPalette.greenTintText)
+				Text("Background helper enabled. Review the scope below and confirm.")
+					.font(.system(size: 11.5, weight: .medium))
+					.foregroundStyle(VaultPalette.greenTintText)
+				Spacer()
+			}
+			.padding(10)
+			.background(RoundedRectangle(cornerRadius: 8).fill(VaultPalette.greenTint))
+		}
+	}
+
+	private func refreshHelperStatus(markEnabledOnTransition: Bool = false) async {
+		let previous = helperStatus
+		let current = await BlockingWork.run { agentRegistration.status }
+		guard !Task.isCancelled else { return }
+		helperStatus = current
+		if markEnabledOnTransition,
+			current == .enabled,
+			(previous == .notRegistered || previous == .requiresApproval)
+		{
+			helperJustEnabled = true
+			await store.refreshAgentState(suppressUnavailableError: true)
+		}
+	}
+
+	private func enableHelperInline() {
+		guard !isEnablingHelper else { return }
+		isEnablingHelper = true
+		helperError = nil
+		Task {
+			defer { isEnablingHelper = false }
+			do {
+				let updated = try await BlockingWork.run {
+					try agentRegistration.registerIfNeeded()
+				}
+				guard !Task.isCancelled else { return }
+				helperStatus = updated
+				if updated == .enabled {
+					helperJustEnabled = true
+					await store.refreshAgentState(suppressUnavailableError: true)
+				}
+			} catch {
+				guard !Task.isCancelled else { return }
+				helperError = error.localizedDescription
+			}
+		}
 	}
 
 	private func existingBindingStatus(_ binding: ProjectBindingsRecord.BindingRecord) -> some View {
@@ -343,28 +560,106 @@ struct BrokerConversionSheet: View {
 		}
 	}
 
-	// MARK: - Database Section
+	// MARK: - Step 1: Provider & Task
 
-	private var databaseSection: some View {
-		VStack(alignment: .leading, spacing: 12) {
-			if let pg = parsedPG {
-				VStack(alignment: .leading, spacing: 6) {
-					Text("UPSTREAM DATABASE").vaultSectionLabel()
-					infoRow("Host", value: "\(pg.host):\(pg.port)")
-					infoRow("User", value: pg.username)
-					infoRow("Database", value: pg.database)
-					infoRow("Mode", value: pg.connectionMode.rawValue)
-					if let endpoint = pg.neonEndpointId {
-						infoRow("Neon Endpoint", value: endpoint)
-					}
-					if pg.plaintextLoopback {
-						infoRow("TLS", value: "Local loopback plaintext (sslmode=disable)")
+	private var providerAndTaskSection: some View {
+		VStack(alignment: .leading, spacing: 10) {
+			VStack(alignment: .leading, spacing: 6) {
+				HStack(spacing: 6) {
+					Text("PROVIDER").vaultSectionLabel()
+					if let suggestion = repoSuggestion,
+						BrokerTaskCatalog.provider(for: suggestion.presetId)?.id == activeProvider.id
+					{
+						Text(suggestion.source == .lpmJson ? "Suggested in lpm.json" : "Suggested from key")
+							.font(.system(size: 10.5, weight: .medium))
+							.foregroundStyle(VaultPalette.accentForeground)
+							.padding(.horizontal, 6)
+							.padding(.vertical, 2)
+							.background(Capsule().fill(VaultPalette.accent.opacity(0.12)))
 					}
 				}
-				.padding(12)
-				.background(RoundedRectangle(cornerRadius: 8).fill(VaultPalette.card))
-				.overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(VaultPalette.border, lineWidth: 1))
+				Picker("Provider", selection: $selectedProviderId) {
+					ForEach(BrokerTaskCatalog.providers) { provider in
+						Text(provider.displayName).tag(provider.id)
+					}
+				}
+				.labelsHidden()
+				.accessibilityIdentifier("broker-provider-picker")
+				.onChange(of: selectedProviderId) { _, newProviderId in
+					applyProviderSelection(providerId: newProviderId, preferredActionId: nil)
+				}
+			}
 
+			if activeProvider.tasks.count > 1 {
+				VStack(alignment: .leading, spacing: 6) {
+					Text("WHAT SHOULD THE AGENT BE ABLE TO DO?").vaultSectionLabel()
+					VStack(spacing: 6) {
+						ForEach(activeProvider.tasks) { task in
+							let selected = activeAction.id == task.id
+							Button {
+								selectTaskAction(task)
+							} label: {
+								HStack(alignment: .top, spacing: 10) {
+									Image(systemName: selected ? "largecircle.fill.circle" : "circle")
+										.font(.system(size: 13))
+										.foregroundStyle(selected ? VaultPalette.accentForeground : VaultPalette.textTertiary)
+										.padding(.top, 1)
+									VStack(alignment: .leading, spacing: 2) {
+										Text(task.title)
+											.font(.system(size: 12.5, weight: .semibold))
+											.foregroundStyle(VaultPalette.textPrimary)
+										Text(task.subtitle)
+											.font(.system(size: 11))
+											.foregroundStyle(VaultPalette.textSecondary)
+											.fixedSize(horizontal: false, vertical: true)
+									}
+									Spacer(minLength: 0)
+								}
+								.padding(10)
+								.frame(maxWidth: .infinity, alignment: .leading)
+								.background(
+									RoundedRectangle(cornerRadius: 8)
+										.fill(selected ? VaultPalette.accent.opacity(0.08) : VaultPalette.card)
+								)
+								.overlay(
+									RoundedRectangle(cornerRadius: 8)
+										.strokeBorder(selected ? VaultPalette.accent : VaultPalette.border, lineWidth: selected ? 1.5 : 1)
+								)
+							}
+							.buttonStyle(.plain)
+							.vaultPointingHand()
+							.accessibilityIdentifier("broker-task-\(task.id)")
+						}
+					}
+				}
+			}
+		}
+	}
+
+	// MARK: - Step 2: Database Setup Section
+
+	private var databaseSetupSection: some View {
+		VStack(alignment: .leading, spacing: 12) {
+			if existingBinding == nil, currentRawValue.isEmpty {
+				VStack(alignment: .leading, spacing: 6) {
+					Text("POSTGRESQL CONNECTION URL").vaultSectionLabel()
+					SecureField(activeAction.secretInputPrompt, text: $enteredSecretValue)
+						.textFieldStyle(.plain)
+						.font(VaultTypography.tabular(12))
+						.padding(.horizontal, 10)
+						.frame(height: 32)
+						.vaultInputBox()
+						.accessibilityIdentifier("broker-secret-value-input")
+						.onChange(of: enteredSecretValue) { _, newValue in
+							reparsePostgresInput(newValue)
+						}
+					Text("Stored directly in the broker Keychain group and never written as a plaintext env value.")
+						.font(.system(size: 11))
+						.foregroundStyle(VaultPalette.textTertiary)
+				}
+			}
+
+			if let pg = parsedPG {
 				if !pg.ambiguousCharacters.isEmpty {
 					VStack(alignment: .leading, spacing: 6) {
 						VaultInlineWarning(text: "The password or URL contains raw \(pg.ambiguousCharacters.joined(separator: ", ")). Type the exact upstream host (\(pg.host.escapingDirectionControls)) to confirm before converting.")
@@ -378,7 +673,16 @@ struct BrokerConversionSheet: View {
 				}
 
 				if pg.isSuperuserRole {
-					VaultInlineWarning(text: "This database user (\(pg.username.escapingDirectionControls)) looks like a superuser or admin role. Consider using a scoped role for local development.")
+					VStack(alignment: .leading, spacing: 6) {
+						VaultInlineWarning(text: activeAction.isPostgresReadOnly
+							? "This database role (\(pg.username.escapingDirectionControls)) looks like a superuser or admin role, not a read-only role. Use a read-only role configured on the server, or confirm below if you intend to proceed."
+							: "This database user (\(pg.username.escapingDirectionControls)) looks like a superuser or admin role. Consider using a scoped role for local development.")
+						if activeAction.isPostgresReadOnly {
+							Toggle("Proceed with \(pg.username.escapingDirectionControls) anyway", isOn: $allowSuperuserRoleOverride)
+								.toggleStyle(.checkbox)
+								.font(.system(size: 12))
+						}
+					}
 				}
 
 				let companions = aliasMatches.filter { !($0.environment == target.environment && $0.key == target.key) }
@@ -407,75 +711,61 @@ struct BrokerConversionSheet: View {
 				}
 
 				if let rootCert = pg.sslRootCertPath {
-					VaultInlineWarning(text: "This connection string references sslrootcert=\(rootCert.escapingDirectionControls). Paste the PEM CA certificate below or choose a built-in trust store before converting.")
-				}
-
-				VStack(alignment: .leading, spacing: 6) {
-					Text("TLS TRUST").vaultSectionLabel()
-					Picker("TLS Trust", selection: $trustPreset) {
-						Text("System roots").tag("system")
-						Text("Supabase Root 2021").tag(ProjectBindingsRecord.PgTrustPreset.supabaseRoot2021.rawValue)
-						Text("RDS Global Bundle").tag(ProjectBindingsRecord.PgTrustPreset.rdsGlobalBundle.rawValue)
-						Text("Custom CA").tag("custom-ca")
-					}
-					.pickerStyle(.segmented)
-					.labelsHidden()
-
-					if trustPreset == "custom-ca" {
-						TextEditor(text: $customCaPem)
-							.font(VaultTypography.tabular(11))
-							.frame(height: 80)
-							.padding(6)
-							.background(RoundedRectangle(cornerRadius: 7).fill(VaultPalette.control))
-							.overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(VaultPalette.inputBorder, lineWidth: 1))
-					}
+					VaultInlineWarning(text: "This connection string references sslrootcert=\(rootCert.escapingDirectionControls). Paste the PEM CA certificate in Advanced or choose a built-in trust store before confirming.")
 				}
 			} else if let existing = existingBinding, case .postgresql(let pgSpec) = existing.spec {
-				VStack(alignment: .leading, spacing: 6) {
-					Text("UPSTREAM DATABASE").vaultSectionLabel()
-					infoRow("Host", value: "\(pgSpec.host):\(pgSpec.port)")
-					infoRow("User", value: pgSpec.user)
-					infoRow("Database", value: pgSpec.database)
-				}
-				.padding(12)
-				.background(RoundedRectangle(cornerRadius: 8).fill(VaultPalette.card))
-				.overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(VaultPalette.border, lineWidth: 1))
-
 				if case .firstContactPin = pgSpec.trust {
-					VaultInlineWarning(text: "This binding uses a first-contact certificate pin. Changing TLS trust below will replace the pin.")
+					VaultInlineWarning(text: "This binding uses a first-contact certificate pin. Changing TLS trust in Advanced will replace the pin.")
 				} else if case .customCa = pgSpec.trust {
-					VaultInlineWarning(text: "This binding uses a custom CA certificate. Editing it below replaces the stored CA.")
+					VaultInlineWarning(text: "This binding uses a custom CA certificate. Editing it in Advanced replaces the stored CA.")
 				}
-
-				VStack(alignment: .leading, spacing: 6) {
-					Text("TLS TRUST").vaultSectionLabel()
-					Picker("TLS Trust", selection: $trustPreset) {
-						Text("System roots").tag("system")
-						Text("Supabase Root 2021").tag(ProjectBindingsRecord.PgTrustPreset.supabaseRoot2021.rawValue)
-						Text("RDS Global Bundle").tag(ProjectBindingsRecord.PgTrustPreset.rdsGlobalBundle.rawValue)
-						Text("Custom CA").tag("custom-ca")
-					}
-					.pickerStyle(.segmented)
-					.labelsHidden()
-
-					if trustPreset == "custom-ca" {
-						TextEditor(text: $customCaPem)
-							.font(VaultTypography.tabular(11))
-							.frame(height: 80)
-							.padding(6)
-							.background(RoundedRectangle(cornerRadius: 7).fill(VaultPalette.control))
-							.overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(VaultPalette.inputBorder, lineWidth: 1))
-					}
-				}
-			} else {
+			} else if !effectiveRawValue.isEmpty {
 				VaultInlineWarning(text: pgParseError ?? "This value isn’t a supported single-host PostgreSQL URI, keyword/value string, or jdbc:postgresql URL.")
 			}
 		}
 	}
 
-	// MARK: - API Key Section
+	private var postgresTlsAdvancedSection: some View {
+		VStack(alignment: .leading, spacing: 8) {
+			if let pg = parsedPG {
+				VStack(alignment: .leading, spacing: 4) {
+					Text("CONNECTION DETAILS").vaultSectionLabel()
+					infoRow("Mode", value: pg.connectionMode.rawValue)
+					if let endpoint = pg.neonEndpointId {
+						infoRow("Neon Endpoint", value: endpoint)
+					}
+					if pg.plaintextLoopback {
+						infoRow("TLS", value: "Local loopback plaintext (sslmode=disable)")
+					}
+				}
+			}
 
-	private var apiKeySection: some View {
+			VStack(alignment: .leading, spacing: 6) {
+				Text("TLS TRUST").vaultSectionLabel()
+				Picker("TLS Trust", selection: $trustPreset) {
+					Text("System roots").tag("system")
+					Text("Supabase Root 2021").tag(ProjectBindingsRecord.PgTrustPreset.supabaseRoot2021.rawValue)
+					Text("RDS Global Bundle").tag(ProjectBindingsRecord.PgTrustPreset.rdsGlobalBundle.rawValue)
+					Text("Custom CA").tag("custom-ca")
+				}
+				.pickerStyle(.segmented)
+				.labelsHidden()
+
+				if trustPreset == "custom-ca" {
+					TextEditor(text: $customCaPem)
+						.font(VaultTypography.tabular(11))
+						.frame(height: 80)
+						.padding(6)
+						.background(RoundedRectangle(cornerRadius: 7).fill(VaultPalette.control))
+						.overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(VaultPalette.inputBorder, lineWidth: 1))
+				}
+			}
+		}
+	}
+
+	// MARK: - Step 2: HTTP Setup Section
+
+	private var httpSetupSection: some View {
 		VStack(alignment: .leading, spacing: 12) {
 			if let advisoryPreset = activePreset ?? detectedPreset, advisoryPreset.recommendedInProcess {
 				if let warning = advisoryPreset.warning {
@@ -488,44 +778,237 @@ struct BrokerConversionSheet: View {
 				}
 			}
 
-			if existingBinding == nil {
-				VStack(alignment: .leading, spacing: 6) {
-					Text("PROVIDER PRESET").vaultSectionLabel()
-					Picker("Provider preset", selection: $selectedPresetId) {
-						Text("Custom / Unknown site").tag("custom")
-						ForEach(ApiKeyProviderCatalog.presets) { preset in
-							Text(preset.displayName).tag(preset.id)
-						}
-					}
-					.labelsHidden()
-					.onChange(of: selectedPresetId) { _, newId in
-						applyPreset(id: newId)
-					}
-				}
-			}
-
-			if let preset = activePreset {
-				if preset.isAdminClass {
-					VaultInlineWarning(text: "\(preset.displayName) is an admin-class key. Enter a specific API path prefix allow-list (never catch-all '/').")
-				}
+			if let preset = activePreset, !preset.recommendedInProcess {
 				if let note = preset.warning {
 					VaultInlineWarning(text: note)
 				}
-				if preset.requiresTenantHost, parsedHosts.isEmpty, let hint = preset.tenantSuffixHint {
-					VaultInlineWarning(text: "Enter your exact project hostname (for example \(hint)). Wildcards are not allowed for multi-tenant providers.")
-				}
-			} else if effectiveIsAdminClass {
-				VaultInlineWarning(text: "Admin-class key detected. An explicit path prefix allow-list (not '/') is required.")
 			}
 
+			switch activeAction.scopeRequirement {
+			case .cloudflareZone:
+				cloudflareZoneScopeSection
+			case .tenantHost(_, let hint):
+				tenantHostScopeSection(hint: hint)
+			case .adminPathPrefix(let example):
+				adminPathScopeSection(example: example)
+			case .customHttp:
+				httpTechnicalSettingsSection
+			case .none, .postgresqlTarget:
+				EmptyView()
+			}
+
+			if existingBinding == nil, currentRawValue.isEmpty {
+				VStack(alignment: .leading, spacing: 6) {
+					Text(activeAction.isCloudflareDnsRead ? "ZONE-SCOPED DNS READ TOKEN" : "CREDENTIAL VALUE").vaultSectionLabel()
+					SecureField(activeAction.secretInputPrompt, text: $enteredSecretValue)
+						.textFieldStyle(.plain)
+						.font(VaultTypography.tabular(12))
+						.padding(.horizontal, 10)
+						.frame(height: 32)
+						.vaultInputBox()
+						.accessibilityIdentifier("broker-secret-value-input")
+					Text("Stored directly in the broker Keychain group and never written as a plaintext env value.")
+						.font(.system(size: 11))
+						.foregroundStyle(VaultPalette.textTertiary)
+				}
+			}
+		}
+	}
+
+	private var cloudflareZoneScopeSection: some View {
+		let trimmedZone = cloudflareZoneId.trimmingCharacters(in: .whitespacesAndNewlines)
+		let normalizedZone = BrokerTaskCatalog.normalizedCloudflareZoneId(trimmedZone)
+		return VStack(alignment: .leading, spacing: 6) {
+			Text("CONFIRM CLOUDFLARE ZONE").vaultSectionLabel()
+			TextField(vaultPrompt: "32-character Cloudflare Zone ID", text: $cloudflareZoneId)
+				.textFieldStyle(.plain)
+				.font(VaultTypography.tabular(12))
+				.padding(.horizontal, 10)
+				.frame(height: 32)
+				.vaultInputBox()
+				.accessibilityIdentifier("broker-cloudflare-zone-id")
+				.onChange(of: cloudflareZoneId) { _, newValue in
+					syncCloudflareZonePath(newValue)
+				}
+
+			if case .prefilled(let prefilledZone, let sourceEnv) = cloudflareZonePrefill,
+				normalizedZone == prefilledZone
+			{
+				Text("Prefilled from public CLOUDFLARE_ZONE_ID in \(VaultProject.displayName(for: sourceEnv)).")
+					.font(.system(size: 11))
+					.foregroundStyle(VaultPalette.textTertiary)
+			} else if case .skippedHidden(let sourceEnv) = cloudflareZonePrefill, trimmedZone.isEmpty {
+				Text("CLOUDFLARE_ZONE_ID in \(VaultProject.displayName(for: sourceEnv)) is Hidden and isn’t prefilled automatically. Enter the 32-character Zone ID.")
+					.font(.system(size: 11))
+					.foregroundStyle(VaultPalette.textSecondary)
+					.fixedSize(horizontal: false, vertical: true)
+			} else if !trimmedZone.isEmpty, normalizedZone == nil {
+				VaultInlineWarning(text: "Enter a valid 32-character hexadecimal Cloudflare Zone ID (0–9, a–f).")
+			} else {
+				Text("Supply a zone-scoped Cloudflare DNS Read token. LPM locks requests to GET /client/v4/zones/<zone>/dns_records.")
+					.font(.system(size: 11))
+					.foregroundStyle(VaultPalette.textTertiary)
+					.fixedSize(horizontal: false, vertical: true)
+			}
+		}
+	}
+
+	private func tenantHostScopeSection(hint: String) -> some View {
+		VStack(alignment: .leading, spacing: 6) {
+			Text("PROJECT HOSTNAME").vaultSectionLabel()
+			TextField(vaultPrompt: hint, text: $hostsText)
+				.textFieldStyle(.plain)
+				.font(VaultTypography.tabular(12))
+				.padding(.horizontal, 10)
+				.frame(height: 32)
+				.vaultInputBox()
+			if parsedHosts.isEmpty {
+				Text("Enter your exact project hostname (for example \(hint)). Wildcards are not allowed.")
+					.font(.system(size: 11))
+					.foregroundStyle(VaultPalette.textTertiary)
+					.fixedSize(horizontal: false, vertical: true)
+			}
+			if let lookalike = ApiKeyProviderCatalog.lookalikeWarning(forHosts: parsedHosts) {
+				VaultInlineWarning(text: lookalike)
+			}
+		}
+	}
+
+	private func adminPathScopeSection(example: String) -> some View {
+		VStack(alignment: .leading, spacing: 6) {
+			Text("ALLOWED API PATH PREFIX").vaultSectionLabel()
+			TextField(vaultPrompt: "Required path prefix (e.g. \(example))", text: $pathPrefix)
+				.textFieldStyle(.plain)
+				.font(VaultTypography.tabular(12))
+				.padding(.horizontal, 10)
+				.frame(height: 32)
+				.vaultInputBox()
+				.disabled(existingMultiRuleAllowListCount > 1)
+			Text("Admin-class credentials require a specific API path prefix allow-list (never catch-all '/').")
+				.font(.system(size: 11))
+				.foregroundStyle(VaultPalette.textSecondary)
+				.fixedSize(horizontal: false, vertical: true)
+		}
+	}
+
+	// MARK: - Step 3: Summary-First Review Card
+
+	private var currentReviewSummary: BrokerTaskReviewSummary? {
+		switch kind {
+		case .database:
+			if let pg = parsedPG {
+				return BrokerTaskCatalog.buildPostgresReviewSummary(
+					environment: target.environment,
+					action: activeAction,
+					host: !pg.ambiguousCharacters.isEmpty && !confirmedHost.isEmpty ? confirmedHost : pg.host,
+					port: pg.port,
+					database: pg.database,
+					role: pg.username
+				)
+			}
+			if let existing = existingBinding, case .postgresql(let pgSpec) = existing.spec {
+				return BrokerTaskCatalog.buildPostgresReviewSummary(
+					environment: target.environment,
+					action: activeAction,
+					host: pgSpec.host,
+					port: pgSpec.port,
+					database: pgSpec.database,
+					role: pgSpec.user
+				)
+			}
+			return nil
+		case .apiKey:
+			return BrokerTaskCatalog.buildHttpReviewSummary(
+				environment: target.environment,
+				provider: activeProvider,
+				action: activeAction,
+				cloudflareZoneId: cloudflareZoneId,
+				hosts: parsedHosts,
+				placementLabel: effectivePlacementLabel,
+				pathPrefix: pathPrefix,
+				methods: httpMethodScope.methods,
+				exactPath: pathExactMatch,
+				multiRuleCount: existingMultiRuleAllowListCount
+			)
+		}
+	}
+
+	private func reviewSummaryCard(_ summary: BrokerTaskReviewSummary) -> some View {
+		VStack(alignment: .leading, spacing: 8) {
+			HStack(spacing: 6) {
+				Text("REVIEW SCOPE").vaultSectionLabel()
+				Spacer()
+				if summary.isCustomizedFromPreset {
+					Text("Customized in Advanced")
+						.font(.system(size: 10.5, weight: .semibold))
+						.foregroundStyle(VaultPalette.orangeTintText)
+				}
+			}
+
+			Text(summary.headline)
+				.font(.system(size: 13, weight: .semibold))
+				.foregroundStyle(VaultPalette.textPrimary)
+				.fixedSize(horizontal: false, vertical: true)
+				.accessibilityIdentifier("broker-review-headline")
+
+			VStack(alignment: .leading, spacing: 5) {
+				infoRow("Environment", value: summary.environmentLabel)
+				infoRow(kind == .database ? "Database" : "Destination", value: summary.destinationLabel)
+				if let role = summary.roleLabel {
+					infoRow("Role", value: role)
+				}
+				HStack(alignment: .top) {
+					Text("Permissions")
+						.font(.system(size: 11.5))
+						.foregroundStyle(VaultPalette.textTertiary)
+						.frame(width: 96, alignment: .leading)
+					Text(summary.permissionsLabel.escapingDirectionControls)
+						.font(.system(size: 11.5))
+						.foregroundStyle(VaultPalette.textPrimary)
+						.fixedSize(horizontal: false, vertical: true)
+					Spacer(minLength: 0)
+				}
+			}
+		}
+		.padding(12)
+		.background(RoundedRectangle(cornerRadius: 8).fill(VaultPalette.card))
+		.overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(VaultPalette.border, lineWidth: 1))
+	}
+
+	// MARK: - Collapsed Advanced Section
+
+	private var advancedDisclosureSection: some View {
+		DisclosureGroup(isExpanded: $showAdvanced) {
+			VStack(alignment: .leading, spacing: 12) {
+				if kind == .database {
+					postgresTlsAdvancedSection
+				} else {
+					httpTechnicalSettingsSection
+				}
+			}
+			.padding(.top, 10)
+		} label: {
+			Text("Advanced")
+				.font(.system(size: 12, weight: .semibold))
+				.foregroundStyle(VaultPalette.textSecondary)
+		}
+		.accessibilityIdentifier("broker-advanced-toggle")
+		.padding(12)
+		.background(RoundedRectangle(cornerRadius: 8).fill(VaultPalette.card))
+		.overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(VaultPalette.border, lineWidth: 1))
+	}
+
+	private var httpTechnicalSettingsSection: some View {
+		VStack(alignment: .leading, spacing: 12) {
 			VStack(alignment: .leading, spacing: 6) {
 				Text("ALLOWED HOSTS (ONE PER LINE)").vaultSectionLabel()
 				TextEditor(text: $hostsText)
 					.font(VaultTypography.tabular(12))
-					.frame(height: 70)
+					.frame(height: 64)
 					.padding(6)
 					.background(RoundedRectangle(cornerRadius: 7).fill(VaultPalette.control))
 					.overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(VaultPalette.inputBorder, lineWidth: 1))
+					.accessibilityIdentifier("broker-hosts-input")
 
 				if let lookalike = ApiKeyProviderCatalog.lookalikeWarning(forHosts: parsedHosts) {
 					VaultInlineWarning(text: lookalike)
@@ -598,6 +1081,7 @@ struct BrokerConversionSheet: View {
 				.frame(height: 30)
 				.vaultInputBox()
 				.disabled(existingMultiRuleAllowListCount > 1)
+				.accessibilityIdentifier("broker-path-prefix-input")
 
 				if existingMultiRuleAllowListCount > 1 {
 					Text("This binding has \(existingMultiRuleAllowListCount) path rules. Path and method rules are preserved as configured and cannot be edited from this single-rule form.")
@@ -737,7 +1221,7 @@ struct BrokerConversionSheet: View {
 		}
 	}
 
-	// MARK: - Logic
+	// MARK: - Validation & Submission Readiness
 
 	private var parsedHosts: [String] {
 		hostsText
@@ -747,6 +1231,7 @@ struct BrokerConversionSheet: View {
 	}
 
 	private var canSubmit: Bool {
+		if helperBlocksSubmission { return false }
 		switch kind {
 		case .database:
 			if trustPreset == "custom-ca", !Self.isValidCustomCaPem(customCaPem) {
@@ -755,17 +1240,31 @@ struct BrokerConversionSheet: View {
 			if existingBinding != nil { return true }
 			guard let pg = parsedPG else { return false }
 			if !pg.ambiguousCharacters.isEmpty {
-				return confirmedHost.trimmingCharacters(in: .whitespaces).lowercased() == pg.host.lowercased()
+				guard confirmedHost.trimmingCharacters(in: .whitespaces).lowercased() == pg.host.lowercased() else {
+					return false
+				}
+			}
+			if activeAction.isPostgresReadOnly, pg.isSuperuserRole, !allowSuperuserRoleOverride {
+				return false
 			}
 			return true
 		case .apiKey:
 			if existingBinding == nil {
 				if isUnsupportedInBroker { return false }
+				if effectiveRawValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+					return false
+				}
 				let advisory = activePreset ?? detectedPreset
 				if advisory?.recommendedInProcess == true, !allowInProcessOverride {
 					return false
 				}
 				if activePreset == nil, customPlaceholderPrefix.utf8.count > 64 {
+					return false
+				}
+			}
+			if activeAction.isCloudflareDnsRead {
+				let expectedZone = BrokerTaskCatalog.normalizedCloudflareZoneId(cloudflareZoneId)
+				if expectedZone == nil && !pathPolicyEdited {
 					return false
 				}
 			}
@@ -799,28 +1298,53 @@ struct BrokerConversionSheet: View {
 	private func initializeState() {
 		defer { snapshotFormBaseline() }
 		customCaPem = ""
+		enteredSecretValue = ""
+		allowSuperuserRoleOverride = false
+
+		let folder = store.projectFolder(for: project)
+		let schemaOverview = store.keyDescriptions[project.id]?.schema?.overview
+		let schemaRule = schemaOverview?.rule(for: target.key)
+
+		cloudflareZonePrefill = BrokerTaskCatalog.prefillPublicCloudflareZoneId(
+			in: project,
+			environment: target.environment,
+			protection: store.protectionRecords[project.id],
+			brokeredBindings: store.brokerBindings(for: project.id),
+			schemaOverview: schemaOverview
+		)
+		if case .prefilled(let zoneId, _) = cloudflareZonePrefill {
+			cloudflareZoneId = zoneId
+		} else {
+			cloudflareZoneId = ""
+		}
 
 		if let existing = existingBinding {
+			repoSuggestion = nil
 			switch existing.spec {
 			case .postgresql(let pg):
-				kind = .database
+				selectedProviderId = BrokerTaskCatalog.postgresqlProviderId
+				selectedActionId = BrokerTaskCatalog.postgresqlConnectActionId
 				switch pg.trust {
 				case .providerPreset(let preset):
 					trustPreset = preset.rawValue
 				case .customCa(let pem):
 					trustPreset = "custom-ca"
 					customCaPem = pem
+					showAdvanced = true
 				case .bundledRoots, .firstContactPin:
 					trustPreset = "system"
 				}
 			case .http(let http):
-				kind = .apiKey
 				stickyAdminClass = http.isAdminClass
 				hostsText = http.hosts.joined(separator: "\n")
-				if let presetId = http.presetId {
-					selectedPresetId = ApiKeyProviderCatalog.presets.first {
-						$0.id == presetId || $0.rustPresetId == presetId
-					}?.id ?? "custom"
+				if let presetId = http.presetId,
+					let matched = BrokerTaskCatalog.provider(for: presetId)
+				{
+					selectedProviderId = matched.id
+					selectedActionId = matched.tasks[0].id
+				} else {
+					selectedProviderId = BrokerTaskCatalog.customProviderId
+					selectedActionId = BrokerTaskCatalog.customActionId
 				}
 				if let firstPlacement = http.placements.first {
 					switch firstPlacement {
@@ -847,9 +1371,24 @@ struct BrokerConversionSheet: View {
 					pathPrefix = firstRule.pathPrefix
 					httpMethodScope = HttpMethodScope.from(methods: firstRule.methods)
 					pathExactMatch = firstRule.exact
+					if selectedProviderId == BrokerTaskCatalog.cloudflareProviderId,
+						rules.count == 1,
+						firstRule.exact,
+						httpMethodScope == .getOnly,
+						let zone = BrokerTaskCatalog.extractCloudflareZoneId(fromPath: firstRule.pathPrefix)
+					{
+						selectedActionId = BrokerTaskCatalog.cloudflareReadDnsActionId
+						cloudflareZoneId = zone
+						lastGeneratedCloudflarePath = firstRule.pathPrefix
+					} else if selectedProviderId == BrokerTaskCatalog.cloudflareProviderId {
+						selectedActionId = BrokerTaskCatalog.defaultHttpActionId
+					}
 				} else {
 					httpMethodScope = .allMethods
 					pathExactMatch = false
+					if selectedProviderId == BrokerTaskCatalog.cloudflareProviderId {
+						selectedActionId = BrokerTaskCatalog.defaultHttpActionId
+					}
 				}
 				if case .prefixed(let prefix, _, _) = http.placeholder {
 					customPlaceholderPrefix = prefix
@@ -858,19 +1397,59 @@ struct BrokerConversionSheet: View {
 			return
 		}
 
+		let resolvedSuggestion = BrokerSuggestions.resolve(key: target.key, inFolder: folder, schemaRule: schemaRule)
+		repoSuggestion = resolvedSuggestion
+
 		let raw = currentRawValue
 		if let pg = PostgresCredentialParser.parse(raw) {
-			kind = .database
-			parsedPG = pg
-			// Leave confirmedHost empty when ambiguous characters appear so the user must explicitly confirm.
-			confirmedHost = pg.ambiguousCharacters.isEmpty ? pg.host : ""
-			if pg.sslRootCertPath != nil {
-				trustPreset = "custom-ca"
-			} else if case .providerPreset(let preset) = pg.trustPreset {
-				trustPreset = preset.rawValue
-			} else {
-				trustPreset = "system"
-			}
+			selectedProviderId = BrokerTaskCatalog.postgresqlProviderId
+			let suggestedAction = (resolvedSuggestion?.presetId == BrokerTaskCatalog.postgresqlProviderId)
+				? resolvedSuggestion?.actionId
+				: nil
+			selectedActionId = suggestedAction ?? BrokerTaskCatalog.postgresqlReadOnlyActionId
+			applyParsedPostgres(pg)
+			return
+		}
+
+		if let detected = ApiKeyProviderCatalog.detect(keyName: target.key, value: raw) {
+			detectedPreset = detected
+			stickyAdminClass = detected.isAdminClass
+		}
+
+		if let suggestion = resolvedSuggestion,
+			suggestion.source == .lpmJson,
+			let suggestedProvider = BrokerTaskCatalog.provider(for: suggestion.presetId)
+		{
+			selectedProviderId = suggestedProvider.id
+			applyProviderSelection(providerId: suggestedProvider.id, preferredActionId: suggestion.actionId)
+		} else if let detected = detectedPreset, !detected.recommendedInProcess {
+			selectedProviderId = detected.id
+			applyProviderSelection(providerId: detected.id, preferredActionId: nil)
+		} else if let suggestion = resolvedSuggestion,
+			let suggestedProvider = BrokerTaskCatalog.provider(for: suggestion.presetId)
+		{
+			selectedProviderId = suggestedProvider.id
+			applyProviderSelection(providerId: suggestedProvider.id, preferredActionId: suggestion.actionId)
+		} else {
+			selectedProviderId = BrokerTaskCatalog.customProviderId
+			selectedActionId = BrokerTaskCatalog.customActionId
+		}
+	}
+
+	private func applyParsedPostgres(_ pg: ParsedPostgresCredential) {
+		parsedPG = pg
+		pgParseError = nil
+		// Leave confirmedHost empty when ambiguous characters appear so the user must explicitly confirm.
+		confirmedHost = pg.ambiguousCharacters.isEmpty ? pg.host : ""
+		if pg.sslRootCertPath != nil {
+			trustPreset = "custom-ca"
+			showAdvanced = true
+		} else if case .providerPreset(let preset) = pg.trustPreset {
+			trustPreset = preset.rawValue
+		} else {
+			trustPreset = "system"
+		}
+		if !currentRawValue.isEmpty {
 			aliasMatches = PostgresCredentialParser.findCredentialGroupAliasesAcrossEnvironments(
 				primaryEnvironment: target.environment,
 				primaryKey: target.key,
@@ -878,16 +1457,65 @@ struct BrokerConversionSheet: View {
 				environments: project.environments
 			)
 		} else {
-			kind = .apiKey
-			if let detected = ApiKeyProviderCatalog.detect(keyName: target.key, value: raw) {
-				detectedPreset = detected
-				stickyAdminClass = detected.isAdminClass
-				if !detected.recommendedInProcess {
-					selectedPresetId = detected.id
-					applyPreset(id: detected.id)
-				}
-			}
+			aliasMatches = []
 		}
+	}
+
+	private func reparsePostgresInput(_ raw: String) {
+		let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+		guard !trimmed.isEmpty else {
+			parsedPG = nil
+			pgParseError = nil
+			aliasMatches = []
+			return
+		}
+		if let pg = PostgresCredentialParser.parse(trimmed) {
+			applyParsedPostgres(pg)
+		} else {
+			parsedPG = nil
+			pgParseError = "Enter a valid single-host PostgreSQL URI (postgresql://user:pass@host:5432/db), keyword/value string, or jdbc:postgresql URL."
+			aliasMatches = []
+		}
+	}
+
+	private func applyProviderSelection(providerId: String, preferredActionId: String?) {
+		let provider = BrokerTaskCatalog.provider(for: providerId)
+			?? BrokerTaskCatalog.provider(for: BrokerTaskCatalog.customProviderId)!
+		let action = BrokerTaskCatalog.action(id: preferredActionId, forProviderId: provider.id)
+		selectedActionId = action.id
+		allowSuperuserRoleOverride = false
+
+		switch provider.kind {
+		case .postgresql:
+			reparsePostgresInput(effectiveRawValue)
+			snapshotFormBaseline()
+		case .http(let presetId):
+			applyPreset(id: presetId, action: action)
+		case .customHttp:
+			applyPreset(id: BrokerTaskCatalog.customProviderId, action: action)
+		}
+	}
+
+	private func selectTaskAction(_ action: BrokerTaskAction) {
+		selectedActionId = action.id
+		allowSuperuserRoleOverride = false
+		if case .http(let presetId) = activeProvider.kind {
+			applyPreset(id: presetId, action: action)
+		}
+	}
+
+	private func syncCloudflareZonePath(_ rawZone: String) {
+		guard activeAction.isCloudflareDnsRead else { return }
+		let trimmedCurrent = pathPrefix.trimmingCharacters(in: .whitespaces)
+		let canAutoUpdate = trimmedCurrent.isEmpty || trimmedCurrent == lastGeneratedCloudflarePath
+		guard canAutoUpdate else { return }
+		let nextPath = BrokerTaskCatalog.cloudflareDnsRecordsPath(zoneId: rawZone) ?? ""
+		pathPrefix = nextPath
+		lastGeneratedCloudflarePath = nextPath
+		previousAppliedPathPrefix = nextPath
+		httpMethodScope = .getOnly
+		pathExactMatch = true
+		snapshotFormBaseline()
 	}
 
 	private func scanDiskMatches() async {
@@ -900,7 +1528,9 @@ struct BrokerConversionSheet: View {
 		if kind == .database, let pg = parsedPG {
 			hiddenPreview = pg.hiddenDisplayForm
 			secretValues.insert(pg.password)
-			secretValues.insert(currentRawValue)
+			if !currentRawValue.isEmpty {
+				secretValues.insert(currentRawValue)
+			}
 			for match in aliasMatches {
 				if let val = project.value(for: match.key, in: match.environment), !val.isEmpty {
 					secretValues.insert(val)
@@ -919,6 +1549,12 @@ struct BrokerConversionSheet: View {
 					secretValues.insert(extracted)
 				}
 			}
+		}
+
+		guard !secretValues.isEmpty else {
+			diskMatches = []
+			selectedDiskMatchIds = []
+			return
 		}
 
 		var forms: [String: String] = [target.key: hiddenPreview]
@@ -1013,7 +1649,7 @@ struct BrokerConversionSheet: View {
 		return (next, preset)
 	}
 
-	private func applyPreset(id: String) {
+	private func applyPreset(id: String, action: BrokerTaskAction) {
 		defer { snapshotFormBaseline() }
 		let envValues = project.environments[target.environment] ?? [:]
 		let (updated, preset) = Self.transitionPresetFormState(
@@ -1026,7 +1662,7 @@ struct BrokerConversionSheet: View {
 				previousAppliedPathPrefix: previousAppliedPathPrefix
 			),
 			to: id,
-			rawValue: currentRawValue,
+			rawValue: effectiveRawValue,
 			environmentValues: envValues
 		)
 		hostsText = updated.hostsText
@@ -1036,7 +1672,12 @@ struct BrokerConversionSheet: View {
 		previousAppliedHostsText = updated.previousAppliedHostsText
 		previousAppliedPathPrefix = updated.previousAppliedPathPrefix
 
-		guard let preset else { return }
+		guard let preset else {
+			httpMethodScope = .allMethods
+			pathExactMatch = false
+			lastGeneratedCloudflarePath = ""
+			return
+		}
 		if let primaryPlacement = preset.defaultPlacements.first {
 			switch primaryPlacement {
 			case .authorizationBearer, .rawAuthorization, .authorizationScheme:
@@ -1058,14 +1699,28 @@ struct BrokerConversionSheet: View {
 				pathPrefix = prefix
 			}
 		}
+
+		if action.isCloudflareDnsRead {
+			let generated = BrokerTaskCatalog.cloudflareDnsRecordsPath(zoneId: cloudflareZoneId) ?? ""
+			pathPrefix = generated
+			lastGeneratedCloudflarePath = generated
+			httpMethodScope = .getOnly
+			pathExactMatch = true
+			previousAppliedPathPrefix = generated
+			return
+		}
+
+		lastGeneratedCloudflarePath = ""
 		if case .allowList(let rules) = preset.defaultPathPolicy, let first = rules.first {
 			pathPrefix = first.pathPrefix
+			httpMethodScope = HttpMethodScope.from(methods: first.methods)
 			pathExactMatch = first.exact
 		} else if case .queryParam = preset.defaultPlacements.first {
-			// Preserve query-param default path prefix assigned above.
+			httpMethodScope = .allMethods
 			pathExactMatch = false
 		} else {
 			pathPrefix = ""
+			httpMethodScope = .allMethods
 			pathExactMatch = false
 		}
 		previousAppliedPathPrefix = pathPrefix
@@ -1125,6 +1780,9 @@ struct BrokerConversionSheet: View {
 		if let existing, !placementEdited {
 			return existing
 		}
+		if !placementEdited, activeAction.isCloudflareDnsRead {
+			return [.authorizationBearer]
+		}
 		if !placementEdited, let preset = activePreset {
 			return preset.defaultPlacements
 		}
@@ -1154,6 +1812,15 @@ struct BrokerConversionSheet: View {
 		// Never silently drop extra rules from an existing multi-rule allow-list.
 		if case .allowList(let existingRules) = existing, existingRules.count > 1 {
 			return .allowList(allowed: existingRules)
+		}
+		if !pathPolicyEdited, activeAction.isCloudflareDnsRead,
+			let policy = BrokerTaskCatalog.httpPolicyForAction(
+				activeAction,
+				preset: activePreset,
+				cloudflareZoneId: cloudflareZoneId
+			)?.pathPolicy
+		{
+			return policy
 		}
 		let trimmed = pathPrefix.trimmingCharacters(in: .whitespaces)
 		if !trimmed.isEmpty {
@@ -1276,15 +1943,16 @@ struct BrokerConversionSheet: View {
 				purgeValues.append(Self.secretBytes(from: pg.password))
 
 			case .apiKey:
-				guard !currentRawValue.isEmpty else {
-					localError = "The selected key has no stored value to convert."
+				let rawSecret = effectiveRawValue
+				guard !rawSecret.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+					localError = "Paste a credential value before sending through LPM."
 					return
 				}
 				let bindingId = UUID().uuidString.lowercased()
 				let preset = activePreset
 				let resolvedPlaceholder = Self.resolveApiKeyPlaceholder(
 					preset: preset,
-					rawValue: currentRawValue,
+					rawValue: rawSecret,
 					customPrefix: customPlaceholderPrefix
 				)
 				let placeholder = resolvedPlaceholder.placeholder
@@ -1298,7 +1966,13 @@ struct BrokerConversionSheet: View {
 					upstreamTrust: store.settings.useMacTrustedCertificates ? .systemTrustedCerts : .bundledRoots,
 					isAdminClass: effectiveIsAdminClass
 				)
-				let label = preset?.displayName ?? parsedHosts.first ?? target.key
+				let label = BrokerTaskCatalog.bindingLabel(
+					provider: activeProvider,
+					action: activeAction,
+					preset: preset,
+					hosts: parsedHosts,
+					key: target.key
+				)
 				let rec = ProjectBindingsRecord.BindingRecord(
 					id: bindingId,
 					generation: 1,
@@ -1314,12 +1988,12 @@ struct BrokerConversionSheet: View {
 				)
 				let effectiveSecret: String
 				if preset?.rustPresetId == "prisma-accelerate",
-					let extracted = ApiKeyProviderCatalog.extractPrismaAccelerateSecret(from: currentRawValue)
+					let extracted = ApiKeyProviderCatalog.extractPrismaAccelerateSecret(from: rawSecret)
 				{
 					effectiveSecret = extracted
-					purgeValues.append(Self.secretBytes(from: currentRawValue))
+					purgeValues.append(Self.secretBytes(from: rawSecret))
 				} else {
-					effectiveSecret = currentRawValue
+					effectiveSecret = rawSecret
 				}
 				bindingsToCreate.append(rec)
 				secretsToCreate.append(.init(bindingId: bindingId, secret: Self.secretBytes(from: effectiveSecret)))
@@ -1337,6 +2011,7 @@ struct BrokerConversionSheet: View {
 
 			switch await store.convertToBrokered(request) {
 			case .success(let outcome):
+				enteredSecretValue = ""
 				let matchesToApply = cleanDiskCopies
 					? diskMatches.filter { selectedDiskMatchIds.contains($0.id) }
 					: []
@@ -1350,7 +2025,11 @@ struct BrokerConversionSheet: View {
 					}
 				}
 				let totalRemoved = outcome.removedRawKeys.values.reduce(0) { $0 + $1.count }
-				completionSummary = "Converted \(totalRemoved.counted("key")) to Through LPM. Local history and overrides were scrubbed."
+				if totalRemoved > 0 {
+					completionSummary = "Converted \(totalRemoved.counted("key")) to Through LPM. Local history and overrides were scrubbed."
+				} else {
+					completionSummary = "Enabled Through LPM for \(bindingsToCreate.count.counted("key"))."
+				}
 			case .failure(let err):
 				localError = err.localizedDescription
 			}

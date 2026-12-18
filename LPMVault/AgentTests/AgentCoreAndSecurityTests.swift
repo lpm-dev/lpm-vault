@@ -1692,60 +1692,61 @@ struct AgentCoreAndSecurityTests {
 		}
 	}
 
+	private final class InspectFakeKeychain: AgentKeychainAccessing, @unchecked Sendable {
+		private var items: [String: Data] = [:]
+		var failReadsWith: AgentKeychainError?
+		func put(group: String, service: String, account: String, data: Data) {
+			items["\(group)|\(service)|\(account)"] = data
+		}
+		func readItem(
+			group: String,
+			service: String,
+			account: String,
+			authContext: LAContext?,
+			nonInteractive: Bool
+		) throws(AgentKeychainError) -> (data: AgentSecretBytes, access: AgentKeychainAccessClass, mdat: String)? {
+			if let err = failReadsWith { throw err }
+			guard let data = items["\(group)|\(service)|\(account)"] else { return nil }
+			return (AgentSecretBytes(copying: data), .automatic, "2026-12-18T00:00:00.000Z")
+		}
+		func readAttributes(
+			group: String,
+			service: String,
+			account: String,
+			authContext: LAContext?
+		) throws(AgentKeychainError) -> AgentKeychainAttributes? {
+			guard items["\(group)|\(service)|\(account)"] != nil else { return nil }
+			return AgentKeychainAttributes(access: .automatic, mdatFingerprint: "2026-12-18T00:00:00.000Z")
+		}
+		func listAccounts(
+			group: String,
+			service: String,
+			matchingAccounts: Set<String>?,
+			authContext: LAContext?
+		) throws(AgentKeychainError) -> [(String, AgentKeychainAccessClass)] { [] }
+		func writeItem(
+			group: String,
+			service: String,
+			account: String,
+			secret: AgentSecretBytes,
+			accessIntent: AgentWriteAccessIntent,
+			authContext: LAContext?,
+			addOnly: Bool,
+			updateOnly: Bool,
+			defaultRequireApproval: Bool
+		) throws(AgentKeychainError) -> Bool { false }
+		func deleteItem(
+			group: String,
+			service: String,
+			account: String,
+			authContext: LAContext?
+		) throws(AgentKeychainError) -> Bool {
+			items.removeValue(forKey: "\(group)|\(service)|\(account)") != nil
+		}
+	}
+
 	@Test("inspect_bindings returns sanitized allowlisted metadata, classifies environment Agent-side, and omits unread policy fields")
 	func inspectBindingsReturnsAllowlistedSanitizedMetadataWithoutOpeningSession() throws {
-		final class InspectFakeKeychain: AgentKeychainAccessing, @unchecked Sendable {
-			private var items: [String: Data] = [:]
-			var failReadsWith: AgentKeychainError?
-			func put(group: String, service: String, account: String, data: Data) {
-				items["\(group)|\(service)|\(account)"] = data
-			}
-			func readItem(
-				group: String,
-				service: String,
-				account: String,
-				authContext: LAContext?,
-				nonInteractive: Bool
-			) throws(AgentKeychainError) -> (data: AgentSecretBytes, access: AgentKeychainAccessClass, mdat: String)? {
-				if let err = failReadsWith { throw err }
-				guard let data = items["\(group)|\(service)|\(account)"] else { return nil }
-				return (AgentSecretBytes(copying: data), .automatic, "2026-12-18T00:00:00.000Z")
-			}
-			func readAttributes(
-				group: String,
-				service: String,
-				account: String,
-				authContext: LAContext?
-			) throws(AgentKeychainError) -> AgentKeychainAttributes? {
-				guard items["\(group)|\(service)|\(account)"] != nil else { return nil }
-				return AgentKeychainAttributes(access: .automatic, mdatFingerprint: "2026-12-18T00:00:00.000Z")
-			}
-			func listAccounts(
-				group: String,
-				service: String,
-				matchingAccounts: Set<String>?,
-				authContext: LAContext?
-			) throws(AgentKeychainError) -> [(String, AgentKeychainAccessClass)] { [] }
-			func writeItem(
-				group: String,
-				service: String,
-				account: String,
-				secret: AgentSecretBytes,
-				accessIntent: AgentWriteAccessIntent,
-				authContext: LAContext?,
-				addOnly: Bool,
-				updateOnly: Bool,
-				defaultRequireApproval: Bool
-			) throws(AgentKeychainError) -> Bool { false }
-			func deleteItem(
-				group: String,
-				service: String,
-				account: String,
-				authContext: LAContext?
-			) throws(AgentKeychainError) -> Bool {
-				items.removeValue(forKey: "\(group)|\(service)|\(account)") != nil
-			}
-		}
 
 		let fakeKeychain = InspectFakeKeychain()
 		let service = try AgentService(agentVersion: "1.3.1", keychain: fakeKeychain)
@@ -2173,5 +2174,62 @@ struct AgentCoreAndSecurityTests {
 		let nfdStillWarm = service.handleInspectBindings(["type": "inspect_bindings", "home": ["homeDigest": homeDigest], "vaultId": nfdVaultId, "environment": "live"])
 		#expect(nfcAfterEvict["ok"] as? Bool == false)
 		#expect(nfdStillWarm["ok"] as? Bool == true)
+	}
+
+	@Test("inspect_bindings projects PostgreSQL database and role scope without leaking credentials")
+	func inspectBindingsProjectsPostgresDatabaseAndRole() throws {
+		let fakeKeychain = InspectFakeKeychain()
+		let service = try AgentService(agentVersion: "1.3.1", keychain: fakeKeychain)
+		let homeDigest = String(repeating: "c", count: 64)
+		let vaultId = "vault-pg-inspect"
+		let brokerService = AgentKeychainGroup.brokerService(credentialScope: nil)
+
+		let bindingsDoc: [String: Any] = [
+			"schemaVersion": 1,
+			"vaultId": vaultId,
+			"generation": 1,
+			"projectLabel": "Analytics App",
+			"bindings": [
+				[
+					"id": "bind-pg-1",
+					"generation": 1,
+					"environment": "live",
+					"key": "DATABASE_URL",
+					"label": "db.example.com:5432",
+					"hiddenForm": "postgresql://analytics_ro:[hidden]@db.example.com:5432/analytics?sslmode=require",
+					"placeholderShape": "postgresql-stand-in",
+					"state": ["status": "active"],
+					"spec": [
+						"kind": "postgresql",
+						"host": "db.example.com",
+						"port": 5432,
+						"database": "analytics",
+						"user": "analytics_ro",
+					],
+				]
+			],
+		]
+		let bindingsData = try JSONSerialization.data(withJSONObject: bindingsDoc)
+		fakeKeychain.put(
+			group: AgentKeychainGroup.broker,
+			service: brokerService,
+			account: AgentKeychainGroup.bindingsAccount(vaultId: vaultId),
+			data: bindingsData
+		)
+
+		let response = service.handleInspectBindings([
+			"type": "inspect_bindings",
+			"home": ["homeDigest": homeDigest],
+			"vaultId": vaultId,
+			"environment": "live",
+			"key": "DATABASE_URL",
+		])
+		#expect(response["ok"] as? Bool == true)
+		let bindings = try #require(response["bindings"] as? [[String: Any]])
+		#expect(bindings.count == 1)
+		let pg = try #require(bindings.first)
+		#expect(pg["kind"] as? String == "postgresql")
+		#expect(pg["hosts"] as? [String] == ["db.example.com"])
+		#expect(pg["pathPolicySummary"] as? String == "database analytics as analytics_ro (PostgreSQL proxy)")
 	}
 }

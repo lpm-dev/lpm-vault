@@ -409,7 +409,15 @@ private struct VaultKeyEditor: View {
 					HStack(spacing: 8) {
 						VaultKeyProtectionBadge(kind: badge)
 						if let onSendThroughLPM, badge != .publicValue {
-							Button(badge == .throughLPM ? "Manage Binding…" : "Send Through LPM…") {
+							let hasStoredValue = project.value(for: key, in: activeEnv) != nil
+							let buttonTitle = if badge == .throughLPM {
+								"Manage Binding…"
+							} else if hasStoredValue {
+								"Send Through LPM…"
+							} else {
+								"Set up Through LPM…"
+							}
+							Button(buttonTitle) {
 								onSendThroughLPM(key, activeEnv)
 							}
 							.buttonStyle(.plain)
@@ -1121,7 +1129,12 @@ private struct VaultKeyEditor: View {
 						.font(.system(size: 10.5, weight: .semibold))
 						.foregroundStyle(VaultPalette.textTertiary)
 				}
-				Text("\(suggestion.displayName) built-in preset (\(suggestion.presetId))")
+				let titleLine = if let actionTitle = suggestion.actionTitle {
+					"\(suggestion.displayName) · \(actionTitle)"
+				} else {
+					"\(suggestion.displayName) built-in preset (\(suggestion.presetId))"
+				}
+				Text(titleLine)
 					.font(.system(size: 12, weight: .medium))
 					.foregroundStyle(VaultPalette.textPrimary)
 				if !suggestion.catalogHosts.isEmpty {
@@ -1134,11 +1147,12 @@ private struct VaultKeyEditor: View {
 						.font(.system(size: 11))
 						.foregroundStyle(VaultPalette.textSecondary)
 				}
-				Text("Requires secret hiding, refuses cloud-synced projects, removes the raw value, and scrubs local history and personal overrides.")
+				Text("Requires secret hiding, refuses cloud-synced projects, removes any raw value, and scrubs local history and personal overrides.")
 					.font(.system(size: 10.5))
 					.foregroundStyle(VaultPalette.textTertiary)
-				if let onSendThroughLPM, project.value(for: checkedKey, in: activeEnv) != nil {
-					Button("Review conversion…") {
+				if let onSendThroughLPM {
+					let hasStoredValue = project.value(for: checkedKey, in: activeEnv) != nil
+					Button(hasStoredValue ? "Review conversion…" : "Set up Through LPM…") {
 						onSendThroughLPM(checkedKey, activeEnv)
 					}
 					.buttonStyle(.link)

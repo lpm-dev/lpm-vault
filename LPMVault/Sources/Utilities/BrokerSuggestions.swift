@@ -15,6 +15,8 @@ struct BrokerConversionSuggestion: Equatable, Sendable {
 
 	let key: String
 	let presetId: String
+	let actionId: String?
+	let actionTitle: String?
 	let displayName: String
 	let catalogHosts: [String]
 	let placementsSummary: String
@@ -50,10 +52,19 @@ enum BrokerSuggestions {
 				let entry = value as? [String: Any]
 			else { continue }
 			// Strict trust boundary: reject any entry carrying hosts, placements, pathPolicy, CA, or unknown fields.
-			let allowedFields: Set<String> = ["presetId", "reason"]
+			let allowedFields: Set<String> = ["presetId", "action", "reason"]
 			guard Set(entry.keys).isSubset(of: allowedFields),
 				let presetId = entry["presetId"] as? String
 			else { continue }
+			let actionId: String?
+			if let rawAction = entry["action"] {
+				guard let text = rawAction as? String,
+					BrokerTaskCatalog.isKnownAction(text, forPresetId: presetId)
+				else { continue }
+				actionId = text
+			} else {
+				actionId = nil
+			}
 			let reason: String?
 			if let rawReason = entry["reason"] {
 				guard let text = rawReason as? String,
@@ -64,7 +75,13 @@ enum BrokerSuggestions {
 			} else {
 				reason = nil
 			}
-			guard let built = buildSuggestion(key: key, presetId: presetId, reason: reason, source: .lpmJson) else {
+			guard let built = buildSuggestion(
+				key: key,
+				presetId: presetId,
+				actionId: actionId,
+				reason: reason,
+				source: .lpmJson
+			) else {
 				continue
 			}
 			out[key] = built
@@ -173,19 +190,23 @@ enum BrokerSuggestions {
 			nil
 		}
 		guard let candidatePresetId else { return nil }
-		return buildSuggestion(key: key, presetId: candidatePresetId, reason: nil, source: .inferredFromSchema)
+		return buildSuggestion(key: key, presetId: candidatePresetId, actionId: nil, reason: nil, source: .inferredFromSchema)
 	}
 
 	private static func buildSuggestion(
 		key: String,
 		presetId: String,
+		actionId: String?,
 		reason: String?,
 		source: BrokerConversionSuggestion.Source
 	) -> BrokerConversionSuggestion? {
 		if presetId == "postgresql" {
+			let resolvedAction = actionId.map { BrokerTaskCatalog.action(id: $0, forProviderId: "postgresql") }
 			return BrokerConversionSuggestion(
 				key: key,
 				presetId: "postgresql",
+				actionId: resolvedAction?.id,
+				actionTitle: resolvedAction?.title,
 				displayName: "PostgreSQL",
 				catalogHosts: ["Configured PostgreSQL host"],
 				placementsSummary: "Local PostgreSQL broker proxy",
@@ -196,6 +217,7 @@ enum BrokerSuggestions {
 		guard let preset = ApiKeyProviderCatalog.presets.first(where: { $0.id == presetId || $0.rustPresetId == presetId }) else {
 			return nil
 		}
+		let resolvedAction = actionId.map { BrokerTaskCatalog.action(id: $0, forProviderId: preset.id) }
 		let placements = preset.defaultPlacements.map { placement -> String in
 			switch placement {
 			case .authorizationBearer: "Authorization: Bearer"
@@ -211,6 +233,8 @@ enum BrokerSuggestions {
 		return BrokerConversionSuggestion(
 			key: key,
 			presetId: preset.id,
+			actionId: resolvedAction?.id,
+			actionTitle: resolvedAction?.title,
 			displayName: preset.displayName,
 			catalogHosts: preset.defaultHosts,
 			placementsSummary: placements,
