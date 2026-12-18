@@ -1275,7 +1275,7 @@ struct BrokerConversionAndUITests {
 				}
 				if shouldBlock {
 					readEntered.signal()
-					_ = allowReadFinish.wait(timeout: .now() + .seconds(5))
+					_ = allowReadFinish.wait(timeout: .now() + .seconds(30))
 				}
 				return try inner.read(account: account)
 			}
@@ -1335,6 +1335,9 @@ struct BrokerConversionAndUITests {
 		store.projects = [projectA, projectB]
 		store.selectedProjectId = projectA.id
 		store.selectedEnvironment = "default"
+		// Drain the background protection/bindings lookup started by selecting projectA
+		// so it cannot consume `blockNextRead` ahead of `exportEnvironment`.
+		try #require(try await waitUntil { store.hasLoadedProtectionState(for: projectA.id) })
 
 		let exportDir = FileManager.default.temporaryDirectory.appendingPathComponent("lpm-export-switch-\(UUID().uuidString)")
 		try FileManager.default.createDirectory(at: exportDir, withIntermediateDirectories: true)
@@ -1342,6 +1345,7 @@ struct BrokerConversionAndUITests {
 		let exportFile = exportDir.appendingPathComponent(".env")
 
 		brokerBackend.blockNextRead = true
+		defer { brokerBackend.allowReadFinish.signal() }
 		let exportTask = Task { @MainActor in
 			try await store.exportEnvironment(
 				projectId: projectA.id,
@@ -1353,7 +1357,7 @@ struct BrokerConversionAndUITests {
 
 		// Wait until exportEnvironment is inside persistence.protectionRecord, then switch selection to projectB.
 		let entered = await BlockingWork.run {
-			brokerBackend.readEntered.wait(timeout: .now() + .seconds(5)) == .success
+			brokerBackend.readEntered.wait(timeout: .now() + .seconds(30)) == .success
 		}
 		#expect(entered)
 		store.selectedProjectId = projectB.id
