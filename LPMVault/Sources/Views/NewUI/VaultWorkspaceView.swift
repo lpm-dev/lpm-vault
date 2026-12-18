@@ -602,7 +602,10 @@ struct VaultWorkspaceView: View {
 										key: key,
 										existingBindingId: store.binding(for: key, in: env, projectId: project.id)?.id
 									)
-								} : nil
+								} : nil,
+								onOpenBrokerSheet: { target in
+									brokerConversionTarget = target
+								}
 							)
 						}
 						.simultaneousGesture(TapGesture().onEnded { dismissSearchFocus() })
@@ -973,24 +976,8 @@ struct VaultWorkspaceView: View {
 				showSessionsSheet = true
 			}
 		}
-		if store.isProjectProtected(project.id) {
-			let env = store.selectedEnvironment
-			let candidates = store.reviewCandidates(for: project, environment: env)
-			if !candidates.isEmpty {
-				VaultReviewNewKeysBanner(
-					suggestions: candidates,
-					environmentName: VaultProject.displayName(for: env),
-					isBusy: store.isUpdatingProtection,
-					onMakePublic: { keys in
-						Task { _ = await store.setKeysPublic(keys, in: env, for: project) }
-					},
-					onKeepHidden: { keys in
-						store.dismissReviewBanner(for: project.id, environment: env, keys: keys)
-					}
-				)
-				.id("\(project.id):\(env)")
-			}
-		} else if project.hasLoadedEnvironments,
+		if !store.isProjectProtected(project.id),
+			project.hasLoadedEnvironments,
 			store.hasLoadedProtectionState(for: project.id),
 			let cliStatus = store.cliStatus,
 			!dismissedEnableHidingProjects.contains(project.id)
@@ -1909,6 +1896,13 @@ struct VaultWorkspaceView: View {
 					}
 				}
 				return map
+			}(),
+			preparedBrokerKeysByEnvironment: {
+				let doc = BrokerRequests.loadFromFolder(store.projectFolder(for: project))
+				guard case .parsed(_, _, let byEnv) = doc else { return [:] }
+				return byEnv.mapValues { entries in
+					Set(entries.keys.filter { $0 != "*" })
+				}
 			}(),
 			onSendThroughLPM: store.isProjectProtected(project.id) ? { key, env in
 				brokerConversionTarget = BrokerConversionTarget(

@@ -350,7 +350,31 @@ enum BrokerTaskCatalog {
 		let trimmedPath = pathPrefix.trimmingCharacters(in: .whitespaces)
 		let normalizedZone = normalizedCloudflareZoneId(cloudflareZoneId)
 
-		if action.isCloudflareDnsRead, let zone = normalizedZone {
+		if action.isCloudflareDnsRead {
+			guard let zone = normalizedZone else {
+				if trimmedPath.isEmpty {
+					return BrokerTaskReviewSummary(
+						headline: "\(envTitle) · Read DNS records · Zone required",
+						environmentLabel: envDetail,
+						destinationLabel: "api.cloudflare.com · Enter Zone ID",
+						roleLabel: nil,
+						permissionsLabel: "Enter a valid 32-character Cloudflare Zone ID to review scope.",
+						isCustomizedFromPreset: false
+					)
+				}
+				return BrokerTaskReviewSummary(
+					headline: "\(envTitle) · \(provider.displayName) · Custom scope",
+					environmentLabel: envDetail,
+					destinationLabel: hosts.isEmpty ? "No host set yet" : hosts.joined(separator: ", "),
+					roleLabel: nil,
+					permissionsLabel: {
+						let methodText = methods.isEmpty ? "All methods" : "\(methods.joined(separator: ", ")) only"
+						let matchText = exactPath ? "Exact path" : "Path prefix"
+						return "\(methodText) · \(matchText) \(trimmedPath) · \(placementLabel)"
+					}(),
+					isCustomizedFromPreset: true
+				)
+			}
 			let expectedPath = "/client/v4/zones/\(zone)/dns_records"
 			let matchesTemplate = hosts == ["api.cloudflare.com"]
 				&& placementLabel == "Authorization: Bearer"
@@ -376,7 +400,7 @@ enum BrokerTaskCatalog {
 		if multiRuleCount > 1 {
 			permissions = "\(multiRuleCount) existing path rules preserved · \(placementLabel)"
 		} else if trimmedPath.isEmpty {
-			permissions = "All paths and methods on allowed hosts · \(placementLabel)"
+			permissions = "All API calls allowed by this key · \(placementLabel)"
 		} else {
 			let methodText = methods.isEmpty ? "All methods" : "\(methods.joined(separator: ", ")) only"
 			let matchText = exactPath ? "Exact path" : "Path prefix"
@@ -410,17 +434,26 @@ enum BrokerTaskCatalog {
 		host: String,
 		port: UInt16,
 		database: String,
-		role: String
+		role: String,
+		isSuperuserOverride: Bool = false
 	) -> BrokerTaskReviewSummary {
 		let envTitle = reviewEnvironmentLabel(for: environment)
 		let envDetail = "\(envTitle) (\(VaultProject.displayName(for: environment)))"
-		let title = action.isPostgresReadOnly ? "Connect with a read-only role" : "Connect to database"
+		let title: String
+		let permissions: String
+		if action.isPostgresReadOnly && isSuperuserOverride {
+			title = "Connect with superuser role (override)"
+			permissions = "Superuser/admin role override active (\(role)). Database permissions come from the role configured on the server."
+		} else {
+			title = action.isPostgresReadOnly ? "Connect with a read-only role" : "Connect to database"
+			permissions = "Database permissions come from the role configured on the server."
+		}
 		return BrokerTaskReviewSummary(
 			headline: "\(envTitle) · \(title)",
 			environmentLabel: envDetail,
 			destinationLabel: "\(database) on \(host):\(port)",
 			roleLabel: role,
-			permissionsLabel: "Database permissions come from the role configured on the server.",
+			permissionsLabel: permissions,
 			isCustomizedFromPreset: false
 		)
 	}

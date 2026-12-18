@@ -101,23 +101,6 @@ extension VaultStore {
 		return .hidden
 	}
 
-	func reviewCandidates(for project: VaultProject, environment: String) -> [VaultKeyReviewSuggestion] {
-		guard let record = protectionRecords[project.id] else { return [] }
-		let values = project.environments[environment] ?? [:]
-		let alreadyPublic = Set(record.`public`[environment] ?? [])
-		let brokered = brokeredKeys(in: environment, projectId: project.id)
-		let schemaPublic = publicKeys(in: project.id)
-		let schemaSecret = schemaSecretKeys(in: project.id)
-		let dismissed = dismissedReviewKeysByProject[project.id]?[environment] ?? []
-		return VaultSecretClassifier.reviewSuggestions(
-			environment: environment,
-			values: values,
-			existingPublic: alreadyPublic,
-			brokeredKeys: brokered,
-			schemaPublicHints: schemaPublic
-		).filter { !dismissed.contains($0.key) && !schemaSecret.contains($0.key) }
-	}
-
 	func unacknowledgedAlerts(for projectId: String) -> [AgentSecurityAlert] {
 		(agentSnapshot?.alerts ?? []).filter { $0.vaultId == projectId && !$0.acknowledged }
 	}
@@ -264,7 +247,6 @@ extension VaultStore {
 			protectionLoadGenerations[project.id] = (protectionLoadGenerations[project.id] ?? 0) &+ 1
 			protectionRecords[project.id] = saved
 			protectionLoadStates[project.id] = .loaded
-			dismissedReviewKeysByProject[project.id, default: [:]][environment, default: []].formUnion(keys)
 			notifyAgentVaultInvalidated(vaultId: project.id, generation: effectiveVaultGeneration(for: project.id))
 			return .success(())
 		case .failure(let err):
@@ -371,10 +353,6 @@ extension VaultStore {
 		}
 	}
 
-	func dismissReviewBanner(for projectId: String, environment: String, keys: [String]) {
-		dismissedReviewKeysByProject[projectId, default: [:]][environment, default: []].formUnion(keys)
-	}
-
 	/// Executes the Level-3 conversion & purge transaction and reloads the project.
 	@discardableResult
 	func convertToBrokered(_ request: VaultBrokerConversionRequest) async -> Result<VaultBrokerConversionResult, Error> {
@@ -450,6 +428,73 @@ extension VaultStore {
 			return .success(updated)
 		case .failure(let err):
 			protectionActionError = err.localizedDescription
+			return .failure(err)
+		}
+	}
+
+	/// Atomically replaces the stored secret for an active brokered binding and
+	/// invalidates active Agent sessions so no session keeps using the old secret.
+	@discardableResult
+	func replaceBrokeredCredential(
+		vaultId: String,
+		bindingId: String,
+		newSecret: SecretBytes,
+		updatedBinding: ProjectBindingsRecord.BindingRecord? = nil
+	) async -> Result<ProjectBindingsRecord, Error> {
+		guard isUnlocked else {
+			return .failure(VaultSyncError("Unlock LPM Vault first."))
+		}
+		let session = currentVaultSessionGeneration
+		protectionLoadGenerations[vaultId] = (protectionLoadGenerations[vaultId] ?? 0) &+ 1
+		let write = writes.begin()
+		protectionMutationCount += 1
+		protectionActionError = nil
+		defer {
+			if session == currentVaultSessionGeneration {
+				protectionMutationCount = max(0, protectionMutationCount - 1)
+			}
+			writes.end(write)
+		}
+
+		let result = await persistence.replaceBrokeredCredential(
+			vaultId: vaultId,
+			bindingId: bindingId,
+			newSecret: newSecret,
+			updatedBinding: updatedBinding
+		)
+		guard isUnlocked, session == currentVaultSessionGeneration else {
+			return .failure(CancellationError())
+		}
+		switch result {
+		case .success(let updated):
+			protectionLoadGenerations[vaultId] = (protectionLoadGenerations[vaultId] ?? 0) &+ 1
+			brokerBindingsByProject[vaultId] = updated
+			notifyAgentVaultInvalidated(vaultId: vaultId, generation: effectiveVaultGeneration(for: vaultId))
+			return .success(updated)
+		case .failure(let err):
+			protectionActionError = err.localizedDescription
+			return .failure(err)
+		}
+	}
+
+	/// Reads a single active brokered binding's secret bytes strictly for
+	/// temporary local display inside the unlocked Vault sidebar.
+	func revealBrokeredCredential(
+		vaultId: String,
+		bindingId: String
+	) async -> Result<SecretBytes, Error> {
+		guard isUnlocked else {
+			return .failure(VaultSyncError("Unlock LPM Vault first."))
+		}
+		let session = currentVaultSessionGeneration
+		let result = await persistence.revealBrokeredCredential(vaultId: vaultId, bindingId: bindingId)
+		guard isUnlocked, session == currentVaultSessionGeneration else {
+			return .failure(CancellationError())
+		}
+		switch result {
+		case .success(let secret):
+			return .success(secret)
+		case .failure(let err):
 			return .failure(err)
 		}
 	}

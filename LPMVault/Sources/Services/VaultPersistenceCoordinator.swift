@@ -509,6 +509,24 @@ actor VaultPersistenceCoordinator {
 		service.updateBrokeredBindingResult(vaultId: vaultId, binding: binding)
 	}
 
+	func replaceBrokeredCredential(
+		vaultId: String,
+		bindingId: String,
+		newSecret: SecretBytes,
+		updatedBinding: ProjectBindingsRecord.BindingRecord? = nil
+	) -> Result<ProjectBindingsRecord, KeychainError> {
+		service.replaceBrokeredCredentialResult(
+			vaultId: vaultId,
+			bindingId: bindingId,
+			newSecret: newSecret,
+			updatedBinding: updatedBinding
+		)
+	}
+
+	func revealBrokeredCredential(vaultId: String, bindingId: String) -> Result<SecretBytes, KeychainError> {
+		service.revealBrokeredCredentialResult(vaultId: vaultId, bindingId: bindingId)
+	}
+
 	func removeBrokeredBinding(vaultId: String, bindingId: String) -> Result<Void, KeychainError> {
 		service.removeBrokeredBindingResult(vaultId: vaultId, bindingId: bindingId)
 	}

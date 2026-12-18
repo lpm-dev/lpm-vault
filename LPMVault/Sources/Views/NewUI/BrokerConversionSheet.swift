@@ -8,6 +8,12 @@ struct BrokerConversionTarget: Identifiable, Equatable {
 	let key: String
 	/// Present when editing an existing Level-3 binding instead of converting a raw key.
 	var existingBindingId: String?
+	/// Present when replacing a PostgreSQL credential whose destination, database,
+	/// or role changed and requires explicit scope review before committing.
+	var prefilledReplacementSecret: String? = nil
+	/// Optional declarative `brokerRequests` proposal when opened from
+	/// `Change scope…` or `Pending scope change`.
+	var prefilledProposal: BrokerRequestProposal? = nil
 
 	var id: String { "\(projectId)/\(environment)/\(key)/\(existingBindingId ?? "new")" }
 }
@@ -541,22 +547,35 @@ struct BrokerConversionSheet: View {
 	}
 
 	private func existingBindingStatus(_ binding: ProjectBindingsRecord.BindingRecord) -> some View {
-		HStack(spacing: 10) {
-			VaultKeyProtectionBadge(kind: .throughLPM)
-			if totalUsageCount > 0 {
-				Text("Used \(Int(totalUsageCount).counted("time")) in active sessions")
-					.font(.system(size: 12))
-					.foregroundStyle(VaultPalette.greenTintText)
-			} else if hasObservedSessions {
-				Text("Never seen: this tool may not use LPM’s proxy")
-					.font(.system(size: 12))
-					.foregroundStyle(VaultPalette.orangeTintText)
-			} else {
-				Text("No active sessions yet")
-					.font(.system(size: 12))
-					.foregroundStyle(VaultPalette.textTertiary)
+		VStack(alignment: .leading, spacing: 6) {
+			HStack(spacing: 10) {
+				VaultKeyProtectionBadge(kind: .throughLPM)
+				if totalUsageCount > 0 {
+					Text("Used \(Int(totalUsageCount).counted("time")) in active sessions")
+						.font(.system(size: 12))
+						.foregroundStyle(VaultPalette.greenTintText)
+				} else if hasObservedSessions {
+					Text("Never seen: this tool may not use LPM’s proxy")
+						.font(.system(size: 12))
+						.foregroundStyle(VaultPalette.orangeTintText)
+				} else {
+					Text("No active sessions yet")
+						.font(.system(size: 12))
+						.foregroundStyle(VaultPalette.textTertiary)
+				}
+				Spacer()
 			}
-			Spacer()
+			HStack(spacing: 6) {
+				Text("Stand-in:")
+					.font(.system(size: 11))
+					.foregroundStyle(VaultPalette.textTertiary)
+				Text(binding.hiddenForm.escapingDirectionControls)
+					.font(VaultTypography.tabular(11))
+					.foregroundStyle(VaultPalette.textSecondary)
+					.lineLimit(1)
+					.truncationMode(.middle)
+			}
+			.accessibilityIdentifier("broker-binding-standin-detail")
 		}
 	}
 
@@ -640,7 +659,7 @@ struct BrokerConversionSheet: View {
 
 	private var databaseSetupSection: some View {
 		VStack(alignment: .leading, spacing: 12) {
-			if existingBinding == nil, currentRawValue.isEmpty {
+			if (existingBinding == nil && currentRawValue.isEmpty) || target.prefilledReplacementSecret != nil {
 				VStack(alignment: .leading, spacing: 6) {
 					Text("POSTGRESQL CONNECTION URL").vaultSectionLabel()
 					SecureField(activeAction.secretInputPrompt, text: $enteredSecretValue)
@@ -797,7 +816,7 @@ struct BrokerConversionSheet: View {
 				EmptyView()
 			}
 
-			if existingBinding == nil, currentRawValue.isEmpty {
+			if (existingBinding == nil && currentRawValue.isEmpty) || target.prefilledReplacementSecret != nil {
 				VStack(alignment: .leading, spacing: 6) {
 					Text(activeAction.isCloudflareDnsRead ? "ZONE-SCOPED DNS READ TOKEN" : "CREDENTIAL VALUE").vaultSectionLabel()
 					SecureField(activeAction.secretInputPrompt, text: $enteredSecretValue)
@@ -903,7 +922,8 @@ struct BrokerConversionSheet: View {
 					host: !pg.ambiguousCharacters.isEmpty && !confirmedHost.isEmpty ? confirmedHost : pg.host,
 					port: pg.port,
 					database: pg.database,
-					role: pg.username
+					role: pg.username,
+					isSuperuserOverride: pg.isSuperuserRole && allowSuperuserRoleOverride
 				)
 			}
 			if let existing = existingBinding, case .postgresql(let pgSpec) = existing.spec {
@@ -1237,7 +1257,7 @@ struct BrokerConversionSheet: View {
 			if trustPreset == "custom-ca", !Self.isValidCustomCaPem(customCaPem) {
 				return false
 			}
-			if existingBinding != nil { return true }
+			if existingBinding != nil && target.prefilledReplacementSecret == nil { return true }
 			guard let pg = parsedPG else { return false }
 			if !pg.ambiguousCharacters.isEmpty {
 				guard confirmedHost.trimmingCharacters(in: .whitespaces).lowercased() == pg.host.lowercased() else {
@@ -1296,7 +1316,8 @@ struct BrokerConversionSheet: View {
 	}
 
 	private func initializeState() {
-		defer { snapshotFormBaseline() }
+		var skipBaselineSnapshot = false
+		defer { if !skipBaselineSnapshot { snapshotFormBaseline() } }
 		customCaPem = ""
 		enteredSecretValue = ""
 		allowSuperuserRoleOverride = false
@@ -1394,6 +1415,38 @@ struct BrokerConversionSheet: View {
 					customPlaceholderPrefix = prefix
 				}
 			}
+			if let replacement = target.prefilledReplacementSecret,
+				case .postgresql = existing.spec
+			{
+				selectedActionId = BrokerTaskCatalog.postgresqlReadOnlyActionId
+				enteredSecretValue = replacement
+				reparsePostgresInput(replacement)
+			}
+			if let proposed = target.prefilledProposal {
+				// Snapshot the currently approved scope as baseline before applying
+				// the proposed scope so path/placement edits commit cleanly on Save.
+				snapshotFormBaseline()
+				skipBaselineSnapshot = true
+				applyProposal(proposed)
+			}
+			return
+		}
+
+		let resolvedRequest = BrokerRequests.resolve(
+			key: target.key,
+			inEnvironment: target.environment,
+			project: project,
+			folder: folder,
+			protection: store.protectionRecords[project.id],
+			brokeredBindings: store.brokerBindings(for: project.id),
+			schemaOverview: schemaOverview
+		)
+		if let proposal = target.prefilledProposal ?? resolvedRequest?.proposal {
+			applyProposal(proposal)
+			let raw = currentRawValue
+			if case .postgresql = proposal, let pg = PostgresCredentialParser.parse(raw) {
+				applyParsedPostgres(pg)
+			}
 			return
 		}
 
@@ -1436,6 +1489,65 @@ struct BrokerConversionSheet: View {
 		}
 	}
 
+	private func applyProposal(_ proposal: BrokerRequestProposal) {
+		switch proposal {
+		case .postgresql(let pg):
+			selectedProviderId = BrokerTaskCatalog.postgresqlProviderId
+			selectedActionId = pg.actionId
+		case .http(let http):
+			if let presetId = http.presetId,
+				let matched = BrokerTaskCatalog.provider(for: presetId)
+			{
+				selectedProviderId = matched.id
+				selectedActionId = http.actionId ?? matched.tasks[0].id
+			} else {
+				selectedProviderId = BrokerTaskCatalog.customProviderId
+				selectedActionId = BrokerTaskCatalog.customActionId
+			}
+			hostsText = http.hosts.joined(separator: "\n")
+			stickyAdminClass = stickyAdminClass || http.isAdminClass
+			if let firstPlacement = http.placements.first {
+				switch firstPlacement {
+				case .authorizationBearer, .rawAuthorization, .authorizationScheme:
+					placementChoice = .bearer
+				case .header(let name):
+					placementChoice = .header
+					headerName = name
+				case .basicUsername:
+					placementChoice = .basicUsername
+				case .basicPassword(let user):
+					placementChoice = .basicPassword
+					basicUsername = user ?? ""
+				case .queryParam(let name, let prefix):
+					placementChoice = .query
+					queryParam = name
+					pathPrefix = prefix ?? ""
+				case .websocketJsonField(let prefix, _, _):
+					placementChoice = .header
+					pathPrefix = prefix
+				}
+			}
+			if let zone = http.cloudflareZoneId {
+				cloudflareZoneId = zone
+			}
+			switch http.pathPolicy {
+			case .allowList(let rules):
+				if let first = rules.first {
+					pathPrefix = first.pathPrefix
+					httpMethodScope = HttpMethodScope.from(methods: first.methods)
+					pathExactMatch = first.exact
+					if http.cloudflareZoneId != nil {
+						lastGeneratedCloudflarePath = first.pathPrefix
+					}
+				}
+			case .denyList:
+				pathPrefix = ""
+				httpMethodScope = .allMethods
+				pathExactMatch = false
+			}
+		}
+	}
+
 	private func applyParsedPostgres(_ pg: ParsedPostgresCredential) {
 		parsedPG = pg
 		pgParseError = nil
@@ -1462,19 +1574,26 @@ struct BrokerConversionSheet: View {
 	}
 
 	private func reparsePostgresInput(_ raw: String) {
+		let previousTarget = parsedPG.map { ($0.host.lowercased(), $0.port, $0.database, $0.username) }
 		let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
 		guard !trimmed.isEmpty else {
 			parsedPG = nil
 			pgParseError = nil
 			aliasMatches = []
+			allowSuperuserRoleOverride = false
 			return
 		}
 		if let pg = PostgresCredentialParser.parse(trimmed) {
+			let nextTarget = (pg.host.lowercased(), pg.port, pg.database, pg.username)
+			if previousTarget == nil || previousTarget! != nextTarget {
+				allowSuperuserRoleOverride = false
+			}
 			applyParsedPostgres(pg)
 		} else {
 			parsedPG = nil
 			pgParseError = "Enter a valid single-host PostgreSQL URI (postgresql://user:pass@host:5432/db), keyword/value string, or jdbc:postgresql URL."
 			aliasMatches = []
+			allowSuperuserRoleOverride = false
 		}
 	}
 
@@ -1515,7 +1634,9 @@ struct BrokerConversionSheet: View {
 		previousAppliedPathPrefix = nextPath
 		httpMethodScope = .getOnly
 		pathExactMatch = true
-		snapshotFormBaseline()
+		if existingBinding == nil {
+			snapshotFormBaseline()
+		}
 	}
 
 	private func scanDiskMatches() async {
@@ -1843,6 +1964,53 @@ struct BrokerConversionSheet: View {
 
 			if let existing = existingBinding {
 				var updated = existing
+				if case .postgresql(let existingPg) = existing.spec,
+					target.prefilledReplacementSecret != nil,
+					let pg = parsedPG
+				{
+					let effectiveHost = !pg.ambiguousCharacters.isEmpty
+						? confirmedHost.trimmingCharacters(in: .whitespaces)
+						: pg.host
+					let syntax: ProjectBindingsRecord.PgUrlSyntax = switch pg.rawForm {
+					case .uri: .uri
+					case .keywordValue: .keywordValue
+					case .jdbc: .jdbc
+					}
+					let pgSpec = ProjectBindingsRecord.PostgresqlBinding(
+						host: effectiveHost,
+						port: pg.port,
+						database: pg.database,
+						user: pg.username,
+						provider: pg.provider,
+						mode: pg.connectionMode,
+						urlSyntax: syntax,
+						keptParams: pg.keptParameters,
+						upstreamAuth: pg.upstreamAuth,
+						requireChannelBinding: pg.requireChannelBinding,
+						requireAuth: pg.requireAuth,
+						plaintextLoopback: pg.plaintextLoopback,
+						trust: resolvePgTrust(existing: existingPg.trust),
+						routingOptions: pg.routingOptions,
+						discreteKeys: existingPg.discreteKeys
+					)
+					updated.label = pg.targetLabel
+					updated.hiddenForm = pg.hiddenDisplayForm
+					updated.credentialGroup = pg.credentialGroupKey
+					updated.spec = .postgresql(pgSpec)
+					switch await store.replaceBrokeredCredential(
+						vaultId: project.id,
+						bindingId: existing.id,
+						newSecret: Self.secretBytes(from: pg.password),
+						updatedBinding: updated
+					) {
+					case .success:
+						enteredSecretValue = ""
+						dismiss()
+					case .failure(let err):
+						localError = err.localizedDescription
+					}
+					return
+				}
 				switch existing.spec {
 				case .postgresql(var pg):
 					pg.trust = resolvePgTrust(existing: pg.trust)

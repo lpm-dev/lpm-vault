@@ -139,6 +139,7 @@
 		4E54645144E48B74F8C7D81A /* VaultValueField.swift in Sources */ = {isa = PBXBuildFile; fileRef = D87985A7AD99B39946A848C4 /* VaultValueField.swift */; };
 		4F2594937CC0514ABE83290E /* KeychainService.swift in Sources */ = {isa = PBXBuildFile; fileRef = 176F614BCA46D100B0DFE439 /* KeychainService.swift */; };
 		4FEC5B4747EDBDBD66D24F79 /* VaultTypographyTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 04EF250095A599AED29C4563 /* VaultTypographyTests.swift */; };
+		5029527C7B219853E22AD241 /* BrokerRequests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2FA441A6C3DE6070DBE48669 /* BrokerRequests.swift */; };
 		508FD36166C5FEB02214E818 /* PlatformCleanupTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 79E0B68BED021F796E3F741F /* PlatformCleanupTests.swift */; };
 		50EDC5912703A874B60DA28E /* VaultBackup.swift in Sources */ = {isa = PBXBuildFile; fileRef = E966EED19EEC3B7E5C13B339 /* VaultBackup.swift */; };
 		510ECEC415D39BCD425418C8 /* ProjectEnvValueCheckTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = C56F1C37E8DD2602669FD237 /* ProjectEnvValueCheckTests.swift */; };
@@ -391,6 +392,7 @@
 		E8A8CDBF05BF844F6451A15C /* CloudflareConnector.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5C8D763AC89B67160C1E2386 /* CloudflareConnector.swift */; };
 		E8C026D0734CB85B11B282CC /* BrokerConversionEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = 65D23AD07EDA3BCB4F2D8614 /* BrokerConversionEngine.swift */; };
 		EA1C30880BFC914F606EA1AF /* VaultSmartViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = 84728C111810FE8A95A0E782 /* VaultSmartViews.swift */; };
+		EA632BE70E464756A770BF69 /* DeclarativeBrokerWorkflowTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3246A6035F2DBD5AE45559AE /* DeclarativeBrokerWorkflowTests.swift */; };
 		EA97AC63D83D1D87B237EB95 /* ProjectSettingsDraft.swift in Sources */ = {isa = PBXBuildFile; fileRef = 21F76B7B804D0A2CF7F2E851 /* ProjectSettingsDraft.swift */; };
 		EB4FF93861FFE5DA34881CC9 /* HistoryRecorder.swift in Sources */ = {isa = PBXBuildFile; fileRef = 672E93000475FB93BA17820F /* HistoryRecorder.swift */; };
 		ECB1A74EBA80E74A876DAE6D /* ValueSearchTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 065D537E5DA387B5189A085A /* ValueSearchTests.swift */; };
@@ -585,9 +587,11 @@
 		2E75A2A8B354D17791E2390F /* SheetInteractionTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SheetInteractionTests.swift; sourceTree = "<group>"; };
 		2ECA3896A678B7DAEF3EE2A3 /* ProjectEnvSchemaReview.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProjectEnvSchemaReview.swift; sourceTree = "<group>"; };
 		2F0BBE2F9D0891DC2DB71743 /* PersonalProjectCrypto.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PersonalProjectCrypto.swift; sourceTree = "<group>"; };
+		2FA441A6C3DE6070DBE48669 /* BrokerRequests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BrokerRequests.swift; sourceTree = "<group>"; };
 		3005A677D1BA50A8A6A05456 /* PublishSessionTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PublishSessionTests.swift; sourceTree = "<group>"; };
 		316A30E15E450A3F7B451AAA /* NetlifyBenchmarkTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NetlifyBenchmarkTests.swift; sourceTree = "<group>"; };
 		32206710013F97DF89BF7264 /* GitHubPublishing.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GitHubPublishing.swift; sourceTree = "<group>"; };
+		3246A6035F2DBD5AE45559AE /* DeclarativeBrokerWorkflowTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DeclarativeBrokerWorkflowTests.swift; sourceTree = "<group>"; };
 		32D44B1649C46EE483DD82A2 /* DeepLinkAndInspectorTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DeepLinkAndInspectorTests.swift; sourceTree = "<group>"; };
 		33C7D77A4843EE282AD836FE /* VaultSchemaView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VaultSchemaView.swift; sourceTree = "<group>"; };
 		3497972F299934FC734CFBC6 /* BrokerSuggestionsAndMethodPolicyTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BrokerSuggestionsAndMethodPolicyTests.swift; sourceTree = "<group>"; };
@@ -1151,6 +1155,7 @@
 				35D4657C31CF1A081D03F682 /* BoundedHTTPResponse.swift */,
 				65D23AD07EDA3BCB4F2D8614 /* BrokerConversionEngine.swift */,
 				6C146C0DCAE02D329B714D0D /* BrokeredEngine.swift */,
+				2FA441A6C3DE6070DBE48669 /* BrokerRequests.swift */,
 				18050FB7AFFA7D22977E03A8 /* BrokerSuggestions.swift */,
 				A8A22CDD63D217B6CA6CA01B /* BrokerTaskCatalog.swift */,
 				18B46BFC626BB38E8EA48E68 /* CLIFiles.swift */,
@@ -1220,6 +1225,7 @@
 				2B36ADA90129E79376810409 /* CoolifyPublishingTests.swift */,
 				0C8C6B96022C2B477B14D0DF /* CryptoInteropTests.swift */,
 				FD248A688D2DCFD4318032CF /* CurrentContractTests.swift */,
+				3246A6035F2DBD5AE45559AE /* DeclarativeBrokerWorkflowTests.swift */,
 				32D44B1649C46EE483DD82A2 /* DeepLinkAndInspectorTests.swift */,
 				6BEBE8BE1F844339F586B6ED /* DesignGalleryTests.swift */,
 				90D1C40E7E961D8CEC22A477 /* EmptyEnvironmentSyncTests.swift */,
@@ -1654,6 +1660,7 @@
 				3BD75D7FD714BC2FA731A882 /* CoolifyPublishingTests.swift in Sources */,
 				5537F30818AE6D9798D8E644 /* CryptoInteropTests.swift in Sources */,
 				1B65DFA8F8C5EE52C99C8D2D /* CurrentContractTests.swift in Sources */,
+				EA632BE70E464756A770BF69 /* DeclarativeBrokerWorkflowTests.swift in Sources */,
 				B3F4964462C410A7C942694E /* DeepLinkAndInspectorTests.swift in Sources */,
 				6DE2B6CB9C68098A7E807505 /* DesignGalleryTests.swift in Sources */,
 				D3CCA5F863C9FCB583CC9049 /* EmptyEnvironmentSyncTests.swift in Sources */,
@@ -1839,6 +1846,7 @@
 				E8C026D0734CB85B11B282CC /* BrokerConversionEngine.swift in Sources */,
 				E0E47E6D0EE2BC1EEDF50606 /* BrokerConversionSheet.swift in Sources */,
 				F8FDC907B8966D76E9D2425A /* BrokerKeychainBackend.swift in Sources */,
+				5029527C7B219853E22AD241 /* BrokerRequests.swift in Sources */,
 				AF0B28E12387B81F3539FEE4 /* BrokerSuggestions.swift in Sources */,
 				DFB7C0C14E42FD51FEDEF085 /* BrokerTaskCatalog.swift in Sources */,
 				C9A42675BCCF179D3B719E93 /* BrokeredEngine.swift in Sources */,

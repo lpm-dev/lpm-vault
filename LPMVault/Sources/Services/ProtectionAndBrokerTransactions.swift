@@ -911,6 +911,205 @@ extension SharedKeychainStore {
 		}
 	}
 
+	/// Atomically replaces the stored secret for an active brokered binding,
+	/// optionally updating its binding metadata/destination (e.g. after explicit
+	/// scope review for a PostgreSQL destination change). Preserves all other
+	/// bindings and rolls back cleanly if any write fails.
+	func replaceBrokeredCredential(
+		vaultId: String,
+		bindingId: String,
+		newSecret: SecretBytes,
+		updatedBinding: ProjectBindingsRecord.BindingRecord? = nil
+	) throws -> ProjectBindingsRecord {
+		try VaultKeychainTransactionLock.withLock {
+			try ensureRecoveredUnlocked()
+			guard let brokerStore else {
+				throw KeychainStoreError.brokered(
+					code: "brokered.store_unavailable",
+					message: "Broker Keychain group is unavailable."
+				)
+			}
+			guard EnvValidation.isSafeVaultId(vaultId) else {
+				throw KeychainStoreError.status(operation: "validate vault ID", code: errSecParam)
+			}
+			guard newSecret.count > 0 else {
+				throw KeychainStoreError.brokered(
+					code: "brokered.empty_secret",
+					message: "Enter a replacement credential before saving."
+				)
+			}
+			guard let existing = try brokerStore.readBindings(vaultId: vaultId),
+				let index = existing.record.bindings.firstIndex(where: { $0.id == bindingId })
+			else {
+				throw KeychainStoreError.brokered(
+					code: "brokered.binding_not_found",
+					message: "The brokered binding no longer exists."
+				)
+			}
+			let original = existing.record.bindings[index]
+			if case .disabled = original.state {
+				throw KeychainStoreError.brokered(
+					code: "brokered.binding_disabled",
+					message: "Cannot replace the credential for a disabled binding."
+				)
+			}
+			guard let currentMarker = try markerUnlocked(vaultId),
+				let currentProtection = try effectiveProtectionUnlocked(vaultId: vaultId)
+			else {
+				throw KeychainStoreError.brokered(
+					code: "brokered.protection_required",
+					message: "Turn on secret hiding before replacing brokered credentials."
+				)
+			}
+
+			var replacement = original
+			if let next = updatedBinding {
+				guard next.id == original.id,
+					next.environment == original.environment,
+					next.key == original.key
+				else {
+					throw KeychainStoreError.brokered(
+						code: "brokered.binding_mismatch",
+						message: "Replacement binding identity does not match the active binding."
+					)
+				}
+				replacement.label = next.label
+				replacement.hiddenForm = next.hiddenForm
+				replacement.placeholderShape = next.placeholderShape
+				replacement.policy = next.policy
+				switch (original.spec, next.spec) {
+				case (.postgresql, .postgresql(let nextPg)):
+					replacement.spec = .postgresql(nextPg)
+				case (.http(let origHttp), .http(var nextHttp)):
+					nextHttp.isAdminClass = origHttp.isAdminClass || nextHttp.isAdminClass
+					replacement.spec = .http(nextHttp)
+				default:
+					throw KeychainStoreError.brokered(
+						code: "brokered.kind_mismatch",
+						message: "Cannot change a brokered binding’s protocol kind."
+					)
+				}
+			}
+			// Replacing a held credential reactivates the binding under the new secret.
+			replacement.state = .active
+
+			var updated = existing.record
+			let nextGeneration = updated.generation + 1
+			replacement.generation = nextGeneration
+			updated.generation = nextGeneration
+			updated.bindings[index] = replacement
+
+			let rawValues = try readUnlocked(account: vaultId).map { try decodeRawEnvironments($0) } ?? [:]
+			let rawKeys = rawValues.compactMapValues { map in map.isEmpty ? nil : map.keys.sorted() }
+			let overridesAccount = try engine { try CompanionEngine.recordAccount(kind: "overrides", vaultId: vaultId) }
+			let existingOverrides = try readUnlocked(account: overridesAccount)
+			let overrideKeys = try currentOverrideKeysUnlocked(vaultId: vaultId, marker: currentMarker, record: existingOverrides)
+			let protectionData = try brokeredCall { try currentProtection.encoded() }
+			let hasCloudSync = try hasCloudSyncUnlocked(vaultId: vaultId)
+
+			let updatedBindingsData = try brokeredCall { try updated.encoded() }
+			let validated = try brokeredCall {
+				try BrokeredEngine.validateBindings(
+					vaultId: vaultId,
+					bindings: updatedBindingsData,
+					invariants: .init(
+						valuesItemExists: true,
+						rawKeys: rawKeys,
+						overrideKeys: overrideKeys,
+						protection: protectionData,
+						hasCloudSync: hasCloudSync
+					)
+				)
+			}
+
+			let previousCreds = try brokerStore.readCredentials(vaultId: vaultId)
+			var entries: [BrokeredEngine.CredentialEntry] = []
+			if let previousCreds {
+				let extracted = try brokeredCall { try BrokeredEngine.extractBase64Credentials(from: previousCreds) }
+				for entry in extracted where entry.bindingId != bindingId {
+					let rawSecret = try brokeredCall { try BrokeredEngine.decodeBase64Secret(entry.base64) }
+					entries.append(.init(bindingId: entry.bindingId, secret: rawSecret))
+				}
+			}
+			entries.append(.init(bindingId: bindingId, secret: newSecret))
+
+			let encodedCreds = try brokeredCall {
+				try BrokeredEngine.encodeCredentials(
+					vaultId: vaultId,
+					generation: nextGeneration,
+					bindings: updatedBindingsData,
+					entries: entries
+				)
+			}
+			let access = try verifiedValuesAccessUnlocked(vaultId: vaultId)
+			let txns = try brokeredCall {
+				try BrokeredEngine.planEnable(vaultId: vaultId, marker: currentMarker, mirror: validated.mirrorBytes)
+			}
+
+			try brokerStore.writeValidatedBindings(raw: updatedBindingsData, vaultId: vaultId)
+			do {
+				try brokerStore.writeCredentials(vaultId: vaultId, record: encodedCreds, access: access)
+				for tx in txns {
+					let mutations: [VaultKeychainMutation] =
+						tx.writes.map { .write(account: $0.account, data: $0.bytes) }
+						+ tx.deletes.map { .delete(account: $0) }
+					try applyVaultTransaction(mutations, history: nil)
+				}
+			} catch {
+				_ = try? brokerStore.writeValidatedBindings(raw: existing.raw, vaultId: vaultId)
+				if let previousCreds {
+					_ = try? brokerStore.writeCredentials(vaultId: vaultId, record: previousCreds, access: access)
+				}
+				throw error
+			}
+			return updated
+		}
+	}
+
+	/// Reads a single active brokered binding's raw secret bytes for explicit
+	/// local-only reveal inside the unlocked Vault UI. Never persisted, logged,
+	/// or exposed to CLI/Agent/export paths.
+	func revealBrokeredCredential(
+		vaultId: String,
+		bindingId: String
+	) throws -> SecretBytes {
+		try VaultKeychainTransactionLock.withLock {
+			try ensureRecoveredUnlocked()
+			guard let brokerStore else {
+				throw KeychainStoreError.brokered(
+					code: "brokered.store_unavailable",
+					message: "Broker Keychain group is unavailable."
+				)
+			}
+			guard EnvValidation.isSafeVaultId(vaultId) else {
+				throw KeychainStoreError.status(operation: "validate vault ID", code: errSecParam)
+			}
+			guard let existing = try brokerStore.readBindings(vaultId: vaultId),
+				let match = existing.record.bindings.first(where: { $0.id == bindingId }),
+				match.state != .disabled
+			else {
+				throw KeychainStoreError.brokered(
+					code: "brokered.binding_not_found",
+					message: "The brokered binding no longer exists."
+				)
+			}
+			guard let creds = try brokerStore.readCredentials(vaultId: vaultId) else {
+				throw KeychainStoreError.brokered(
+					code: "brokered.credentials_missing",
+					message: "Stored credential payload is missing for this binding."
+				)
+			}
+			let extracted = try brokeredCall { try BrokeredEngine.extractBase64Credentials(from: creds) }
+			guard let entry = extracted.first(where: { $0.bindingId == bindingId }) else {
+				throw KeychainStoreError.brokered(
+					code: "brokered.credentials_missing",
+					message: "Stored credential entry is missing for this binding."
+				)
+			}
+			return try brokeredCall { try BrokeredEngine.decodeBase64Secret(entry.base64) }
+		}
+	}
+
 	/// Executes the mandatory four-stage backup restore order enforced by
 	/// `lpm_env_backup_plan_restore` with full preflight, invariant validation,
 	/// local-binding preservation, stricter-policy merging, and rollback.

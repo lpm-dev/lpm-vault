@@ -1424,7 +1424,6 @@ final class VaultStore {
   var protectionRecords: [String: ProtectionRecord] = [:]
   var brokerBindingsByProject: [String: ProjectBindingsRecord] = [:]
   var protectionLoadStates: [String: ProtectionLoadState] = [:]
-  var dismissedReviewKeysByProject: [String: [String: Set<String>]] = [:]
   var agentSnapshot: AgentManageSnapshot?
   var agentManageError: String?
   var isRefreshingAgentState = false
@@ -7389,7 +7388,6 @@ final class VaultStore {
     protectionRecords.removeAll(keepingCapacity: true)
     brokerBindingsByProject.removeAll(keepingCapacity: true)
     protectionLoadStates.removeAll(keepingCapacity: true)
-    dismissedReviewKeysByProject.removeAll(keepingCapacity: true)
     agentSnapshot = nil
     agentManageError = nil
     protectionActionError = nil
