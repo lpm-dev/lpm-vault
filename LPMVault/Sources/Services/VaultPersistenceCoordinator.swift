@@ -480,6 +480,10 @@ actor VaultPersistenceCoordinator {
 		service.brokerBindingsResult(vaultId: vaultId)
 	}
 
+	func personalOverridePresence(vaultId: String) -> Result<[String: PersonalOverrideKeyPresence], KeychainError> {
+		service.personalOverridePresenceResult(vaultId: vaultId)
+	}
+
 	func protectionAndBrokerState(
 		vaultId: String
 	) -> (protection: Result<ProtectionRecord?, KeychainError>, bindings: Result<ProjectBindingsRecord?, KeychainError>) {

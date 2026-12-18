@@ -576,6 +576,7 @@ protocol KeychainServiceProtocol: Sendable {
 	func disableProtectionResult(vaultId: String) -> Result<Void, KeychainError>
 	func protectionRecordResult(vaultId: String) -> Result<ProtectionRecord?, KeychainError>
 	func brokerBindingsResult(vaultId: String) -> Result<ProjectBindingsRecord?, KeychainError>
+	func personalOverridePresenceResult(vaultId: String) -> Result<[String: PersonalOverrideKeyPresence], KeychainError>
 	func protectionAndBrokerStateResult(
 		vaultId: String
 	) -> (protection: Result<ProtectionRecord?, KeychainError>, bindings: Result<ProjectBindingsRecord?, KeychainError>)
@@ -655,6 +656,7 @@ extension KeychainServiceProtocol {
 	}
 	func protectionRecordResult(vaultId: String) -> Result<ProtectionRecord?, KeychainError> { .success(nil) }
 	func brokerBindingsResult(vaultId: String) -> Result<ProjectBindingsRecord?, KeychainError> { .success(nil) }
+	func personalOverridePresenceResult(vaultId: String) -> Result<[String: PersonalOverrideKeyPresence], KeychainError> { .success([:]) }
 	func protectionAndBrokerStateResult(
 		vaultId: String
 	) -> (protection: Result<ProtectionRecord?, KeychainError>, bindings: Result<ProjectBindingsRecord?, KeychainError>) {
@@ -4597,6 +4599,18 @@ final class KeychainService: KeychainServiceProtocol, @unchecked Sendable {
 			})
 		} catch let error as KeychainStoreError { return .failure(keychainError(from: error)) }
 		catch let error as BrokeredEngine.Failure { return .failure(.brokered(code: error.code, message: error.message)) }
+		catch { return .failure(.unexpectedStatus(errSecInternalComponent)) }
+	}
+
+	func personalOverridePresenceResult(vaultId: String) -> Result<[String: PersonalOverrideKeyPresence], KeychainError> {
+		guard EnvValidation.isSafeVaultId(vaultId) else { return .failure(.accessDenied) }
+		do {
+			return .success(try VaultKeychainTransactionLock.withLock {
+				try store.ensureRecoveredUnlocked()
+				return try store.personalOverridePresenceUnlocked(vaultId: vaultId)
+			})
+		} catch let error as KeychainStoreError { return .failure(keychainError(from: error)) }
+		catch let error as OverridesEngine.Failure { return .failure(.brokered(code: error.code, message: error.message)) }
 		catch { return .failure(.unexpectedStatus(errSecInternalComponent)) }
 	}
 

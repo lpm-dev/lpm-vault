@@ -1433,6 +1433,59 @@ final class VaultStore {
   var isUpdatingProtection: Bool { protectionMutationCount > 0 }
   var protectionActionError: String?
   @ObservationIgnored var agentManageClient: any AgentManaging = AgentManageClient.shared
+  private(set) var pendingDeepLink = VaultPendingDeepLinkBuffer()
+  private(set) var activeDeepLinkTarget: VaultDeepLink.Target?
+
+  @discardableResult
+  func handleIncomingURL(_ url: URL, now: Date = Date()) -> Bool {
+    pendingDeepLink.enqueue(url, now: now)
+  }
+
+  /// Consumes any queued deep link when Vault is unlocked, no blocking edit or
+  /// sheet is open, and the target project exists in Vault's own link records.
+  /// Navigation only — never auto-reveals secret values.
+  @discardableResult
+  func consumePendingDeepLink(
+    hasBlockingUI: Bool,
+    now: Date = Date()
+  ) -> VaultDeepLink.Target? {
+    guard isUnlocked, !isShowingAccountPage, !hasBlockingUI else { return nil }
+    guard let entry = pendingDeepLink.pending else { return nil }
+    if now.timeIntervalSince(entry.receivedAt) > pendingDeepLink.ttl {
+      pendingDeepLink.clear()
+      return nil
+    }
+    guard let project = projects.first(where: { $0.id == entry.target.vaultId }) else {
+      return nil
+    }
+    guard let target = pendingDeepLink.consumeIfReady(
+      isUnlocked: isUnlocked,
+      hasBlockingUI: hasBlockingUI,
+      now: now
+    ) else { return nil }
+    activeDeepLinkTarget = target
+    selectedProjectId = project.id
+    if project.environments[target.environment] != nil {
+      selectedEnvironment = target.environment
+    } else if project.environments["default"] != nil {
+      selectedEnvironment = "default"
+    }
+    return target
+  }
+
+  func finishActiveDeepLinkTarget() {
+    activeDeepLinkTarget = nil
+  }
+
+  func loadPersonalOverridePresence(for projectId: String) async -> [String: PersonalOverrideKeyPresence] {
+    guard isUnlocked else { return [:] }
+    switch await persistence.personalOverridePresence(vaultId: projectId) {
+    case .success(let presence):
+      return presence
+    case .failure:
+      return [:]
+    }
+  }
   @ObservationIgnored var protectionLoadTask: Task<Void, Never>?
   @ObservationIgnored var protectionLoadGenerations: [String: UInt64] = [:]
   @ObservationIgnored var agentVaultInvalidationGenerations: [String: UInt64] = [:]

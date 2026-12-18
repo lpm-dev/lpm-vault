@@ -339,6 +339,8 @@ struct VaultWorkspaceView: View {
 		.modifier(VaultSyncCommands(isAvailable: { project != nil && !hostWindow.hasAttachedSheet },
 			onPull: presentPullConfirmation, onPush: presentPushConfirmation))
 		.onChange(of: store.selectedProjectId) { _, _ in resetProjectPresentation() }
+		.onChange(of: deepLinkReadinessKey) { _, _ in applyPendingDeepLinkIfReady() }
+		.onAppear { applyPendingDeepLinkIfReady() }
 		// A row is pointed out on its page; it isn't again once the page is left.
 		.onChange(of: mode) { _, mode in if mode != .schema { schemaMark = nil } }
 		.task(id: store.selectedProjectId) { store.reloadKeyDescriptions() }
@@ -1702,6 +1704,58 @@ struct VaultWorkspaceView: View {
 		exportID = nil
 		resetCopyPresentation()
 		if let request = store.valueSearch.openRequest, request.changedProject { showOpenedValue(request) }
+		if let target = store.activeDeepLinkTarget, target.vaultId == store.selectedProjectId {
+			showDeepLinkTarget(target)
+		}
+	}
+
+	private struct DeepLinkReadinessKey: Equatable {
+		let isUnlocked: Bool
+		let pendingTarget: VaultDeepLink.Target?
+		let projectIDs: [String]
+		let hasBlockingUI: Bool
+	}
+
+	private var hasBlockingDeepLinkUI: Bool {
+		hostWindow.hasAttachedSheet
+			|| importRequest != nil
+			|| brokerConversionTarget != nil
+			|| !store.keyDrafts.drafts.isEmpty
+	}
+
+	private var deepLinkReadinessKey: DeepLinkReadinessKey {
+		DeepLinkReadinessKey(
+			isUnlocked: store.isUnlocked,
+			pendingTarget: store.pendingDeepLink.pending?.target,
+			projectIDs: store.projects.map(\.id),
+			hasBlockingUI: hasBlockingDeepLinkUI
+		)
+	}
+
+	private func applyPendingDeepLinkIfReady() {
+		guard let target = store.consumePendingDeepLink(hasBlockingUI: hasBlockingDeepLinkUI) else {
+			return
+		}
+		if store.selectedProjectId == target.vaultId {
+			showDeepLinkTarget(target)
+		}
+	}
+
+	/// Applies a validated deep link as navigation-only: never reveals values.
+	private func showDeepLinkTarget(_ target: VaultDeepLink.Target) {
+		guard let project, project.id == target.vaultId else { return }
+		store.finishActiveDeepLinkTarget()
+		searchText = ""
+		filter = .all
+		environmentViewMode = .table
+		if project.environments[target.environment] != nil {
+			store.selectedEnvironment = target.environment
+			mode = .environment(target.environment)
+		} else {
+			mode = .matrix
+		}
+		selectedKey = target.key
+		showsInspector = true
 	}
 
 	private func revealedKeysBinding(for project: VaultProject) -> Binding<Set<String>> {

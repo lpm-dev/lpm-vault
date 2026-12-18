@@ -56,7 +56,8 @@ struct VaultInspectorView: View {
 		return nil
 	}
 
-	/// A key stays editable while any environment has it, a broker binding owns it, or the draft adds it somewhere.
+	/// A key stays editable while any environment has it, a broker binding owns it,
+	/// the schema declares it, or the draft adds it somewhere.
 	private func isEditable(_ key: String) -> Bool {
 		project.environments.values.contains { $0[key] != nil }
 			|| store.brokerBindings(for: project.id).contains { binding in
@@ -67,6 +68,7 @@ struct VaultInspectorView: View {
 					return false
 				}()
 			}
+			|| (try? store.keyDescriptions[project.id]?.rules.get().keys.contains(key)) == true
 			|| store.keyDrafts.draft(VaultKeyDraft.ID(projectID: project.id, key: key)).map { !$0.isOrphaned } == true
 	}
 
@@ -138,6 +140,7 @@ private struct VaultKeyEditor: View {
 	@State private var focusedValue: String?
 	/// The environment whose value the generator is making, from its field's More menu.
 	@State private var generatingEnvironment: String?
+	@State private var personalOverrides: [String: PersonalOverrideKeyPresence] = [:]
 	/// The environment whose value's More menu is showing.
 	@State private var moreMenuEnvironment: String?
 	/// Whether the menu of environments to delete the key from is showing.
@@ -194,6 +197,8 @@ private struct VaultKeyEditor: View {
 					VaultHairline()
 					valuesSection(draft, cards: cards, checks: checks)
 					VaultHairline()
+					storedOnThisMacSection(checks)
+					VaultHairline()
 					rulesSection(checks)
 					descriptionSection(draft, descriptions: descriptions)
 					VaultHairline()
@@ -209,6 +214,9 @@ private struct VaultKeyEditor: View {
 		}
 		.background(VaultEscapeResponder(onEscape: onClose))
 		.task(id: checkInput) { await checkEdits(checkInput) }
+		.task(id: project.id) {
+			personalOverrides = await store.loadPersonalOverridePresence(for: project.id)
+		}
 		.task(id: secrecyInput) {
 			let input = secrecyInput
 			looksSecret = await ValueSecrecyRules(overview: input.schema?.overview).anyLooksSecret(key: input.key, values: input.values.map(\.text))
@@ -972,6 +980,89 @@ private struct VaultKeyEditor: View {
 			.foregroundStyle(VaultPalette.accentForeground)
 			.fixedSize()
 			.vaultPointingHand()
+	}
+
+	private func storedOnThisMacSummary() -> VaultStoredOnThisMacSummary {
+		let activeEnv = singleEnvironment ?? store.selectedEnvironment
+		let rule: ProjectEnvSchemaOverview.Rule? = {
+			guard case .loaded(let savedOverview, _)? = store.keyDescriptions[project.id]?.schema else {
+				return nil
+			}
+			return (currentPreview?.rules ?? savedOverview).rule(for: checkedKey)
+		}()
+		let isProtected = store.isProjectProtected(project.id)
+		let isExplicitlyPublic = store.publicKeysInProtection(in: activeEnv, projectId: project.id).contains(checkedKey)
+		let hasSchemaDefault = rule?.badges.contains(where: { $0.text.hasPrefix("Default:") || $0.text == "Scoped defaults" }) == true
+		return VaultStoredOnThisMacSummary.build(
+			key: checkedKey,
+			environment: activeEnv,
+			environments: project.environments,
+			overrides: personalOverrides,
+			brokerBindings: store.brokerBindings(for: project.id),
+			isProtected: isProtected,
+			isExplicitlyPublic: isExplicitlyPublic,
+			isSchemaSecret: rule?.isSecret ?? false,
+			hasSchemaDefault: hasSchemaDefault
+		)
+	}
+
+	/// Effective-value breakdown for what is stored locally on this Mac.
+	@ViewBuilder
+	private func storedOnThisMacSection(_ checks: VaultValueCheckPresentation) -> some View {
+		let summary = storedOnThisMacSummary()
+		let activeEnv = summary.environment
+		VStack(alignment: .leading, spacing: 8) {
+			HStack(spacing: 6) {
+				Text("STORED ON THIS MAC")
+					.vaultSectionLabel()
+				Spacer(minLength: 4)
+				Text(summary.setupStatus.rawValue)
+					.font(.system(size: 10.5, weight: .semibold))
+					.padding(.horizontal, 6)
+					.padding(.vertical, 2)
+					.background(
+						Capsule()
+							.fill(storedStatusColor(summary.setupStatus).opacity(0.14))
+					)
+					.foregroundStyle(storedStatusColor(summary.setupStatus))
+			}
+			VStack(alignment: .leading, spacing: 4) {
+				Text(summary.winnerLabel)
+					.font(.system(size: 12, weight: .medium))
+					.foregroundStyle(VaultPalette.textPrimary)
+				if let fallbackNote = summary.fallbackNote {
+					Text(fallbackNote)
+						.font(.system(size: 11))
+						.foregroundStyle(VaultPalette.textSecondary)
+				}
+				if let overrideNote = summary.overrideNote {
+					Text(overrideNote)
+						.font(.system(size: 11))
+						.foregroundStyle(VaultPalette.textSecondary)
+				}
+				Text("Vault shows values stored on this Mac. Shell variables, .env files, and task filters apply at run time via lpm env inspect.")
+					.font(.system(size: 10.5))
+					.foregroundStyle(VaultPalette.textTertiary)
+				if summary.setupStatus == .missing && project.environments[activeEnv] != nil {
+					Button("Add value in \(activeEnv)") {
+						onAddElsewhere(key, activeEnv)
+					}
+					.buttonStyle(.link)
+					.font(.system(size: 11.5, weight: .medium))
+				}
+			}
+		}
+		.padding(.horizontal, 16)
+		.padding(.vertical, 12)
+	}
+
+	private func storedStatusColor(_ status: VaultStoredOnThisMacSummary.SetupStatus) -> Color {
+		switch status {
+		case .throughLPM: VaultPalette.accent
+		case .hidden: VaultPalette.textSecondary
+		case .public: Color.green
+		case .missing: Color.orange
+		}
 	}
 
 	/// The key's rules from lpm.json, read-only; the Schema page edits them.
