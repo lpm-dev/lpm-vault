@@ -89,7 +89,7 @@ struct BackupFormatTests {
 			project("hidden-vault", name: "hidden-vault", folder: nil, hidden: true),
 		], app: app).encoded())
 		let file = try BackupEngine.seal(payload: written.bytes, passphrase: Self.strong).get()
-		#expect(try BackupEngine.inspect(file).get() == 1)
+		#expect(try BackupEngine.inspect(file).get() == 2)
 		let opened = try BackupEngine.open(file, passphrase: Self.strong).get()
 		#expect(text(opened) == text(written))
 		#expect(BackupEngine.open(file, passphrase: Self.strong + " ").failure == .wrongPassphrase)
@@ -260,7 +260,9 @@ struct BackupAppSectionTests {
 
 	@Test("unknown or missing fields, newer versions, and icons without settings are refused")
 	func strictness() throws {
-		#expect(throws: BackupAppSection.DecodingError.newerVersion) { try read(#"{"version":3,"future":true}"#) }
+		#expect(throws: BackupAppSection.DecodingError.newerVersion) {
+			try read(#"{"version":\#(BackupAppSection.version + 1),"future":true}"#)
+		}
 		for text in [
 			#"{"version":1,"extra":1}"#,
 			#"{"version":1.0}"#,

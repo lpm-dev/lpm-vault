@@ -11,6 +11,9 @@ enum CompanionEngine {
 	/// whose damage never blocks values and which no backup carries.
 	static let localHistoryFeatures: Set<String> = ["history", "history-off"]
 
+	/// Features whose policy and bindings are carried by format v2 backups.
+	static let carriedBackupFeatures: Set<String> = ["protected", "brokered"]
+
 	/// Why the engine refused a request or couldn't answer it.
 	struct Failure: Error, Equatable, Sendable {
 		let code: String
@@ -108,6 +111,7 @@ enum CompanionEngine {
 
 		let marker: MarkerState
 		let state: ProjectState?
+		let restorePhase: String?
 		let needsResume: Bool
 		let level: Level?
 		let unsupported: Unsupported?
@@ -118,6 +122,77 @@ enum CompanionEngine {
 		/// needs one.
 		let repairs: [Repair]
 		let allows: Allows
+		let readsOverrides: Bool
+		let readsProtection: Bool
+		let readsBrokered: Bool
+
+		init(
+			marker: MarkerState,
+			state: ProjectState?,
+			restorePhase: String? = nil,
+			needsResume: Bool,
+			level: Level?,
+			unsupported: Unsupported?,
+			features: [Feature],
+			damage: [Damage],
+			repairs: [Repair],
+			allows: Allows,
+			readsOverrides: Bool = false,
+			readsProtection: Bool = false,
+			readsBrokered: Bool = false
+		) {
+			self.marker = marker
+			self.state = state
+			self.restorePhase = restorePhase
+			self.needsResume = needsResume
+			self.level = level
+			self.unsupported = unsupported
+			self.features = features
+			self.damage = damage
+			self.repairs = repairs
+			self.allows = allows
+			self.readsOverrides = readsOverrides
+			self.readsProtection = readsProtection
+			self.readsBrokered = readsBrokered
+		}
+
+		private enum CodingKeys: String, CodingKey {
+			case marker, state, restorePhase, needsResume, level, unsupported, features, damage, repairs, allows
+			case readsOverrides, readsProtection, readsBrokered
+		}
+
+		init(from decoder: any Decoder) throws {
+			let container = try decoder.container(keyedBy: CodingKeys.self)
+			marker = try container.decode(MarkerState.self, forKey: .marker)
+			state = try container.decodeIfPresent(ProjectState.self, forKey: .state)
+			restorePhase = try container.decodeIfPresent(String.self, forKey: .restorePhase)
+			needsResume = try container.decode(Bool.self, forKey: .needsResume)
+			level = try container.decodeIfPresent(Level.self, forKey: .level)
+			unsupported = try container.decodeIfPresent(Unsupported.self, forKey: .unsupported)
+			features = try container.decode([Feature].self, forKey: .features)
+			damage = try container.decode([Damage].self, forKey: .damage)
+			repairs = try container.decode([Repair].self, forKey: .repairs)
+			allows = try container.decode(Allows.self, forKey: .allows)
+			readsOverrides = try container.decodeIfPresent(Bool.self, forKey: .readsOverrides) ?? false
+			readsProtection = try container.decodeIfPresent(Bool.self, forKey: .readsProtection) ?? false
+			readsBrokered = try container.decodeIfPresent(Bool.self, forKey: .readsBrokered) ?? false
+		}
+	}
+
+	/// A companion record read in the same lock scope (present bytes, or nil when absent).
+	struct ObservedRecord: Encodable, Equatable, Sendable {
+		let bytes: Data?
+
+		func encode(to encoder: any Encoder) throws {
+			var container = encoder.container(keyedBy: CodingKeys.self)
+			if let bytes {
+				try container.encode(bytes, forKey: .bytes)
+			} else {
+				try container.encodeNil(forKey: .bytes)
+			}
+		}
+
+		private enum CodingKeys: String, CodingKey { case bytes }
 	}
 
 	/// What a caller saw of one project inside one lock scope.
@@ -126,11 +201,19 @@ enum CompanionEngine {
 		var marker: Data?
 		/// A names-only listing taken in the same lock scope, nil without one.
 		var inventory: [String]?
+		/// Personal overrides record when read in this scope.
+		var overrides: ObservedRecord?
+		/// Protection record when read in this scope.
+		var protection: ObservedRecord?
+		/// Brokered mirror record when read in this scope.
+		var brokered: ObservedRecord?
 		/// Why the project's access was found damaged, if it was.
 		var accessDamage: String?
 		/// Why a resume found the project's interrupted step can never be
 		/// finished, if it did.
 		var unfinished: String?
+		/// Whether the project's values item exists (nil when unknown).
+		var hasValues: Bool?
 	}
 
 	enum PlanAction: String, Encodable, Sendable {
@@ -242,6 +325,11 @@ enum CompanionEngine {
 		try accountNames([.init(role: .marker, vaultId: vaultId, kind: nil, part: nil)])[0]
 	}
 
+	/// A companion record's account name for `kind` and `vaultId`.
+	static func recordAccount(kind: String, vaultId: String, part: Int? = nil) throws(Failure) -> String {
+		try accountNames([.init(role: .record, vaultId: vaultId, kind: kind, part: part)])[0]
+	}
+
 	struct AccountSpec: Encodable, Sendable {
 		let role: Role
 		let vaultId: String
@@ -262,15 +350,23 @@ enum CompanionEngine {
 			let vaultId: String
 			let marker: Data?
 			let inventory: [String]?
+			let overrides: ObservedRecord?
+			let protection: ObservedRecord?
+			let brokered: ObservedRecord?
 			let accessDamage: String?
 			let unfinished: String?
+			let hasValues: Bool?
 		}
 		return try call(lpm_env_companion_assess, Request(
 			vaultId: vaultId,
 			marker: observed.marker,
 			inventory: observed.inventory,
+			overrides: observed.overrides,
+			protection: observed.protection,
+			brokered: observed.brokered,
 			accessDamage: observed.accessDamage,
-			unfinished: observed.unfinished
+			unfinished: observed.unfinished,
+			hasValues: observed.hasValues
 		))
 	}
 

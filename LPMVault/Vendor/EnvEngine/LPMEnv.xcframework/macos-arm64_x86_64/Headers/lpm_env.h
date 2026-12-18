@@ -9,6 +9,7 @@
 #define LPM_ENV_SEAL_INPUT_LIMIT (64 * 1024)
 #define LPM_ENV_BACKUP_FILE_LIMIT (64 * 1024 * 1024)
 #define LPM_ENV_BACKUP_PASSPHRASE_LIMIT (4 * 1024)
+#define LPM_ENV_BACKUP_RESTORE_PLAN_INPUT_LIMIT (8 * 1024 * 1024)
 #define LPM_ENV_HISTORY_INPUT_LIMIT (4 * 1024 * 1024)
 #define LPM_ENV_OVERRIDES_INPUT_LIMIT (16 * 1024 * 1024)
 
@@ -126,7 +127,8 @@ LPMEnvResult lpm_env_prepare_home(const uint8_t *home, size_t home_length);
 /* The project the CLI's env commands act on for `folder`: the nearest directory at
  * or above it with a package.json or lpm.json, stopping before `user_home`, else
  * `folder`. Output {root, isProject, stateIsHome}; stateIsHome means the project's
- * .lpm is the LPM home at `home`, where project state must not be kept.
+ * .lpm is an LPM home, where project state must not be kept: the one at `home`, or
+ * the default one in `user_home` while no project lives there.
  * status: 0=found, 2=invalid input, 3=panic. */
 LPMEnvResult lpm_env_project_root(const uint8_t *folder, size_t folder_length,
                                 const uint8_t *user_home, size_t user_home_length,
@@ -207,7 +209,11 @@ LPMEnvResult lpm_env_backup_open(const uint8_t *file, size_t file_length,
  *   2 live sharing key, 3 pending sharing key: account digest (32 bytes), key as
  *     44 standard base64 digits;
  *   4 legacy wrapping key: key as 64 lowercase hex digits;
- *   5 key floor: name digest (32 bytes), version as a big-endian uint32.
+ *   5 key floor: name digest (32 bytes), version as a big-endian uint32;
+ *   6 broker credential (format v2, up to 1024 entries): vault_id length
+ *     (big-endian uint16), vault_id bytes, binding_id length (big-endian
+ *     uint16), binding_id bytes, credential length (big-endian uint32),
+ *     canonical standard base64 credential bytes.
  * Keys and floors are written as their stores keep them; an account digest's hex
  * is its store account (sharing keys under "__x25519_private_key__." and its
  * ".pending" form), and a floor's is its file name after
@@ -217,6 +223,31 @@ LPMEnvResult lpm_env_backup_open_split(const uint8_t *file, size_t file_length,
                                      const uint8_t *passphrase, size_t passphrase_length,
                                      size_t *payload_offset, size_t *payload_length,
                                      size_t *keys_offset, size_t *keys_length);
+/* Validate a backup restore against local project protection/conversion states
+ * on this Mac and return the mandatory four-stage restore order. Stage 1
+ * (`protectionAndMarker`) writes the active `protected` marker first and then
+ * the protection record directly (never staged or replaced via
+ * `marker.restore`).
+ * Input {backupProjects: [{vaultId, hasRawValues, rawKeys?: {env: [KEY]},
+ * hasBrokerItems, hasProtection, backupGeneration?}], localProjects:
+ * [{vaultId, exists, isProtected, isConverted, convertedKeys?: {env: [KEY]},
+ * stateUnknown, localGeneration?}]}, at most LPM_ENV_BACKUP_RESTORE_PLAN_INPUT_LIMIT
+ * bytes (at most 10000 projects per list and 100000 total keys). Every backup
+ * project must have an explicit localProjects entry (pass exists: false when
+ * absent from this Mac) or planning fails closed with backup.unknown_local_state;
+ * each protected side requires a non-zero generation (backupGeneration when
+ * hasProtection is true, localGeneration when exists and locally protected),
+ * and writeGenerations[vaultId] returns max(local, backup) + 1.
+ * Output {stages: ["protectionAndMarker", "stageDisabledBrokerItems",
+ * "writeValues", "activateBrokerItems"], projects: [vaultId], writeGenerations:
+ * {vaultId: generation}}. Status 2 refuses malformed JSON, missing required
+ * fields, or invalid vault/env/key/generation values without echoing input.
+ * Status 5 refuses with backup.too_large, backup.too_many_projects,
+ * backup.duplicate_project {vaultId}, backup.inconsistent_project {vaultId},
+ * backup.unknown_local_state {vaultId}, backup.protected_project_downgrade
+ * {vaultId}, or backup.converted_project_raw_values {vaultId}.
+ * status: 0=planned, 2=invalid input, 3=panic, 5=refused. */
+LPMEnvResult lpm_env_backup_plan_restore(const uint8_t *input, size_t length);
 /* Companion storage: records kept next to an env project's values item in the
  * shared credential store, with a feature marker, decided exactly as the CLI
  * decides them. Nothing here reads or writes a store. Each function takes one
@@ -238,10 +269,12 @@ LPMEnvResult lpm_env_companion_account_names(const uint8_t *input, size_t input_
  * scope. Input {vaultId, marker: bytes | null (absent), inventory?: [names] from a
  * names-only listing in the same scope (other projects' names are ignored),
  * overrides?: {bytes: bytes | null} when the overrides record was read, found or
- * not, accessDamage?: why access was found damaged, unfinished?: why a resume
- * found the interrupted step can never be finished, hasValues?: whether the
- * values item exists, which a caller that doesn't read overrides may leave out,
- * as unknown}. Output {marker: "absent" |
+ * not, protection?: {bytes: bytes | null} when the protection record was read,
+ * found or not, brokered?: {bytes: bytes | null} when the brokered mirror record
+ * was read, found or not, accessDamage?: why access was found damaged,
+ * unfinished?: why a resume found the interrupted step can never be finished,
+ * hasValues?: whether the values item exists, which a caller that reads neither
+ * overrides nor protection may leave out, as unknown}. Output {marker: "absent" |
  * "invalid" | "valid", state, restorePhase, needsResume, level: "ignore" |
  * "readOnly" | "refuse" (null unless valid), unsupported: {feature, version,
  * level} | null, features: [{name, version, ifUnsupported, kinds, state,
@@ -250,12 +283,16 @@ LPMEnvResult lpm_env_companion_account_names(const uint8_t *input, size_t input_
  * reason?, repair:
  * {action: "discardProject" | "removeFeature" | "removeUnlisted", feature?} |
  * null}], repairs: [{action, feature?}], allows: {readExcludingOverrides,
- * readApplyingOverrides, write}, readsOverrides}. readsOverrides says whether
- * the client reads the overrides record, with the values' approval, and
- * assesses again with it: only when the record's contents decide part of the
- * assessment, inventory shows the record, hasValues is true, and neither
- * accessDamage nor unfinished is given. A record given otherwise is ignored,
- * so its contents never count.
+ * readApplyingOverrides, write}, readsOverrides, readsProtection, readsBrokered}.
+ * readsOverrides says whether the client reads the overrides record, with the
+ * values' approval, and assesses again with it: only when the record's contents
+ * decide part of the assessment, inventory shows the record, hasValues is true,
+ * and neither accessDamage nor unfinished is given. readsProtection says the same
+ * for the protection record (which follows values), only when protected is active
+ * at a supported schema version. readsBrokered says the same for the brokered
+ * mirror record (open access), when protected is active at a supported schema
+ * version and inventory shows the brokered record. A record given otherwise is
+ * ignored, so its contents never count.
  * repairs lists what sets every damage right, each once in the order found: a
  * discardProject alone when any damage needs one, none for damaged access.
  * allows applies the operation matrix to the marker and to every damage listed,
@@ -308,6 +345,69 @@ LPMEnvResult lpm_env_companion_check_move(const uint8_t *input, size_t input_len
  * status: 0=passes, 2=companion.missing_marker or companion.missing_names,
  * 5=refused. */
 LPMEnvResult lpm_env_companion_check_transaction(const uint8_t *input, size_t input_length);
+/* Level-3 brokered credential engine helpers. Each function takes one UTF-8 JSON
+ * document of at most LPM_ENV_INPUT_LIMIT bytes; stored records travel as
+ * standard base64 strings. Nothing here reads or writes a store. Common status
+ * codes: 0=ok, 2=invalid input ({abiVersion, code: "brokered.invalid_input" |
+ * "brokered.invalid_account"}), 3=engine panic ("env.engine_panic"), 4=output
+ * budget exceeded ("env.output_budget"), 5=refused ({abiVersion, code:
+ * "brokered.<reason>", message}).
+ *
+ * Spell and parse broker-group Keychain accounts (bindings:<b64url>,
+ * credentials:<b64url>, protection:<b64url>, session-log).
+ * Input {spell?: [{role: "bindings" | "credentials" | "protection" |
+ * "sessionLog", vaultId?}], parse?: [name]}.
+ * Output {abiVersion, spelled: [name], parsed: [{role, vaultId?} | null]}. */
+LPMEnvResult lpm_env_brokered_accounts(const uint8_t *input, size_t input_length);
+/* Validate ProjectBindingsRecord bytes (PostgreSQL and HTTP binding kinds),
+ * derive canonical shared brokered mirror bytes, and optionally verify an
+ * existing mirror and all values-item invariants.
+ * Input {vaultId, bindings: bytes, existingMirror?: bytes, checkInvariants?:
+ * {valuesItemExists: bool, rawKeys?: {env: [key]}, overrideKeys?: {env: [key]},
+ * protection?: bytes, hasCloudSync?: bool}}.
+ * Output {abiVersion, hasExposedBindings: bool, invariantsChecked: bool,
+ * mirror: bytes}.
+ * Refusal codes: "brokered.invalid_bindings", "brokered.mirror_mismatch",
+ * "brokered.invalid_protection", "brokered.invalid_mirror",
+ * "brokered.values_item_missing", "brokered.raw_value_shadows_brokered_key",
+ * "brokered.override_shadows_brokered_key",
+ * "brokered.brokered_key_in_public_list", "brokered.invalid_brokered_key_name",
+ * "brokered.cloud_sync_incompatible_with_brokered". */
+LPMEnvResult lpm_env_brokered_validate_bindings(const uint8_t *input, size_t input_length);
+/* Validate ProjectCredentialsRecord bytes against ProjectBindingsRecord bytes
+ * (schema, project parity, missing/orphan bindings, HTTP control-char,
+ * whitespace, and admin-class key policy).
+ * Framed ("LPMF", version 1, same wire format as local history) so secret
+ * credential bytes never enter JSON or base64 in the caller:
+ *   Field 0 JSON: {vaultId, bindings: blobIndex, credentials: blobIndex}.
+ *   Blobs: raw ProjectBindingsRecord UTF-8 JSON bytes and canonical unescaped
+ *   ProjectCredentialsRecord UTF-8 JSON bytes (no `\` escapes).
+ * Output on status 0 is an "LPMF" frame with field 0 {abiVersion,
+ * credentialCount}; errors return UTF-8 JSON {abiVersion, code, message?}.
+ * Refusal codes: "brokered.invalid_bindings", "brokered.invalid_credentials". */
+LPMEnvResult lpm_env_brokered_validate_credentials(const uint8_t *input, size_t input_length);
+/* Validate and canonically encode a ProjectCredentialsRecord from raw secret
+ * blobs so Rust remains the single authoritative serializer (no `\` escapes).
+ * Framed ("LPMF", version 1):
+ *   Field 0 JSON: {vaultId, generation, bindings: blobIndex,
+ *     entries: [{bindingId, secret: blobIndex}]}.
+ *   Blobs: raw ProjectBindingsRecord bytes and each entry's raw secret bytes.
+ * Output on status 0 is an "LPMF" frame with field 0 {abiVersion,
+ * credentials: 1, credentialCount} and blob 1 holding canonical unescaped
+ * ProjectCredentialsRecord UTF-8 JSON bytes (wiped when lpm_env_release frees
+ * the result). Refusal codes: "brokered.invalid_bindings",
+ * "brokered.invalid_credentials". */
+LPMEnvResult lpm_env_brokered_encode_credentials(const uint8_t *input, size_t input_length);
+/* Plan crash-safe marker and brokered mirror transactions for enabling/updating
+ * or disabling Level-3 brokered credentials on one project.
+ * Input {action: "enable" | "disable", vaultId, marker: bytes, mirror?: bytes
+ * (required for enable, forbidden for disable), inventory?: [name] (disable
+ * only; malformed companion-namespace names fail with status 2)}.
+ * Output {abiVersion, transactions: [{writes: [{account, bytes}], deletes:
+ * [account]}]}.
+ * Refusal codes: "brokered.invalid_marker", "brokered.invalid_mirror",
+ * "brokered.plan_refused". */
+LPMEnvResult lpm_env_brokered_plan(const uint8_t *input, size_t input_length);
 /* Local history: an encrypted record, on this Mac, of how a project's values
  * changed, decided exactly as the CLI decides it. Nothing here reads or writes
  * a store. Every function takes one frame of at most LPM_ENV_HISTORY_INPUT_LIMIT
@@ -464,8 +564,10 @@ LPMEnvResult lpm_env_overrides_read(const uint8_t *input, size_t input_length);
  * "environmentRenamed", from, to} | {action: "environmentRemoved", environment}
  * | {action: "environmentDuplicated", from, to} | {action: "environmentCreated",
  * environment} | {action: "environmentsChanged", renamed: [{from, to}],
- * removed: [environment]}]}, at most 1024 edits, with at most 1024 renames and
- * removals of environments changed together across them, and at most 131072
+ * removed: [environment]} | {action: "purge", environments?: [environment],
+ * keys?: [key], values?: [blob], tokens?: [blob]}]}, at most 1024 edits, with
+ * at most 1024 list entries across environmentsChanged and purge edits, and at
+ * most 131072
  * names; past any of them is invalid input. hasValues, which every plan
  * states, is false when the project's values item is absent: overrides live
  * beside values, so after the marker's refusals a batch that gives no key an
@@ -503,7 +605,8 @@ LPMEnvResult lpm_env_overrides_read(const uint8_t *input, size_t input_length);
  * to, moved, replaced, kept} | {kind: "notCopied", from, to, count, existing} |
  * {kind: "existing", environment, count} | {kind: "environmentsChanged",
  * moved: [{from, to, moved, replaced, kept}], removed: [{environment,
- * removed}]}. A set's value blob holds UTF-8 text: a value blob past the
+ * removed}]} | {kind: "purged", removed: [{environment, key}]}. A set's or
+ * purge's value blob holds UTF-8 text: a value blob past the
  * input's blobs, or one that isn't UTF-8, is invalid input, refused with the
  * rest of the input's shape. Refusals then come in this order: the marker's
  * (overrides.damaged, overrides.unsupported, overrides.needs_resume); each
@@ -518,7 +621,9 @@ LPMEnvResult lpm_env_overrides_read(const uint8_t *input, size_t input_length);
  * value's size), overrides.denied_name {key} (a name LPM never passes to a
  * process can't be set or unset, only removed), overrides.nul_value {key},
  * overrides.same_environment {environment},
- * overrides.environment_named_twice {environment}, overrides.too_large ({edit,
+ * overrides.environment_named_twice {environment}, overrides.token_too_short
+ * (a non-empty purge token shorter than 4 bytes; never repeated),
+ * overrides.too_large ({edit,
  * key, limit: 102400} for one value, {edit, limit: 4194304} for the values a
  * batch sets, {bytes, limit: 102400} for the record), overrides.no_values,
  * overrides.damaged, overrides.unsupported, overrides.needs_resume,

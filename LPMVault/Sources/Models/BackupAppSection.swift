@@ -5,9 +5,9 @@ import Foundation
 /// too. The CLI checks it only as JSON, so this reads it strictly, refusing
 /// anything it doesn't know, as the format asks of the app that owns it.
 struct BackupAppSection: Equatable, Sendable {
-	/// Version 2 added `Settings.preferences`; a version 1 section, which
-	/// LPM Vault still reads, has none.
-	static let version = 2
+	/// Version 2 added `Settings.preferences`; version 3 added `protection` and
+	/// `brokerBindings`. Versions 1 and 2 are still read cleanly.
+	static let version = 3
 	/// The format's own limit on projects, so nothing keyed by project passes it.
 	static let maximumProjects = 10_000
 	/// More than a 128-pixel PNG takes, which is what icons are kept as.
@@ -85,11 +85,23 @@ struct BackupAppSection: Equatable, Sendable {
 	var icons: [String: Icon] = [:]
 	/// Each project's publish destinations, by vault ID; none is empty.
 	var destinations: [String: [PublishDestination]] = [:]
+	/// Per-project secret protection policies carried in format v2 backups, by vault ID.
+	var protection: [String: ProtectionRecord] = [:]
+	/// Per-project Level-3 broker bindings carried in format v2 backups, by vault ID.
+	var brokerBindings: [String: ProjectBindingsRecord] = [:]
 
-	init(settings: Settings?, icons: [String: Icon] = [:], destinations: [String: [PublishDestination]] = [:]) {
+	init(
+		settings: Settings?,
+		icons: [String: Icon] = [:],
+		destinations: [String: [PublishDestination]] = [:],
+		protection: [String: ProtectionRecord] = [:],
+		brokerBindings: [String: ProjectBindingsRecord] = [:]
+	) {
 		self.settings = settings
 		self.icons = icons
 		self.destinations = destinations
+		self.protection = protection
+		self.brokerBindings = brokerBindings
 	}
 
 	/// The section as a backup writes it, or nil when reading it back would
@@ -120,6 +132,30 @@ struct BackupAppSection: Equatable, Sendable {
 			}
 			members.append(.init(key: "destinations", value: .object(entries)))
 		}
+		if !protection.isEmpty {
+			guard protection.count <= Self.maximumProjects else { return nil }
+			var entries: [LPMConfigJSON.Member] = []
+			for (vaultId, record) in protection.sorted(by: { $0.key < $1.key }) {
+				guard EnvValidation.isSafeVaultId(vaultId), record.vaultId == vaultId,
+					let value = try? record.jsonValue()
+				else { return nil }
+				entries.append(.init(key: vaultId, value: value))
+			}
+			members.append(.init(key: "protection", value: .object(entries)))
+		}
+		if !brokerBindings.isEmpty {
+			guard brokerBindings.count <= Self.maximumProjects else { return nil }
+			var entries: [LPMConfigJSON.Member] = []
+			for (vaultId, record) in brokerBindings.sorted(by: { $0.key < $1.key }) {
+				guard EnvValidation.isSafeVaultId(vaultId), record.vaultId == vaultId,
+					let data = try? record.encoded(),
+					(try? BrokeredEngine.validateBindings(vaultId: vaultId, bindings: data)) != nil,
+					let value = try? LPMConfigJSON(parsing: data, rejectDuplicateKeys: true)
+				else { return nil }
+				entries.append(.init(key: vaultId, value: value))
+			}
+			members.append(.init(key: "brokerBindings", value: .object(entries)))
+		}
 		return .object(members)
 	}
 
@@ -128,7 +164,10 @@ struct BackupAppSection: Equatable, Sendable {
 		else { throw .unreadable }
 		guard let version = Int(raw), version <= Self.version else { throw .newerVersion }
 		guard version >= 1, String(version) == raw else { throw .unreadable }
-		let fields = try Fields(json, required: ["version"], optional: ["settings", "icons", "destinations"])
+		let optionalFields: Set<String> = version >= 3
+			? ["settings", "icons", "destinations", "protection", "brokerBindings"]
+			: ["settings", "icons", "destinations"]
+		let fields = try Fields(json, required: ["version"], optional: optionalFields)
 		settings = try fields.optional("settings").map { json throws(DecodingError) in try Self.settings(json, version: version) }
 		icons = [:]
 		if let json = fields.optional("icons") {
@@ -143,6 +182,23 @@ struct BackupAppSection: Equatable, Sendable {
 				guard case .success(let list) = PublishingRecords.decodeDestinations(record, vaultID: vaultId), !list.isEmpty
 				else { throw .unreadable }
 				destinations[vaultId] = list
+			}
+		}
+		protection = [:]
+		if let json = fields.optional("protection") {
+			for (vaultId, value) in try Self.entries(json) {
+				guard let record = try? ProtectionRecord.parse(vaultId: vaultId, json: value) else { throw .unreadable }
+				protection[vaultId] = record
+			}
+		}
+		brokerBindings = [:]
+		if let json = fields.optional("brokerBindings") {
+			for (vaultId, value) in try Self.entries(json) {
+				guard let data = try? value.compactData(maximumBytes: 256 * 1024),
+					(try? BrokeredEngine.validateBindings(vaultId: vaultId, bindings: data)) != nil,
+					let record = try? ProjectBindingsRecord.decode(data)
+				else { throw .unreadable }
+				brokerBindings[vaultId] = record
 			}
 		}
 	}

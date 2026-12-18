@@ -50,6 +50,15 @@ final class GatedBackupKeyBackend: KeychainStoreBackend, @unchecked Sendable {
 		if pause { gate.pause() }
 		try base.add(service: service, account: account, data: data)
 	}
+	func add(service: String, account: String, data: Data, access: VaultCliAccess) throws {
+		let pause = lock.withLock {
+			let pause = armed
+			armed = false
+			return pause
+		}
+		if pause { gate.pause() }
+		try base.add(service: service, account: account, data: data, access: access)
+	}
 	func delete(service: String, account: String) throws -> Bool { try base.delete(service: service, account: account) }
 	func accounts(service: String) throws -> [String: VaultCliAccess] { try base.accounts(service: service) }
 }

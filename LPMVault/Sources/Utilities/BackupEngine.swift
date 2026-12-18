@@ -174,6 +174,7 @@ enum BackupEngine {
 		var keys = BackupKeys()
 		var roots = Set<String>()
 		var floors = Set<String>()
+		var brokerPairs = Set<String>()
 		var sharing: [String: (live: SecretBytes?, pending: SecretBytes?)] = [:]
 		var sharingOrder: [String] = []
 		var at = 0
@@ -181,6 +182,14 @@ enum BackupEngine {
 			guard count <= records.count - at else { return nil }
 			defer { at += count }
 			return UnsafeRawBufferPointer(rebasing: records[at..<at + count])
+		}
+		func takeUInt16() -> Int? {
+			guard let bytes = take(2) else { return nil }
+			return Int(bytes[0]) << 8 | Int(bytes[1])
+		}
+		func takeUInt32() -> Int? {
+			guard let bytes = take(4) else { return nil }
+			return bytes.reduce(0) { $0 << 8 | Int($1) }
 		}
 		func digest() -> String? {
 			guard let bytes = take(32) else { return nil }
@@ -218,17 +227,146 @@ enum BackupEngine {
 				let value = version.reduce(0) { $0 << 8 | Int($1) }
 				guard value > 0, value <= Int(Int32.max) else { return nil }
 				keys.floors.append(.init(digest: name, version: value))
+			case 6:
+				guard keys.brokerCredentials.count < BackupKeys.maximumBrokerCredentials,
+					let vaultIdLen = takeUInt16(), vaultIdLen > 0, let vaultIdBytes = take(vaultIdLen),
+					let vaultId = String(bytes: vaultIdBytes, encoding: .utf8), EnvValidation.isSafeVaultId(vaultId),
+					let bindingIdLen = takeUInt16(), bindingIdLen > 0, let bindingIdBytes = take(bindingIdLen),
+					let bindingId = String(bytes: bindingIdBytes, encoding: .utf8),
+					let credentialLen = takeUInt32(), credentialLen > 0, credentialLen <= BackupKeys.maximumBrokerCredentialBytes,
+					let credentialBytes = take(credentialLen)
+				else { return nil }
+				let pairKey = "\(vaultId)\u{0}\(bindingId)"
+				guard brokerPairs.insert(pairKey).inserted else { return nil }
+				keys.brokerCredentials.append(.init(
+					vaultId: vaultId,
+					bindingId: bindingId,
+					credential: SecretBytes(copying: credentialBytes)
+				))
 			default:
 				return nil
 			}
 		}
 		guard keys.personalRoots.count <= BackupKeys.maximumEntries, sharingOrder.count <= BackupKeys.maximumEntries,
-			keys.floors.count <= BackupKeys.maximumEntries
+			keys.floors.count <= BackupKeys.maximumEntries,
+			keys.brokerCredentials.count <= BackupKeys.maximumBrokerCredentials
 		else { return nil }
 		keys.sharingKeys = sharingOrder.map { account in
 			BackupKeys.SharingKey(account: account, live: sharing[account]?.live, pending: sharing[account]?.pending)
 		}
 		return keys
+	}
+
+	/// The mandatory four-stage backup restore order enforced by the engine.
+	enum RestoreStage: String, Codable, Equatable, Sendable {
+		case protectionAndMarker
+		case stageDisabledBrokerItems
+		case writeValues
+		case activateBrokerItems
+	}
+
+	struct RestorePlanBackupProject: Encodable, Equatable, Sendable {
+		let vaultId: String
+		let hasRawValues: Bool
+		let rawKeys: [String: [String]]?
+		let hasBrokerItems: Bool
+		let hasProtection: Bool
+		let backupGeneration: UInt64?
+	}
+
+	struct RestorePlanLocalProject: Encodable, Equatable, Sendable {
+		let vaultId: String
+		let exists: Bool
+		let isProtected: Bool
+		let isConverted: Bool
+		let convertedKeys: [String: [String]]?
+		let stateUnknown: Bool
+		let localGeneration: UInt64?
+	}
+
+	struct RestorePlanOutput: Decodable, Equatable, Sendable {
+		let stages: [RestoreStage]
+		let projects: [String]
+		let writeGenerations: [String: UInt64]
+	}
+
+	enum RestorePlanFailure: Error, Equatable, Sendable {
+		case protectedProjectDowngrade(vaultId: String)
+		case convertedProjectRawValues(vaultId: String)
+		case unknownLocalState(vaultId: String)
+		case inconsistentProject(vaultId: String)
+		case duplicateProject(vaultId: String)
+		case tooManyProjects
+		case tooLarge
+		case engine(code: String)
+
+		var message: String {
+			switch self {
+			case .protectedProjectDowngrade:
+				"This project hides secrets on this Mac, so a backup without secret protection can’t overwrite it."
+			case .convertedProjectRawValues:
+				"This project uses brokered credentials on this Mac, so a backup carrying raw values for those keys can’t be restored into it."
+			case .unknownLocalState:
+				"This project’s protection state on this Mac couldn’t be verified, so restoring it was refused."
+			case .inconsistentProject:
+				"This backup’s protection or brokered data for this project is inconsistent."
+			case .duplicateProject:
+				"This backup lists the same project twice."
+			case .tooManyProjects:
+				"This backup lists more projects than LPM Vault can plan at once."
+			case .tooLarge:
+				"This restore plan request exceeds the engine size limit."
+			case .engine(let code):
+				"The restore planner refused (\(code))."
+			}
+		}
+	}
+
+	/// Validates restoring `backupProjects` against `localProjects` and returns
+	/// the mandatory four-stage order and monotonic protection write generations.
+	static func planRestore(
+		backupProjects: [RestorePlanBackupProject],
+		localProjects: [RestorePlanLocalProject]
+	) -> Result<RestorePlanOutput, RestorePlanFailure> {
+		struct Request: Encodable {
+			let backupProjects: [RestorePlanBackupProject]
+			let localProjects: [RestorePlanLocalProject]
+		}
+		guard EnvEngineABI.matches else { return .failure(.engine(code: "env.abi_mismatch")) }
+		let input: Data
+		do { input = try JSONEncoder().encode(Request(backupProjects: backupProjects, localProjects: localProjects)) } catch {
+			return .failure(.engine(code: "backup.invalid_input"))
+		}
+		guard input.count <= 8 * 1024 * 1024 else { return .failure(.tooLarge) }
+		let result = input.withUnsafeBytes { bytes in
+			lpm_env_backup_plan_restore(bytes.bindMemory(to: UInt8.self).baseAddress, input.count)
+		}
+		defer { lpm_env_release(result) }
+		guard let data = result.data, result.length > 0, result.length <= 8 * 1024 * 1024 else {
+			return .failure(.engine(code: "backup.unreadable_output"))
+		}
+		let raw = Data(bytes: data, count: result.length)
+		if result.status == 0 {
+			do { return .success(try JSONDecoder().decode(RestorePlanOutput.self, from: raw)) } catch {
+				return .failure(.engine(code: "backup.unreadable_output"))
+			}
+		}
+		guard let output = try? LPMConfigJSON(parsing: raw, rejectDuplicateKeys: true),
+			case .string(let code)? = output["code"]
+		else {
+			return .failure(.engine(code: "backup.unreadable_output"))
+		}
+		let vaultId: String = if case .string(let id)? = output["vaultId"] { id } else { "" }
+		switch code {
+		case "backup.protected_project_downgrade": return .failure(.protectedProjectDowngrade(vaultId: vaultId))
+		case "backup.converted_project_raw_values": return .failure(.convertedProjectRawValues(vaultId: vaultId))
+		case "backup.unknown_local_state": return .failure(.unknownLocalState(vaultId: vaultId))
+		case "backup.inconsistent_project": return .failure(.inconsistentProject(vaultId: vaultId))
+		case "backup.duplicate_project": return .failure(.duplicateProject(vaultId: vaultId))
+		case "backup.too_many_projects": return .failure(.tooManyProjects)
+		case "backup.too_large": return .failure(.tooLarge)
+		default: return .failure(.engine(code: code))
+		}
 	}
 
 	private static let lowercaseHexDigits = Array("0123456789abcdef".utf8)

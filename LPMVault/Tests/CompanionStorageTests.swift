@@ -160,6 +160,20 @@ private final class CompanionTestBackend: KeychainStoreBackend, @unchecked Senda
 		}
 	}
 
+	func add(service: String, account: String, data: Data, access: VaultCliAccess) throws {
+		try lock.withLock {
+			guard items[account] == nil else { throw KeychainStoreError.status(operation: "add", code: errSecDuplicateItem) }
+			if failingWrites.contains(account) { throw KeychainStoreError.status(operation: "add", code: errSecIO) }
+			try mutateUnlocked()
+			claims[account] = access
+			enforced[account] = access
+			items[account] = data
+			changedUnlocked(account)
+			accessWrites.append((account, access))
+			if failingAfterChange.contains(account) { throw KeychainStoreError.integrityValidationFailed }
+		}
+	}
+
 	func delete(service: String, account: String) throws -> Bool {
 		try lock.withLock {
 			try mutateUnlocked()

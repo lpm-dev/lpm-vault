@@ -119,14 +119,37 @@ struct BackupExporter: Sendable {
 			}
 		}
 
+		var protection: [String: ProtectionRecord] = [:]
+		var brokerBindings: [String: ProjectBindingsRecord] = [:]
+		for project in inventory {
+			if project.protectionStateUnknown {
+				throw .unreadableProjects
+			}
+			if let record = project.protection { protection[project.vaultId] = record }
+			if let bindings = project.brokerBindings, !bindings.bindings.isEmpty {
+				brokerBindings[project.vaultId] = bindings
+			}
+		}
+
 		var app: BackupAppSection?
 		if contents.settingsAndIcons {
 			let vaultIds = Set(names.keys)
 			let choices = appState.iconChoices.filter { vaultIds.contains($0.key) }
 			let icons = await BlockingWork.run { [imagesDirectory] in Self.icons(choices, imagesDirectory: imagesDirectory) }
-			app = BackupAppSection(settings: Self.settings(appState.settings, keeping: vaultIds), icons: icons, destinations: destinations)
-		} else if !destinations.isEmpty {
-			app = BackupAppSection(settings: nil, destinations: destinations)
+			app = BackupAppSection(
+				settings: Self.settings(appState.settings, keeping: vaultIds),
+				icons: icons,
+				destinations: destinations,
+				protection: protection,
+				brokerBindings: brokerBindings
+			)
+		} else if !destinations.isEmpty || !protection.isEmpty || !brokerBindings.isEmpty {
+			app = BackupAppSection(
+				settings: nil,
+				destinations: destinations,
+				protection: protection,
+				brokerBindings: brokerBindings
+			)
 		}
 
 		let projects = inventory.map { project in
@@ -149,6 +172,11 @@ struct BackupExporter: Sendable {
 			case .success(let value): keys = value
 			case .failure(let failure): throw .keys(failure)
 			}
+		}
+		if !snapshot.brokerCredentials.isEmpty {
+			var combined = keys ?? BackupKeys()
+			combined.brokerCredentials = snapshot.brokerCredentials
+			keys = combined
 		}
 
 		let payload = BackupPayload(

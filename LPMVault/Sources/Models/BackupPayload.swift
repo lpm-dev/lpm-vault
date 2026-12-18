@@ -178,6 +178,22 @@ struct BackupPayload: Sendable {
 				sink.raw("]")
 			}
 		}
+		if !keys.brokerCredentials.isEmpty {
+			members.append { sink in
+				sink.raw("\"brokerCredentials\":[")
+				for (index, entry) in keys.brokerCredentials.enumerated() {
+					if index > 0 { sink.raw(",") }
+					sink.raw("{\"vaultId\":")
+					sink.string(entry.vaultId)
+					sink.raw(",\"bindingId\":")
+					sink.string(entry.bindingId)
+					sink.raw(",\"credential\":\"")
+					sink.secret(entry.credential)
+					sink.raw("\"}")
+				}
+				sink.raw("]")
+			}
+		}
 		sink.raw("{")
 		for (index, member) in members.enumerated() {
 			if index > 0 { sink.raw(",") }
