@@ -2434,6 +2434,37 @@ extension SharedKeychainStore {
 		return try currentOverrideKeysUnlocked(vaultId: vaultId, marker: nextMarker, record: nextRecord)
 	}
 
+	func personalOverridePresenceUnlocked(
+		vaultId: String
+	) throws -> [String: PersonalOverrideKeyPresence] {
+		_ = try gateUnlocked(vaultId)
+		let overridesAccount = try engine { try CompanionEngine.recordAccount(kind: "overrides", vaultId: vaultId) }
+		let marker = try markerUnlocked(vaultId)
+		var record = try readUnlocked(account: overridesAccount)
+		defer {
+			if record != nil, !record!.isEmpty {
+				record!.resetBytes(in: 0..<record!.count)
+			}
+		}
+		// Pass `record: nil` with `marker` so OverridesEngine detects a missing
+		// override record when the marker still declares overrides.
+		let read = try OverridesEngine.read(
+			vaultId: vaultId,
+			marker: marker,
+			record: record,
+			hasValues: true,
+			includeValues: false
+		)
+		var result: [String: PersonalOverrideKeyPresence] = [:]
+		for env in read.environments {
+			result[env.environment] = PersonalOverrideKeyPresence(
+				setKeys: Set(env.set.map(\.key)),
+				unsetKeys: Set(env.unset.map(\.key))
+			)
+		}
+		return result
+	}
+
 	private func currentOverrideKeysUnlocked(
 		vaultId: String,
 		marker: Data?,

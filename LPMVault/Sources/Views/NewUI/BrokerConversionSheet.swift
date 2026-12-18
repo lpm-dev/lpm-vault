@@ -53,6 +53,44 @@ struct BrokerConversionSheet: View {
 	@State private var headerName: String = "x-api-key"
 	@State private var basicUsername: String = ""
 	@State private var queryParam: String = "apikey"
+	enum HttpMethodScope: Hashable, Identifiable, Equatable {
+		case allMethods
+		case getOnly
+		case getAndHead
+		case custom([String])
+
+		static let standardCases: [HttpMethodScope] = [.allMethods, .getOnly, .getAndHead]
+
+		var id: String { displayLabel }
+
+		var displayLabel: String {
+			switch self {
+			case .allMethods: "All methods"
+			case .getOnly: "GET only (read-only)"
+			case .getAndHead: "GET & HEAD"
+			case .custom(let methods): "Custom (\(methods.joined(separator: ", ")))"
+			}
+		}
+
+		var methods: [String] {
+			switch self {
+			case .allMethods: []
+			case .getOnly: ["GET"]
+			case .getAndHead: ["GET", "HEAD"]
+			case .custom(let methods): methods
+			}
+		}
+
+		static func from(methods: [String]) -> HttpMethodScope {
+			let normalized = methods.map { $0.uppercased() }.filter { !$0.isEmpty }
+			if normalized.isEmpty { return .allMethods }
+			let unique = Set(normalized)
+			if unique == ["GET"] { return .getOnly }
+			if unique == ["GET", "HEAD"] { return .getAndHead }
+			return .custom(Array(unique).sorted())
+		}
+	}
+
 	struct FormBaseline: Equatable {
 		var trustPreset: String = "system"
 		var customCaPem: String = ""
@@ -61,11 +99,15 @@ struct BrokerConversionSheet: View {
 		var basicUsername: String = ""
 		var queryParam: String = "apikey"
 		var pathPrefix: String = ""
+		var httpMethodScope: HttpMethodScope = .allMethods
+		var pathExactMatch: Bool = false
 	}
 
 	nonisolated static let defaultCustomPlaceholderPrefix = "lpm_"
 
 	@State private var pathPrefix: String = ""
+	@State private var httpMethodScope: HttpMethodScope = .allMethods
+	@State private var pathExactMatch: Bool = false
 	@State private var formBaseline = FormBaseline()
 	@State private var customPlaceholderPrefix: String = BrokerConversionSheet.defaultCustomPlaceholderPrefix
 	@State private var previousAppliedPresetId: String?
@@ -137,6 +179,8 @@ struct BrokerConversionSheet: View {
 
 	private var pathPolicyEdited: Bool {
 		pathPrefix != formBaseline.pathPrefix
+			|| httpMethodScope != formBaseline.httpMethodScope
+			|| pathExactMatch != formBaseline.pathExactMatch
 	}
 
 	static func isUnsupportedPreset(
@@ -553,8 +597,56 @@ struct BrokerConversionSheet: View {
 				.padding(.horizontal, 10)
 				.frame(height: 30)
 				.vaultInputBox()
+				.disabled(existingMultiRuleAllowListCount > 1)
+
+				if existingMultiRuleAllowListCount > 1 {
+					Text("This binding has \(existingMultiRuleAllowListCount) path rules. Path and method rules are preserved as configured and cannot be edited from this single-rule form.")
+						.font(.system(size: 11))
+						.foregroundStyle(VaultPalette.textSecondary)
+						.fixedSize(horizontal: false, vertical: true)
+				}
+
+				if !pathPrefix.trimmingCharacters(in: .whitespaces).isEmpty {
+					HStack {
+						Text("Allowed HTTP methods")
+							.font(.system(size: 11.5))
+							.foregroundStyle(VaultPalette.textSecondary)
+						Spacer()
+						Picker("", selection: $httpMethodScope) {
+							let choices: [HttpMethodScope] = {
+								if case .custom = httpMethodScope {
+									return HttpMethodScope.standardCases + [httpMethodScope]
+								}
+								return HttpMethodScope.standardCases
+							}()
+							ForEach(choices) { scope in
+								Text(scope.displayLabel).tag(scope)
+							}
+						}
+						.labelsHidden()
+						.frame(width: 190)
+						.disabled(existingMultiRuleAllowListCount > 1)
+					}
+
+					if existingMultiRuleAllowListCount <= 1 {
+						Toggle("Exact path only (do not allow sub-paths)", isOn: $pathExactMatch)
+							.toggleStyle(.checkbox)
+							.font(.system(size: 11.5))
+							.foregroundStyle(VaultPalette.textSecondary)
+					}
+				}
 			}
 		}
+	}
+
+	private var existingMultiRuleAllowListCount: Int {
+		guard case .http(let http)? = existingBinding?.spec,
+			case .allowList(let rules) = http.pathPolicy,
+			rules.count > 1
+		else {
+			return 0
+		}
+		return rules.count
 	}
 
 	// MARK: - Disk Cleanup
@@ -698,7 +790,9 @@ struct BrokerConversionSheet: View {
 			headerName: headerName,
 			basicUsername: basicUsername,
 			queryParam: queryParam,
-			pathPrefix: pathPrefix
+			pathPrefix: pathPrefix,
+			httpMethodScope: httpMethodScope,
+			pathExactMatch: pathExactMatch
 		)
 	}
 
@@ -751,6 +845,11 @@ struct BrokerConversionSheet: View {
 				}
 				if case .allowList(let rules) = http.pathPolicy, let firstRule = rules.first {
 					pathPrefix = firstRule.pathPrefix
+					httpMethodScope = HttpMethodScope.from(methods: firstRule.methods)
+					pathExactMatch = firstRule.exact
+				} else {
+					httpMethodScope = .allMethods
+					pathExactMatch = false
 				}
 				if case .prefixed(let prefix, _, _) = http.placeholder {
 					customPlaceholderPrefix = prefix
@@ -961,10 +1060,13 @@ struct BrokerConversionSheet: View {
 		}
 		if case .allowList(let rules) = preset.defaultPathPolicy, let first = rules.first {
 			pathPrefix = first.pathPrefix
+			pathExactMatch = first.exact
 		} else if case .queryParam = preset.defaultPlacements.first {
 			// Preserve query-param default path prefix assigned above.
+			pathExactMatch = false
 		} else {
 			pathPrefix = ""
+			pathExactMatch = false
 		}
 		previousAppliedPathPrefix = pathPrefix
 	}
@@ -1049,9 +1151,15 @@ struct BrokerConversionSheet: View {
 		if let existing, !pathPolicyEdited {
 			return existing
 		}
+		// Never silently drop extra rules from an existing multi-rule allow-list.
+		if case .allowList(let existingRules) = existing, existingRules.count > 1 {
+			return .allowList(allowed: existingRules)
+		}
 		let trimmed = pathPrefix.trimmingCharacters(in: .whitespaces)
 		if !trimmed.isEmpty {
-			return .allowList(allowed: [.init(pathPrefix: trimmed)])
+			return .allowList(allowed: [
+				.init(methods: httpMethodScope.methods, pathPrefix: trimmed, exact: pathExactMatch)
+			])
 		}
 		if let preset = activePreset {
 			return preset.defaultPathPolicy

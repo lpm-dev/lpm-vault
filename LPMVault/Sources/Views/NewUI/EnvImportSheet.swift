@@ -21,6 +21,7 @@ struct EnvImportSheet: View {
 	private enum Step {
 		case choosing
 		case reviewing(EnvFileImportReview)
+		case reviewingMulti(MultiEnvImportReview)
 		case imported(EnvFileImportReview, EnvironmentChangeReceipt)
 	}
 
@@ -34,6 +35,8 @@ struct EnvImportSheet: View {
 
 	@State private var source: EnvImportSourceState
 	@State private var target: Target
+	@State private var multiSelectEnvironments = false
+	@State private var selectedEnvironments: Set<String>
 	@State private var nameDraft = VaultEnvironmentNameDraft()
 	@State private var reviewsFirst = true
 	@State private var step = Step.choosing
@@ -49,6 +52,7 @@ struct EnvImportSheet: View {
 		self.projectID = projectID
 		_source = State(initialValue: EnvImportSourceState(file: file))
 		_target = State(initialValue: .environment(environment))
+		_selectedEnvironments = State(initialValue: [environment])
 	}
 
 	private var project: VaultProject? { store.projects.first { $0.id == projectID } }
@@ -59,6 +63,7 @@ struct EnvImportSheet: View {
 			switch step {
 			case .choosing: choosing
 			case .reviewing(let review): EnvFileImportReviewSheet(store: store, review: review)
+			case .reviewingMulti(let review): MultiEnvImportReviewSheet(store: store, review: review)
 			case .imported(let review, let receipt): EnvFileImportReviewSheet(store: store, review: review, importedWithoutReview: receipt)
 			}
 		}
@@ -70,6 +75,9 @@ struct EnvImportSheet: View {
 		.onDisappear {
 			task?.cancel()
 			task = nil
+			step = .choosing
+			source = EnvImportSourceState()
+			characterKeys = nil
 		}
 	}
 
@@ -173,20 +181,52 @@ struct EnvImportSheet: View {
 			HStack(spacing: 8) {
 				VaultFieldLabel(title: "Import into")
 				Spacer()
-				Text("one file per import")
-					.font(.system(size: 11))
-					.foregroundStyle(VaultPalette.textFaint)
+				if names.count > 1 {
+					Toggle("Multiple environments", isOn: $multiSelectEnvironments)
+						.toggleStyle(.checkbox)
+						.font(.system(size: 11))
+						.foregroundStyle(VaultPalette.textSecondary)
+						.onChange(of: multiSelectEnvironments) { _, enabled in
+							if enabled {
+								if case .environment(let env) = target {
+									selectedEnvironments = [env]
+								} else if let first = names.first {
+									selectedEnvironments = [first]
+								}
+								reviewsFirst = true
+							} else if let first = orderedSelectedEnvironments.first {
+								target = .environment(first)
+							}
+						}
+				} else {
+					Text("one file per import")
+						.font(.system(size: 11))
+						.foregroundStyle(VaultPalette.textFaint)
+				}
 			}
 			ScrollView(.vertical) {
 				LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 8), count: 3), alignment: .leading, spacing: 8) {
 					ForEach(Array(names.enumerated()), id: \.element) { index, name in
+						let isSelected = multiSelectEnvironments ? selectedEnvironments.contains(name) : (target == .environment(name))
 						EnvImportTargetTile(
 							title: VaultProject.displayName(for: name), swatch: VaultPalette.environment(index),
-							selected: target == .environment(name)
-						) { target = .environment(name) }
+							selected: isSelected
+						) {
+							if multiSelectEnvironments {
+								if selectedEnvironments.contains(name) {
+									selectedEnvironments.remove(name)
+								} else {
+									selectedEnvironments.insert(name)
+								}
+							} else {
+								target = .environment(name)
+							}
+						}
 					}
-					EnvImportTargetTile(title: "New file", swatch: nil, selected: target == .newEnvironment) {
-						target = .newEnvironment
+					if !multiSelectEnvironments {
+						EnvImportTargetTile(title: "New file", swatch: nil, selected: target == .newEnvironment) {
+							target = .newEnvironment
+						}
 					}
 				}
 			}
@@ -251,10 +291,18 @@ struct EnvImportSheet: View {
 		return VaultEnvironmentNameField.isValid(name, existing: Set(environments)) ? name : nil
 	}
 
+	private var orderedSelectedEnvironments: [String] {
+		environments.filter { selectedEnvironments.contains($0) }
+	}
+
 	private var targetName: String {
+		if multiSelectEnvironments {
+			let list = orderedSelectedEnvironments.map(VaultProject.displayName(for:))
+			return list.isEmpty ? "selected environments" : list.joined(separator: ", ")
+		}
 		switch target {
-		case .environment(let name): VaultProject.displayName(for: name)
-		case .newEnvironment: newEnvironmentName.map(VaultProject.displayName(for:)) ?? "a new file"
+		case .environment(let name): return VaultProject.displayName(for: name)
+		case .newEnvironment: return newEnvironmentName.map(VaultProject.displayName(for:)) ?? "a new file"
 		}
 	}
 
@@ -275,6 +323,9 @@ struct EnvImportSheet: View {
 
 	private var canSubmit: Bool {
 		guard work == nil, source.imported != nil else { return false }
+		if multiSelectEnvironments {
+			return !orderedSelectedEnvironments.isEmpty
+		}
 		return target != .newEnvironment || newEnvironmentName != nil
 	}
 
@@ -284,18 +335,23 @@ struct EnvImportSheet: View {
 		guard canSubmit, let imported = source.imported, let origin = source.source else { return }
 		failure = nil
 		store.recordUserActivity()
+		if multiSelectEnvironments {
+			let targets = orderedSelectedEnvironments
+			if targets.count > 1 {
+				prepareMulti(imported, from: origin, into: targets)
+				return
+			}
+			if let single = targets.first {
+				store.selectEnvironment(single)
+				prepare(imported, from: origin, into: single, creating: false)
+				return
+			}
+			return
+		}
 		switch target {
 		case .newEnvironment:
 			guard let name = newEnvironmentName else { return }
-			guard !reviewsFirst else { return prepare(imported, from: origin, into: name, creating: true) }
-			work = .creating
-			task = Task {
-				let added = await store.addEnvironment(to: projectID, name: name, secrets: imported.secrets, importedFrom: origin)
-				guard !Task.isCancelled else { return }
-				work = nil
-				task = nil
-				if added { dismiss() }
-			}
+			prepare(imported, from: origin, into: name, creating: true)
 		case .environment(let environment):
 			// The window shows the environment the import goes into, under the
 			// sheet; the review holds only while it does.
@@ -308,12 +364,24 @@ struct EnvImportSheet: View {
 		}
 	}
 
+	private func prepareMulti(_ imported: ImportedEnvFile, from origin: EnvImportSource, into targets: [String]) {
+		work = .reviewing
+		task = Task {
+			let prepared = await store.prepareMultiEnvImport(imported, from: origin, to: projectID, environments: targets)
+			guard !Task.isCancelled else { return }
+			switch prepared {
+			case .success(let review): show(.reviewingMulti(review))
+			case .failure(let error): fail(error, from: origin)
+			}
+		}
+	}
+
 	/// Compares `imported` with `environment`, or with nothing for a new one
-	/// it's `creating`, then reviews it. Into an environment that exists, it's
-	/// imported with no review when Review before applying is off.
+	/// it's `creating`, then reviews it. When Review before applying is off,
+	/// any blocking schema error or Through LPM shadow still routes to review
+	/// rather than bypassing validation.
 	private func prepare(_ imported: ImportedEnvFile, from origin: EnvImportSource, into environment: String, creating: Bool) {
-		let reviews = creating || reviewsFirst
-		work = reviews ? .reviewing : .importing
+		work = reviewsFirst ? .reviewing : (creating ? .creating : .importing)
 		task = Task {
 			let prepared = await store.prepareEnvImport(
 				imported, from: origin, to: projectID, environment: environment, creating: creating)
@@ -323,7 +391,25 @@ struct EnvImportSheet: View {
 			case .success(let prepared): review = prepared
 			case .failure(let error): return fail(error, from: origin)
 			}
-			guard !reviews else { return show(.reviewing(review)) }
+			let validation = await VaultSchemaWriteGate.runCancellableDetached {
+				review.validation()
+			}
+			guard !Task.isCancelled else { return }
+			if reviewsFirst || validation.isBlocked || !validation.shadowedBrokered.isEmpty {
+				return show(.reviewing(review))
+			}
+			if creating {
+				let created = await store.createEnvironment(from: review)
+				guard !Task.isCancelled else { return }
+				switch created {
+				case .success:
+					work = nil
+					task = nil
+					dismiss()
+				case .failure(let error): fail(error, from: origin)
+				}
+				return
+			}
 			let applied = await store.applyEnvFileImport(review, replacingKeys: [])
 			guard !Task.isCancelled else { return }
 			switch applied {
@@ -351,6 +437,9 @@ struct EnvImportSheet: View {
 	private func close() {
 		task?.cancel()
 		task = nil
+		step = .choosing
+		source = EnvImportSourceState()
+		characterKeys = nil
 		dismiss()
 	}
 }

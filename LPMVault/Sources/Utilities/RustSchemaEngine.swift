@@ -243,6 +243,363 @@ enum RustSchemaEngine {
 		return output
 	}
 
+	struct WriteEdit: Equatable, Sendable {
+		let key: String
+		let value: String?
+
+		static func set(_ key: String, _ value: String) -> Self { Self(key: key, value: value) }
+		static func remove(_ key: String) -> Self { Self(key: key, value: nil) }
+	}
+
+	struct WritePreviewProblem: Equatable, Sendable {
+		let key: String
+		let code: String
+		let message: String
+		let format: String?
+		let constraint: String?
+		let group: String?
+		let mode: String?
+		let personalOverride: Bool
+
+		/// Short, key-free phrasing for inline field diagnostics matching `VaultValueCheckPresentation`.
+		var inlineReason: String {
+			switch code {
+			case "env.required":
+				"Required"
+			case "env.empty":
+				"Empty values aren’t allowed"
+			case "env.unusable_value":
+				"Contains a character a process can’t receive"
+			case "env.invalid_format":
+				switch format {
+				case "url": "Not a valid URL"
+				case "port": "Not a valid port"
+				case "email": "Not a valid email address"
+				case "hostname": "Not a valid hostname"
+				case "ip": "Not a valid IP address"
+				case "boolean": "Not true or false"
+				case "integer": "Not a whole number"
+				case let other?: "Not a valid \(other)"
+				case nil: "Doesn’t match its format"
+				}
+			case "env.constraint":
+				switch constraint {
+				case "min": "Below the minimum"
+				case "max": "Above the maximum"
+				case "minLength": "Too short"
+				case "maxLength": "Too long"
+				case "protocols": "Uses a protocol the rule doesn’t allow"
+				default: "Outside the rule’s bounds"
+				}
+			case "env.pattern_mismatch":
+				"Doesn’t match the pattern"
+			case "env.invalid_enum":
+				"Not one of the allowed values"
+			default:
+				message
+			}
+		}
+	}
+
+	struct WritePreviewResult: Equatable, Sendable {
+		let environment: String
+		let readsDefaultEnvironmentBefore: Bool
+		let readsDefaultEnvironmentAfter: Bool
+		let fallbackDroppedKeys: [String]
+		let blocking: [WritePreviewProblem]
+		let unrelated: [WritePreviewProblem]
+		let ignored: [String]
+		let shadowedBrokered: [String]
+
+		var isBlocked: Bool { !blocking.isEmpty || !shadowedBrokered.isEmpty }
+	}
+
+	/// Previews a proposed write to `environment` against a flat effective `schema`
+	/// via the bundled Rust engine without mutating stored values or echoing secrets.
+	/// Returns `nil` if the engine rejects the input or ABI does not match.
+	static func previewWrite(
+		schema: Data,
+		environment: String,
+		environments: [String: [String: String]],
+		edits: [WriteEdit],
+		brokeredKeys: [String: Set<String>] = [:],
+		stage: String = "runtime",
+		service: String? = nil
+	) -> WritePreviewResult? {
+		guard EnvEngineABI.matches, !schema.isEmpty else { return nil }
+		// Only serialize `environment` and `"default"` (when present); lpm_env_preview_write
+		// never reads other environments, so avoid copying unrelated secrets across FFI.
+		var relevantEnvs = [environment]
+		if environment != "default" {
+			relevantEnvs.append("default")
+		}
+		let sortedEnvs: [(String, [(key: String, value: String)])] = relevantEnvs.sorted().compactMap { envName in
+			guard let values = environments[envName] else { return nil }
+			return (envName, values.sorted(by: { $0.key < $1.key }))
+		}
+		let sortedBrokered = (brokeredKeys[environment] ?? []).sorted()
+		let sortedDefaultBrokered = (brokeredKeys["default"] ?? []).sorted()
+
+		func jsonStringByteLength(_ value: String) -> Int {
+			var length = 2
+			for byte in value.utf8 {
+				switch byte {
+				case 0x22, 0x5C, 0x08, 0x0C, 0x0A, 0x0D, 0x09:
+					length += 2
+				case 0x00...0x1F:
+					length += 6
+				default:
+					length += 1
+				}
+			}
+			return length
+		}
+
+		// Compute the exact serialized UTF-8 byte size first so `requestData`
+		// is allocated once with zero reallocations that could leave unzeroed
+		// secret slabs on the heap, and oversized inputs fail before copying.
+		var totalBytes = 15 // {"environment":
+			+ jsonStringByteLength(environment)
+			+ 17 // ,"environments":{
+		for (envIdx, (envName, pairs)) in sortedEnvs.enumerated() {
+			if envIdx > 0 { totalBytes += 1 }
+			totalBytes += jsonStringByteLength(envName) + 2 // :{
+			for (pairIdx, pair) in pairs.enumerated() {
+				if pairIdx > 0 { totalBytes += 1 }
+				totalBytes += jsonStringByteLength(pair.key) + 1 + jsonStringByteLength(pair.value)
+				if totalBytes > inputLimit { return nil }
+			}
+			totalBytes += 1 // }
+		}
+		totalBytes += 11 // },"edits":[
+		for (editIdx, edit) in edits.enumerated() {
+			if editIdx > 0 { totalBytes += 1 }
+			totalBytes += 7 + jsonStringByteLength(edit.key) // {"key":
+			if let value = edit.value {
+				totalBytes += 20 + jsonStringByteLength(value) // ,"op":"set","value":
+			} else {
+				totalBytes += 14 // ,"op":"remove"
+			}
+			totalBytes += 1 // }
+			if totalBytes > inputLimit { return nil }
+		}
+		totalBytes += 18 // ],"brokeredKeys":[
+		for (idx, k) in sortedBrokered.enumerated() {
+			if idx > 0 { totalBytes += 1 }
+			totalBytes += jsonStringByteLength(k)
+			if totalBytes > inputLimit { return nil }
+		}
+		totalBytes += 25 // ],"defaultBrokeredKeys":[
+		for (idx, k) in sortedDefaultBrokered.enumerated() {
+			if idx > 0 { totalBytes += 1 }
+			totalBytes += jsonStringByteLength(k)
+			if totalBytes > inputLimit { return nil }
+		}
+		totalBytes += 10 + jsonStringByteLength(stage) // ],"stage":
+		if let service {
+			totalBytes += 11 + jsonStringByteLength(service) // ,"service":
+		}
+		totalBytes += 1 // }
+		guard totalBytes <= inputLimit else { return nil }
+
+		var requestData = Data()
+		requestData.reserveCapacity(totalBytes)
+		defer {
+			if !requestData.isEmpty {
+				requestData.resetBytes(in: 0..<requestData.count)
+			}
+		}
+		func appendBytes(_ s: StaticString) {
+			s.withUTF8Buffer { requestData.append($0) }
+		}
+		func appendJSONString(_ value: String) {
+			requestData.append(0x22)
+			for byte in value.utf8 {
+				switch byte {
+				case 0x22: requestData.append(contentsOf: [0x5C, 0x22])
+				case 0x5C: requestData.append(contentsOf: [0x5C, 0x5C])
+				case 0x08: requestData.append(contentsOf: [0x5C, 0x62])
+				case 0x0C: requestData.append(contentsOf: [0x5C, 0x66])
+				case 0x0A: requestData.append(contentsOf: [0x5C, 0x6E])
+				case 0x0D: requestData.append(contentsOf: [0x5C, 0x72])
+				case 0x09: requestData.append(contentsOf: [0x5C, 0x74])
+				case 0x00...0x1F:
+					let hex: [UInt8] = [48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 97, 98, 99, 100, 101, 102]
+					requestData.append(contentsOf: [0x5C, 0x75, 0x30, 0x30, hex[Int(byte >> 4)], hex[Int(byte & 0x0F)]])
+				default:
+					requestData.append(byte)
+				}
+			}
+			requestData.append(0x22)
+		}
+
+		appendBytes("{\"environment\":")
+		appendJSONString(environment)
+		appendBytes(",\"environments\":{")
+		for (envIdx, (envName, pairs)) in sortedEnvs.enumerated() {
+			if envIdx > 0 { requestData.append(0x2C) }
+			appendJSONString(envName)
+			appendBytes(":{")
+			for (pairIdx, pair) in pairs.enumerated() {
+				if pairIdx > 0 { requestData.append(0x2C) }
+				appendJSONString(pair.key)
+				requestData.append(0x3A)
+				appendJSONString(pair.value)
+			}
+			requestData.append(0x7D)
+		}
+		appendBytes("},\"edits\":[")
+		for (editIdx, edit) in edits.enumerated() {
+			if editIdx > 0 { requestData.append(0x2C) }
+			appendBytes("{\"key\":")
+			appendJSONString(edit.key)
+			if let value = edit.value {
+				appendBytes(",\"op\":\"set\",\"value\":")
+				appendJSONString(value)
+			} else {
+				appendBytes(",\"op\":\"remove\"")
+			}
+			requestData.append(0x7D)
+		}
+		appendBytes("],\"brokeredKeys\":[")
+		for (idx, k) in sortedBrokered.enumerated() {
+			if idx > 0 { requestData.append(0x2C) }
+			appendJSONString(k)
+		}
+		appendBytes("],\"defaultBrokeredKeys\":[")
+		for (idx, k) in sortedDefaultBrokered.enumerated() {
+			if idx > 0 { requestData.append(0x2C) }
+			appendJSONString(k)
+		}
+		appendBytes("],\"stage\":")
+		appendJSONString(stage)
+		if let service {
+			appendBytes(",\"service\":")
+			appendJSONString(service)
+		}
+		requestData.append(0x7D)
+		assert(requestData.count == totalBytes, "previewWrite byte-count pre-pass mismatch")
+		guard requestData.count <= inputLimit else { return nil }
+		let owned = schema.withUnsafeBytes { schemaBytes in
+			requestData.withUnsafeBytes { requestBytes in
+				OwnedResult(lpm_env_preview_write(
+					schemaBytes.bindMemory(to: UInt8.self).baseAddress, schemaBytes.count,
+					requestBytes.bindMemory(to: UInt8.self).baseAddress, requestBytes.count
+				))
+			}
+		}
+		guard let output = try? owned.decode(), output["abiVersion"] == EnvEngineABI.answerVersion else { return nil }
+		return decodeWritePreview(output)
+	}
+
+	/// Computes `default` keys (stored values and brokered bindings) that stop
+	/// being inherited when a first write makes a previously empty named
+	/// environment non-empty, even without an `envSchema`.
+	static func fallbackDroppedKeys(
+		environment: String,
+		environments: [String: [String: String]],
+		edits: [WriteEdit],
+		brokeredKeys: Set<String> = [],
+		defaultBrokeredKeys: Set<String> = []
+	) -> [String] {
+		guard environment != "default" else { return [] }
+		let ownBefore = environments[environment] ?? [:]
+		let hasOwnBefore = !ownBefore.isEmpty || !brokeredKeys.isEmpty
+		guard !hasOwnBefore else { return [] }
+		var afterKeys = Set(ownBefore.keys)
+		for edit in edits {
+			if edit.value != nil { afterKeys.insert(edit.key) } else { afterKeys.remove(edit.key) }
+		}
+		guard !afterKeys.isEmpty || !brokeredKeys.isEmpty else { return [] }
+		var defaultKeys = Set(environments["default"]?.keys ?? Dictionary<String, String>().keys)
+		defaultKeys.formUnion(defaultBrokeredKeys)
+		return defaultKeys.filter { !afterKeys.contains($0) && !brokeredKeys.contains($0) }.sorted()
+	}
+
+	private static func decodeWritePreview(_ output: LPMConfigJSON) -> WritePreviewResult? {
+		guard case .string(let environment)? = output["environment"],
+			case .bool(let readsBefore)? = output["readsDefaultEnvironmentBefore"],
+			case .bool(let readsAfter)? = output["readsDefaultEnvironmentAfter"]
+		else { return nil }
+		func stringList(_ field: String) -> [String] {
+			guard case .array(let items)? = output[field] else { return [] }
+			return items.compactMap { if case .string(let s) = $0 { s } else { nil } }
+		}
+		func problemList(_ field: String) -> [WritePreviewProblem] {
+			guard case .array(let items)? = output[field] else { return [] }
+			return items.compactMap { item in
+				guard case .string(let key)? = item["key"],
+					case .string(let code)? = item["code"]
+				else { return nil }
+				func optText(_ name: String) -> String? {
+					if case .string(let v)? = item[name], !v.isEmpty { v } else { nil }
+				}
+				let format = optText("format")
+				let constraint = optText("constraint")
+				let group = optText("group")
+				let mode = optText("mode")
+				let personalOverride: Bool = if case .bool(let b)? = item["personalOverride"] { b } else { false }
+				let message = optText("message") ?? formatProblemMessage(
+					key: key, code: code, format: format, constraint: constraint, group: group, mode: mode
+				)
+				return WritePreviewProblem(
+					key: key,
+					code: code,
+					message: message,
+					format: format,
+					constraint: constraint,
+					group: group,
+					mode: mode,
+					personalOverride: personalOverride
+				)
+			}
+		}
+		return WritePreviewResult(
+			environment: environment,
+			readsDefaultEnvironmentBefore: readsBefore,
+			readsDefaultEnvironmentAfter: readsAfter,
+			fallbackDroppedKeys: stringList("fallbackDroppedKeys"),
+			blocking: problemList("blocking"),
+			unrelated: problemList("unrelated"),
+			ignored: stringList("ignored"),
+			shadowedBrokered: stringList("shadowedBrokered")
+		)
+	}
+
+	private static func formatProblemMessage(
+		key: String,
+		code: String,
+		format: String?,
+		constraint: String?,
+		group: String?,
+		mode: String?
+	) -> String {
+		switch code {
+		case "env.required":
+			return "\(key) is required by lpm.json."
+		case "env.empty":
+			return "\(key) cannot be empty."
+		case "env.unusable_value":
+			return "\(key) contains a character a process cannot receive."
+		case "env.invalid_format":
+			if let format { return "\(key) must be a valid \(format)." }
+			return "\(key) does not match its required format."
+		case "env.pattern_mismatch":
+			return "\(key) does not match its required pattern."
+		case "env.invalid_enum":
+			return "\(key) is not one of the allowed values."
+		case "env.constraint":
+			if let constraint { return "\(key) violates the \(constraint) constraint." }
+			return "\(key) violates a schema constraint."
+		case "env.group_violation":
+			if let group, let mode { return "\(key) violates group '\(group)' (\(mode))." }
+			if let group { return "\(key) violates group '\(group)'." }
+			return "\(key) violates a variable group rule."
+		default:
+			return "\(key) failed validation (\(code))."
+		}
+	}
+
 	/// The characters in each environment's values that are hard to see, by
 	/// the rule the LPM CLI uses. It needs no schema. Nil when the engine
 	/// refuses the input, such as a key that isn't a valid name.

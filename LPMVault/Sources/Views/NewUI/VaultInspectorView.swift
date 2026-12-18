@@ -56,7 +56,8 @@ struct VaultInspectorView: View {
 		return nil
 	}
 
-	/// A key stays editable while any environment has it, a broker binding owns it, or the draft adds it somewhere.
+	/// A key stays editable while any environment has it, a broker binding owns it,
+	/// the schema declares it, or the draft adds it somewhere.
 	private func isEditable(_ key: String) -> Bool {
 		project.environments.values.contains { $0[key] != nil }
 			|| store.brokerBindings(for: project.id).contains { binding in
@@ -67,6 +68,7 @@ struct VaultInspectorView: View {
 					return false
 				}()
 			}
+			|| (try? store.keyDescriptions[project.id]?.rules.get().keys.contains(key)) == true
 			|| store.keyDrafts.draft(VaultKeyDraft.ID(projectID: project.id, key: key)).map { !$0.isOrphaned } == true
 	}
 
@@ -98,6 +100,15 @@ private struct VaultKeyEditor: View {
 		let values: [String: ExactText]
 		let effectiveSchema: Data
 		let workspaceSnapshotIdentity: UUID
+	}
+
+	private struct GateInput: Equatable {
+		let newKey: String
+		let values: [String: ExactText]
+		let schemaState: ProjectEnvSchemaState?
+		let ownsSourceRule: Bool
+		let workspaceSnapshotIdentity: UUID
+		let brokeredByEnv: [String: Set<String>]
 	}
 
 	private enum Field: Hashable {
@@ -138,6 +149,8 @@ private struct VaultKeyEditor: View {
 	@State private var focusedValue: String?
 	/// The environment whose value the generator is making, from its field's More menu.
 	@State private var generatingEnvironment: String?
+	@State private var brokerSuggestion: BrokerConversionSuggestion?
+	@State private var gateEvaluation: (input: GateInput, verdict: VaultSchemaWriteGate.Verdict?)?
 	/// The environment whose value's More menu is showing.
 	@State private var moreMenuEnvironment: String?
 	/// Whether the menu of environments to delete the key from is showing.
@@ -186,6 +199,12 @@ private struct VaultKeyEditor: View {
 		let newKey = draft?.name ?? key
 		let checkInput = editCheckInput(edits, newKey: newKey)
 		let checks = valueChecks(edits, newKey: newKey, input: checkInput)
+		let gateInput = writeGateInput(draft, descriptions: descriptions)
+		let suggestionFolder = store.projectFolder(for: project)
+		let suggestionRulePublic: Bool? = {
+			guard case .loaded(let savedOverview, _)? = descriptions?.schema else { return nil }
+			return (currentPreview?.rules ?? savedOverview).rule(for: newKey)?.isPublic
+		}()
 		VStack(spacing: 0) {
 			ScrollView {
 				VStack(alignment: .leading, spacing: 0) {
@@ -193,6 +212,9 @@ private struct VaultKeyEditor: View {
 					nameSection(draft, issue: issue, saved: saved, descriptions: descriptions)
 					VaultHairline()
 					valuesSection(draft, cards: cards, checks: checks)
+					VaultHairline()
+					storedOnThisMacSection(checks)
+					suggestedConversionSection()
 					VaultHairline()
 					rulesSection(checks)
 					descriptionSection(draft, descriptions: descriptions)
@@ -205,10 +227,27 @@ private struct VaultKeyEditor: View {
 			// History can run past the footer; its cut line fades instead of being sliced through.
 			.vaultBottomFade()
 			VaultHairline()
-			footer(draft, issue: issue)
+			footer(draft, issue: issue, gateInput: gateInput)
 		}
 		.background(VaultEscapeResponder(onEscape: onClose))
 		.task(id: checkInput) { await checkEdits(checkInput) }
+		.task(id: gateInput) { await evaluateWriteGate(gateInput) }
+		.task(id: project.id) {
+			await store.ensurePersonalOverridePresenceLoaded(for: project.id)
+		}
+		.task(id: "\(project.id):\(newKey):\(suggestionFolder):\(suggestionRulePublic.map(String.init) ?? "nil")") {
+			let folder = suggestionFolder
+			let currentKey = newKey
+			let rule: ProjectEnvSchemaOverview.Rule? = {
+				guard case .loaded(let savedOverview, _)? = store.keyDescriptions[project.id]?.schema else { return nil }
+				return (currentPreview?.rules ?? savedOverview).rule(for: currentKey)
+			}()
+			let resolved = await VaultSchemaWriteGate.runCancellableDetached(priority: .utility) {
+				BrokerSuggestions.resolve(key: currentKey, inFolder: folder, schemaRule: rule)
+			}
+			guard !Task.isCancelled else { return }
+			brokerSuggestion = resolved
+		}
 		.task(id: secrecyInput) {
 			let input = secrecyInput
 			looksSecret = await ValueSecrecyRules(overview: input.schema?.overview).anyLooksSecret(key: input.key, values: input.values.map(\.text))
@@ -217,7 +256,10 @@ private struct VaultKeyEditor: View {
 			await inspectCharacters(inspectedValues(draft, cards: cards))
 		}
 		.onChange(of: store.valueAccess.hideGeneration) { _, _ in revealedEnvironments.removeAll() }
-		.onDisappear { characterInspections = [:] }
+		.onDisappear {
+			characterInspections = [:]
+			gateEvaluation = nil
+		}
 	}
 
 	// MARK: - Hidden characters
@@ -974,6 +1016,141 @@ private struct VaultKeyEditor: View {
 			.vaultPointingHand()
 	}
 
+	private func storedOnThisMacSummary() -> VaultStoredOnThisMacSummary {
+		let activeEnv = singleEnvironment ?? store.selectedEnvironment
+		let effectiveOverview: ProjectEnvSchemaOverview? = {
+			guard case .loaded(let savedOverview, _)? = store.keyDescriptions[project.id]?.schema else {
+				return nil
+			}
+			return currentPreview?.rules ?? savedOverview
+		}()
+		let rule = effectiveOverview?.rule(for: checkedKey)
+		let isProtected = store.isProjectProtected(project.id)
+		let isExplicitlyPublic = store.publicKeysInProtection(in: activeEnv, projectId: project.id).contains(checkedKey)
+		let isExplicitlyPublicInDefault = store.publicKeysInProtection(in: "default", projectId: project.id).contains(checkedKey)
+		let hasSchemaDefault = effectiveOverview?.hasDefault(for: checkedKey, in: activeEnv) ?? false
+		let overrideState = store.personalOverridePresenceByProject[project.id]
+		return VaultStoredOnThisMacSummary.build(
+			key: checkedKey,
+			environment: activeEnv,
+			environments: project.environments,
+			overrides: overrideState?.presenceMap ?? [:],
+			brokerBindings: store.brokerBindings(for: project.id),
+			isProtected: isProtected,
+			isExplicitlyPublic: isExplicitlyPublic,
+			isExplicitlyPublicInDefault: isExplicitlyPublicInDefault,
+			isSchemaSecret: rule?.isSecret ?? false,
+			hasSchemaDefault: hasSchemaDefault,
+			overridesUnavailable: overrideState?.isUnavailable ?? false,
+			protectionUnavailable: !store.hasLoadedProtectionState(for: project.id)
+		)
+	}
+
+	/// Effective-value breakdown for what is stored locally on this Mac.
+	@ViewBuilder
+	private func storedOnThisMacSection(_ checks: VaultValueCheckPresentation) -> some View {
+		let summary = storedOnThisMacSummary()
+		let activeEnv = summary.environment
+		VStack(alignment: .leading, spacing: 8) {
+			HStack(spacing: 6) {
+				Text("STORED ON THIS MAC")
+					.vaultSectionLabel()
+				Spacer(minLength: 4)
+				Text(summary.setupStatus.rawValue)
+					.font(.system(size: 10.5, weight: .semibold))
+					.padding(.horizontal, 6)
+					.padding(.vertical, 2)
+					.background(
+						Capsule()
+							.fill(storedStatusColor(summary.setupStatus).opacity(0.14))
+					)
+					.foregroundStyle(storedStatusColor(summary.setupStatus))
+			}
+			VStack(alignment: .leading, spacing: 4) {
+				Text(summary.winnerLabel)
+					.font(.system(size: 12, weight: .medium))
+					.foregroundStyle(VaultPalette.textPrimary)
+				if let fallbackNote = summary.fallbackNote {
+					Text(fallbackNote)
+						.font(.system(size: 11))
+						.foregroundStyle(VaultPalette.textSecondary)
+				}
+				if let overrideNote = summary.overrideNote {
+					Text(overrideNote)
+						.font(.system(size: 11))
+						.foregroundStyle(VaultPalette.textSecondary)
+				}
+				Text("Vault shows values stored on this Mac. Shell variables, .env files, and task filters apply at run time via lpm env inspect.")
+					.font(.system(size: 10.5))
+					.foregroundStyle(VaultPalette.textTertiary)
+				if summary.setupStatus == .missing && project.environments[activeEnv] != nil {
+					Button("Add value in \(activeEnv)") {
+						onAddElsewhere(key, activeEnv)
+					}
+					.buttonStyle(.link)
+					.font(.system(size: 11.5, weight: .medium))
+				}
+			}
+		}
+		.padding(.horizontal, 16)
+		.padding(.vertical, 12)
+	}
+
+	private func storedStatusColor(_ status: VaultStoredOnThisMacSummary.SetupStatus) -> Color {
+		switch status {
+		case .throughLPM: VaultPalette.accent
+		case .hidden: VaultPalette.textSecondary
+		case .public: Color.green
+		case .missing: Color.orange
+		}
+	}
+
+	/// Displays a preset-ID-only Through LPM conversion suggestion clearly
+	/// distinct from an active Through LPM binding, without auto-applying.
+	@ViewBuilder
+	private func suggestedConversionSection() -> some View {
+		let activeEnv = singleEnvironment ?? store.selectedEnvironment
+		let hasActiveBinding = store.binding(for: checkedKey, in: activeEnv, projectId: project.id) != nil
+		if !hasActiveBinding, let suggestion = brokerSuggestion {
+			VStack(alignment: .leading, spacing: 6) {
+				HStack(spacing: 6) {
+					Text("SUGGESTED CONVERSION (\(suggestion.source.rawValue.uppercased()))")
+						.vaultSectionLabel()
+					Spacer(minLength: 4)
+					Text("Not active")
+						.font(.system(size: 10.5, weight: .semibold))
+						.foregroundStyle(VaultPalette.textTertiary)
+				}
+				Text("\(suggestion.displayName) built-in preset (\(suggestion.presetId))")
+					.font(.system(size: 12, weight: .medium))
+					.foregroundStyle(VaultPalette.textPrimary)
+				if !suggestion.catalogHosts.isEmpty {
+					Text("Catalog host: \(suggestion.catalogHosts.joined(separator: ", ")) · \(suggestion.placementsSummary)")
+						.font(.system(size: 11))
+						.foregroundStyle(VaultPalette.textSecondary)
+				}
+				if let reason = suggestion.reason {
+					Text(reason)
+						.font(.system(size: 11))
+						.foregroundStyle(VaultPalette.textSecondary)
+				}
+				Text("Requires secret hiding, refuses cloud-synced projects, removes the raw value, and scrubs local history and personal overrides.")
+					.font(.system(size: 10.5))
+					.foregroundStyle(VaultPalette.textTertiary)
+				if let onSendThroughLPM, project.value(for: checkedKey, in: activeEnv) != nil {
+					Button("Review conversion…") {
+						onSendThroughLPM(checkedKey, activeEnv)
+					}
+					.buttonStyle(.link)
+					.font(.system(size: 11.5, weight: .medium))
+				}
+			}
+			.padding(.horizontal, 16)
+			.padding(.vertical, 10)
+			VaultHairline()
+		}
+	}
+
 	/// The key's rules from lpm.json, read-only; the Schema page edits them.
 	@ViewBuilder
 	private func rulesSection(_ checks: VaultValueCheckPresentation) -> some View {
@@ -1121,16 +1298,136 @@ private struct VaultKeyEditor: View {
 		.padding(.vertical, 12)
 	}
 
-	private func footer(_ draft: VaultKeyDraft?, issue: VaultKeyEditError?) -> some View {
+	private func writeGateInput(_ draft: VaultKeyDraft?, descriptions: ProjectKeyDescriptions?) -> GateInput? {
+		guard let draft, draft.unsavedChangeCount > 0 else { return nil }
+		let hasValueOrNameChanges = draft.isRenamed || !draft.additions.isEmpty || draft.values.values.contains(where: \.isDirty)
+		guard hasValueOrNameChanges else { return nil }
+		var brokeredByEnv: [String: Set<String>] = [:]
+		for env in project.environments.keys {
+			brokeredByEnv[env] = store.brokeredKeys(in: env, projectId: project.id)
+		}
+		brokeredByEnv["default"] = store.brokeredKeys(in: "default", projectId: project.id)
+		let ownsSourceRule: Bool = if case .success(let rules)? = descriptions?.rules {
+			rules.keys.contains(key)
+		} else {
+			false
+		}
+		var draftValues: [String: ExactText] = [:]
+		for (env, value) in draft.values {
+			draftValues[env] = ExactText(value.draft)
+		}
+		return GateInput(
+			newKey: draft.name,
+			values: draftValues,
+			schemaState: descriptions?.schema,
+			ownsSourceRule: ownsSourceRule,
+			workspaceSnapshotIdentity: project.workspaceSnapshotIdentity,
+			brokeredByEnv: brokeredByEnv
+		)
+	}
+
+	private func evaluateWriteGate(_ input: GateInput?) async {
+		guard let input else {
+			gateEvaluation = nil
+			return
+		}
+		if case .unreadable(let problem)? = input.schemaState {
+			gateEvaluation = (input, .invalidSchema(problem.reason))
+			return
+		}
+		do { try await Task.sleep(for: .milliseconds(120)) } catch { return }
+		guard !Task.isCancelled else { return }
+		guard let draft = store.keyDrafts.draft(id) else {
+			gateEvaluation = nil
+			return
+		}
+		let keyEdit = draft.keyEdit()
+		let beforeEnvs = project.environments
+		let sourceKey = key
+		let newKey = input.newKey
+		let brokeredByEnv = input.brokeredByEnv
+		let savedOverview = input.schemaState?.overview
+		let ownsSourceRule = input.ownsSourceRule
+		let verdict: VaultSchemaWriteGate.Verdict? = await VaultSchemaWriteGate.runCancellableDetached {
+			guard case .success(let candidateEnvs) = keyEdit.applied(to: beforeEnvs) else { return nil }
+			let touchedEnvs = Array(Set(beforeEnvs.keys).union(candidateEnvs.keys)).sorted()
+			let editsByEnv = VaultSchemaWriteGate.editsDiff(
+				before: beforeEnvs,
+				after: candidateEnvs,
+				environments: touchedEnvs
+			)
+			guard !editsByEnv.isEmpty else { return nil }
+			// When renaming a key whose own rule lives in lpm.json and the
+			// destination is not already declared, coordinatedKeyRename moves
+			// that rule before validating; preview against the renamed schema
+			// so renaming a required key is not falsely blocked.
+			let effectiveSchema: Data? = {
+				guard let savedOverview else { return nil }
+				if newKey != sourceKey,
+					ownsSourceRule,
+					savedOverview.rule(for: newKey) == nil,
+					let renamed = savedOverview.renamingKey(from: sourceKey, to: newKey)
+				{
+					return renamed.effectiveSchema
+				}
+				return savedOverview.effectiveSchema
+			}()
+			return VaultSchemaWriteGate.evaluate(
+				effectiveSchema: effectiveSchema,
+				beforeEnvironments: beforeEnvs,
+				editsByEnvironment: editsByEnv,
+				brokeredKeys: brokeredByEnv,
+				cancellable: true
+			)
+		}
+		guard !Task.isCancelled else { return }
+		gateEvaluation = (input, verdict)
+	}
+
+	private func footer(_ draft: VaultKeyDraft?, issue: VaultKeyEditError?, gateInput: GateInput?) -> some View {
 		let changes = draft?.unsavedChangeCount ?? 0
 		let isSaving = draft?.isSaveInFlight == true
-		let canSave = draft?.canSave == true && issue == nil && store.canUseLocalSecrets && store.canEditValues(of: project.id)
+		let gateVerdict: VaultSchemaWriteGate.Verdict? = (gateInput != nil && gateEvaluation?.input == gateInput)
+			? gateEvaluation?.verdict
+			: nil
+		let gateBlockingMessage: String? = switch gateVerdict {
+		case .blocked(let problems, let shadowed):
+			VaultSchemaWriteGate.formatBlockingMessage(problems: problems, shadowedBrokered: shadowed)
+		case .invalidSchema(let reason):
+			"Could not validate against lpm.json: \(reason)"
+		case .schemaChanged:
+			"lpm.json changed before saving."
+		case .allowed, nil:
+			nil
+		}
+		let fallbackWarnings: [String] = if case .allowed(let droppedByEnv) = gateVerdict {
+			droppedByEnv.keys.sorted().compactMap { env in
+				VaultSchemaWriteGate.formatFallbackWarning(environment: env, droppedKeys: droppedByEnv[env] ?? [])
+			}
+		} else {
+			[]
+		}
+		let canSave = draft?.canSave == true && issue == nil && gateBlockingMessage == nil && store.canUseLocalSecrets && store.canEditValues(of: project.id)
 		return VStack(alignment: .leading, spacing: 8) {
-			if let saveError = draft?.saveError ?? saveError {
+			if let gateBlockingMessage {
+				Text(gateBlockingMessage)
+					.font(.system(size: 11))
+					.foregroundStyle(VaultPalette.redText)
+					.fixedSize(horizontal: false, vertical: true)
+			} else if let saveError = draft?.saveError ?? saveError {
 				Text(saveError.localizedDescription)
 					.font(.system(size: 11))
 					.foregroundStyle(VaultPalette.redText)
 					.fixedSize(horizontal: false, vertical: true)
+			}
+			ForEach(fallbackWarnings, id: \.self) { warning in
+				Label {
+					Text(warning).fixedSize(horizontal: false, vertical: true)
+				} icon: {
+					Image(systemName: "exclamationmark.triangle")
+				}
+				.font(.system(size: 11))
+				.foregroundStyle(VaultPalette.orangeTintText)
 			}
 			HStack(spacing: 8) {
 				HStack(spacing: 6) {
@@ -1282,8 +1579,13 @@ private struct VaultKeyEditor: View {
 
 	private func save() {
 		guard let draft = store.keyDrafts.draft(id), draft.canSave,
-			Self.issue(for: draft, in: project) == nil, store.canUseLocalSecrets, store.canEditValues(of: project.id)
+			Self.issue(for: draft, in: project) == nil,
+			store.canUseLocalSecrets, store.canEditValues(of: project.id)
 		else { return }
+		let currentGate = writeGateInput(draft, descriptions: store.keyDescriptions[project.id])
+		if let currentGate, gateEvaluation?.input == currentGate, let verdict = gateEvaluation?.verdict, !verdict.isAllowed {
+			return
+		}
 		let renamedTo = draft.isRenamed ? draft.name : nil
 		let generation = store.keyDrafts.generation
 		saveError = nil

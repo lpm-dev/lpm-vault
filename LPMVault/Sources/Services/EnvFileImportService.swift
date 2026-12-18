@@ -83,6 +83,8 @@ enum EnvFileImportError: LocalizedError, Sendable, Equatable {
 	/// A new environment's name was taken first, as by the LPM CLI.
 	case environmentExists(String)
 	case caseInsensitiveCollisionWithExisting
+	case schemaChanged
+	case validationFailed(String)
 	case persistence(String)
 
 	var errorDescription: String? { description(pasted: false) }
@@ -129,6 +131,10 @@ enum EnvFileImportError: LocalizedError, Sendable, Equatable {
 			"\(VaultProject.displayName(for: environment)) was created meanwhile, as by the LPM CLI. Choose another name for this one."
 		case .caseInsensitiveCollisionWithExisting:
 			"An imported key differs only by letter case from an existing key. Rename one key for Windows compatibility."
+		case .schemaChanged:
+			"lpm.json or an imported env schema changed while this review was open. Refresh and review again before importing."
+		case .validationFailed(let message):
+			message
 		case .persistence(let message):
 			"Import failed. \(message)"
 		}

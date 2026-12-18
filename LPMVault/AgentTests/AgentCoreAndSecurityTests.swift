@@ -1691,4 +1691,487 @@ struct AgentCoreAndSecurityTests {
 			return
 		}
 	}
+
+	@Test("inspect_bindings returns sanitized allowlisted metadata, classifies environment Agent-side, and omits unread policy fields")
+	func inspectBindingsReturnsAllowlistedSanitizedMetadataWithoutOpeningSession() throws {
+		final class InspectFakeKeychain: AgentKeychainAccessing, @unchecked Sendable {
+			private var items: [String: Data] = [:]
+			var failReadsWith: AgentKeychainError?
+			func put(group: String, service: String, account: String, data: Data) {
+				items["\(group)|\(service)|\(account)"] = data
+			}
+			func readItem(
+				group: String,
+				service: String,
+				account: String,
+				authContext: LAContext?,
+				nonInteractive: Bool
+			) throws(AgentKeychainError) -> (data: AgentSecretBytes, access: AgentKeychainAccessClass, mdat: String)? {
+				if let err = failReadsWith { throw err }
+				guard let data = items["\(group)|\(service)|\(account)"] else { return nil }
+				return (AgentSecretBytes(copying: data), .automatic, "2026-12-18T00:00:00.000Z")
+			}
+			func readAttributes(
+				group: String,
+				service: String,
+				account: String,
+				authContext: LAContext?
+			) throws(AgentKeychainError) -> AgentKeychainAttributes? {
+				guard items["\(group)|\(service)|\(account)"] != nil else { return nil }
+				return AgentKeychainAttributes(access: .automatic, mdatFingerprint: "2026-12-18T00:00:00.000Z")
+			}
+			func listAccounts(
+				group: String,
+				service: String,
+				matchingAccounts: Set<String>?,
+				authContext: LAContext?
+			) throws(AgentKeychainError) -> [(String, AgentKeychainAccessClass)] { [] }
+			func writeItem(
+				group: String,
+				service: String,
+				account: String,
+				secret: AgentSecretBytes,
+				accessIntent: AgentWriteAccessIntent,
+				authContext: LAContext?,
+				addOnly: Bool,
+				updateOnly: Bool,
+				defaultRequireApproval: Bool
+			) throws(AgentKeychainError) -> Bool { false }
+			func deleteItem(
+				group: String,
+				service: String,
+				account: String,
+				authContext: LAContext?
+			) throws(AgentKeychainError) -> Bool {
+				items.removeValue(forKey: "\(group)|\(service)|\(account)") != nil
+			}
+		}
+
+		let fakeKeychain = InspectFakeKeychain()
+		let service = try AgentService(agentVersion: "1.3.1", keychain: fakeKeychain)
+		let homeDigest = String(repeating: "a", count: 64)
+		let vaultId = "proj_cf_inspect_1"
+		let brokerService = AgentKeychainGroup.brokerService(credentialScope: nil)
+		let bindingsAccount = AgentKeychainGroup.bindingsAccount(vaultId: vaultId)
+
+		// Canonical persisted JSON shape matching Rust `ProjectBindingsRecord` / Swift `ProjectBindingsRecord`.
+		let bindingsDoc: [String: Any] = [
+			"schemaVersion": 1,
+			"vaultId": vaultId,
+			"generation": 4,
+			"projectLabel": "cf-demo",
+			"bindings": [
+				[
+					"id": "bind_cf_1",
+					"generation": 4,
+					"environment": "live",
+					"key": "CLOUDFLARE_API_TOKEN",
+					"label": "api.cloudflare.com\u{202E}spoof",
+					"hiddenForm": "lpm_cf_••••",
+					"placeholderShape": "alnum40",
+					"state": ["status": "active"],
+					"spec": [
+						"kind": "http",
+						"presetId": "cloudflare",
+						"hosts": ["api.cloudflare.com"],
+						"placements": [
+							["kind": "authorization-bearer"],
+							["kind": "query-param", "name": "api_key"],
+							["kind": "authorization-scheme", "scheme": "Token"],
+						],
+						"pathPolicy": [
+							"mode": "allow-list",
+							"allowed": [
+								["methods": ["GET"], "pathPrefix": "/client/v4/zones/zone_demo_01/dns_records", "exact": true]
+							],
+						],
+						"isAdminClass": false,
+					],
+					// Unread policy fields that MUST be omitted from the projection.
+					"policy": [
+						"scripts": ["deploy"],
+						"tools": true,
+						"exec": true,
+						"allowTunnel": false,
+						"revokeOnScreenLock": true,
+					],
+				],
+				[
+					"id": "bind_held_1",
+					"generation": 4,
+					"environment": "live",
+					"key": "HELD_TOKEN",
+					"label": "api.stripe.com",
+					"hiddenForm": "sk_live_••••",
+					"placeholderShape": "alnum32",
+					"state": ["status": "held", "reason": "upstream returned 401\u{001B}[31m"],
+					"spec": [
+						"kind": "http",
+						"presetId": "stripe",
+						"hosts": ["api.stripe.com"],
+						"placements": [["kind": "raw-authorization"]],
+						"pathPolicy": [
+							"mode": "deny-list",
+							"denied": [
+								["methods": ["DELETE"], "pathPrefix": "/v1/customers", "exact": true]
+							],
+						],
+						"isAdminClass": true,
+					],
+				],
+				[
+					"id": "bind_disabled_1",
+					"generation": 4,
+					"environment": "live",
+					"key": "DISABLED_PG",
+					"label": "db.internal:5432/app",
+					"hiddenForm": "postgres://app:[hidden]@db.internal:5432/app",
+					"placeholderShape": "pg",
+					"state": ["status": "disabled"],
+					"spec": [
+						"kind": "postgresql",
+						"host": "db.internal",
+						"discreteKeys": [
+							"hostKey": "PGHOST",
+							"portKey": "PGPORT",
+							"userKey": "PGUSER",
+							"databaseKey": "PGDATABASE",
+						],
+					],
+				],
+				[
+					"id": "bind_dev_1",
+					"generation": 4,
+					"environment": "development",
+					"key": "DEV_TOKEN",
+					"label": "api.stripe.com",
+					"hiddenForm": "sk_test_••••",
+					"placeholderShape": "alnum32",
+					"state": ["status": "active"],
+					"spec": [
+						"kind": "http",
+						"presetId": "stripe",
+						"hosts": ["api.stripe.com"],
+						"placements": [["kind": "authorization-bearer"]],
+						"pathPolicy": ["mode": "deny-list", "denied": []],
+						"isAdminClass": false,
+					],
+				],
+			],
+		]
+		let encoded = try JSONSerialization.data(withJSONObject: bindingsDoc)
+		fakeKeychain.put(group: AgentKeychainGroup.broker, service: brokerService, account: bindingsAccount, data: encoded)
+
+		let resp = service.handleInspectBindings([
+			"type": "inspect_bindings",
+			"home": ["homeDigest": homeDigest],
+			"vaultId": vaultId,
+			"environment": "live",
+		])
+		#expect(resp["ok"] as? Bool == true)
+		#expect(resp["environment"] as? String == "live")
+		#expect(resp["environmentClass"] as? String == "production")
+		let bindings = try #require(resp["bindings"] as? [[String: Any]])
+		#expect(bindings.count == 3)
+
+		let cf = try #require(bindings.first { ($0["key"] as? String) == "CLOUDFLARE_API_TOKEN" })
+		#expect(cf["bindingId"] as? String == "bind_cf_1")
+		#expect(cf["state"] as? String == "active")
+		#expect(cf["presetId"] as? String == "cloudflare")
+		#expect(cf["label"] as? String == "api.cloudflare.comspoof")
+		#expect((cf["hosts"] as? [String]) == ["api.cloudflare.com"])
+		#expect((cf["placementsSummary"] as? [String]) == [
+			"Authorization: Bearer",
+			"Query: api_key",
+			"Authorization: Token",
+		])
+		#expect((cf["pathPolicySummary"] as? String) == "allow GET /client/v4/zones/zone_demo_01/dns_records (exact)")
+		#expect(cf["policy"] == nil)
+		#expect(cf["scripts"] == nil)
+		#expect(cf["allowTunnel"] == nil)
+
+		let held = try #require(bindings.first { ($0["key"] as? String) == "HELD_TOKEN" })
+		#expect(held["state"] as? String == "held")
+		#expect(held["heldReason"] as? String == "upstream returned 401[31m")
+		#expect((held["placementsSummary"] as? [String]) == ["Authorization (raw)"])
+		#expect((held["pathPolicySummary"] as? String) == "deny DELETE /v1/customers (exact)")
+
+		let disabled = try #require(bindings.first { ($0["key"] as? String) == "DISABLED_PG" })
+		#expect(disabled["state"] as? String == "disabled")
+
+		// Filtering by each real PostgreSQL discrete key matches the parent binding.
+		for companionKey in ["PGHOST", "PGPORT", "PGUSER", "PGDATABASE"] {
+			let pgResp = service.handleInspectBindings([
+				"type": "inspect_bindings",
+				"home": ["homeDigest": homeDigest],
+				"vaultId": vaultId,
+				"environment": "live",
+				"key": companionKey,
+			])
+			#expect((pgResp["bindings"] as? [[String: Any]])?.count == 1, "Expected match for \(companionKey)")
+		}
+
+		// Uppercase and leading-underscore environment names (e.g. QA, _preview, __qa) are valid per Rust contract.
+		for validEnv in ["QA", "_preview", "__qa"] {
+			let envResp = service.handleInspectBindings([
+				"type": "inspect_bindings",
+				"home": ["homeDigest": homeDigest],
+				"vaultId": vaultId,
+				"environment": validEnv,
+			])
+			#expect(envResp["ok"] as? Bool == true, "Expected \(validEnv) to be accepted")
+		}
+
+		// Reserved `__` vaultId, leading `~`, combining-mark bypasses, >128 UTF-8 byte vaultId,
+		// and `__index__` / `dev..qa` env names are rejected.
+		for badVaultId in [
+			"__reserved",
+			"__\u{0301}x",
+			"~proj",
+			"~\u{0301}x",
+			"a..\u{0301}b",
+			String(repeating: "é", count: 65),
+		] {
+			let reservedVault = service.handleInspectBindings([
+				"type": "inspect_bindings",
+				"home": ["homeDigest": homeDigest],
+				"vaultId": badVaultId,
+				"environment": "live",
+			])
+			#expect(reservedVault["ok"] as? Bool == false, "Expected vaultId \(badVaultId.prefix(12)) rejected")
+		}
+		for badEnv in ["__index__", "dev..qa", ".", ".."] {
+			let reservedEnv = service.handleInspectBindings([
+				"type": "inspect_bindings",
+				"home": ["homeDigest": homeDigest],
+				"vaultId": vaultId,
+				"environment": badEnv,
+			])
+			#expect(reservedEnv["ok"] as? Bool == false, "Expected env \(badEnv) rejected")
+		}
+
+		// Malformed stored bindings records (wrong vaultId, legacy `version` without `schemaVersion`,
+		// boolean/fractional `schemaVersion`, or foreign cached record during lock) fail closed with `session_refused`.
+		let malformedBindingDocs: [[String: Any]] = [
+			["schemaVersion": 1, "vaultId": "different-vault", "generation": 1, "projectLabel": "other", "bindings": []],
+			["version": 1, "vaultId": vaultId, "generation": 1, "bindings": []],
+			["schemaVersion": true, "vaultId": vaultId, "generation": 1, "bindings": []],
+			["schemaVersion": 1.7, "vaultId": vaultId, "generation": 1, "bindings": []],
+		]
+		for badDoc in malformedBindingDocs {
+			let badData = try JSONSerialization.data(withJSONObject: badDoc)
+			fakeKeychain.put(group: AgentKeychainGroup.broker, service: brokerService, account: bindingsAccount, data: badData)
+			let badRecordResp = service.handleInspectBindings([
+				"type": "inspect_bindings",
+				"home": ["homeDigest": homeDigest],
+				"vaultId": vaultId,
+				"environment": "live",
+			])
+			#expect(badRecordResp["ok"] as? Bool == false)
+			#expect((badRecordResp["error"] as? [String: Any])?["code"] as? String == "session_refused")
+		}
+		// Malformed protection record (null vaultId or wrong schemaVersion) also fails closed.
+		let protAccount = AgentKeychainGroup.protectionAccount(vaultId: vaultId)
+		let badProt = try JSONSerialization.data(withJSONObject: ["schemaVersion": 99, "vaultId": NSNull()])
+		fakeKeychain.put(group: AgentKeychainGroup.broker, service: brokerService, account: bindingsAccount, data: encoded)
+		fakeKeychain.put(group: AgentKeychainGroup.broker, service: brokerService, account: protAccount, data: badProt)
+		let badProtResp = service.handleInspectBindings([
+			"type": "inspect_bindings",
+			"home": ["homeDigest": homeDigest],
+			"vaultId": vaultId,
+			"environment": "live",
+		])
+		#expect(badProtResp["ok"] as? Bool == false)
+		#expect((badProtResp["error"] as? [String: Any])?["code"] as? String == "session_refused")
+		_ = try fakeKeychain.deleteItem(group: AgentKeychainGroup.broker, service: brokerService, account: protAccount, authContext: nil)
+
+		// Malformed requests (non-hex digest, mismatched credentialScope, non-string key, bad env) are rejected.
+		let badDigest = service.handleInspectBindings([
+			"type": "inspect_bindings",
+			"home": ["homeDigest": String(repeating: "z", count: 64)],
+			"vaultId": vaultId,
+			"environment": "live",
+		])
+		#expect(badDigest["ok"] as? Bool == false)
+
+		let badScope = service.handleInspectBindings([
+			"type": "inspect_bindings",
+			"home": ["homeDigest": homeDigest, "credentialScope": "deadbeef12345678"],
+			"vaultId": vaultId,
+			"environment": "live",
+		])
+		#expect(badScope["ok"] as? Bool == false)
+
+		let badKeyType = service.handleInspectBindings([
+			"type": "inspect_bindings",
+			"home": ["homeDigest": homeDigest],
+			"vaultId": vaultId,
+			"environment": "live",
+			"key": 42,
+		])
+		#expect(badKeyType["ok"] as? Bool == false)
+
+		// Keychain read errors fail closed when cache is cold.
+		fakeKeychain.failReadsWith = .macLocked
+		let lockedResp = service.handleInspectBindings([
+			"type": "inspect_bindings",
+			"home": ["homeDigest": homeDigest],
+			"vaultId": vaultId,
+			"environment": "live",
+		])
+		#expect(lockedResp["ok"] as? Bool == false)
+		#expect((lockedResp["error"] as? [String: Any])?["code"] as? String == "mac_locked")
+
+		// Warm-cache control: valid metadata warmed via `project_in_use` serves locked reads,
+		// while a foreign bindings record warmed via `project_in_use` is rejected during lock.
+		let identity = AgentPeerIdentity(
+			pid: 1234,
+			auditSessionId: 100001,
+			desktopSessionId: "501-100001",
+			isGraphicalDesktopSession: true,
+			signedClientVersion: "0.91.0",
+			appLabel: "Terminal",
+			agentQualifier: "test"
+		)
+		fakeKeychain.failReadsWith = nil
+		let sharedService = AgentKeychainGroup.sharedService(credentialScope: nil)
+		let validProt = try JSONSerialization.data(withJSONObject: [
+			"schemaVersion": 1,
+			"vaultId": vaultId,
+			"generation": 1,
+			"public": [:],
+			"destinations": [],
+		])
+		let validValues = try JSONSerialization.data(withJSONObject: [
+			"environments": ["live": ["APP_NAME": "demo"]],
+		])
+		fakeKeychain.put(group: AgentKeychainGroup.shared, service: sharedService, account: vaultId, data: validValues)
+		fakeKeychain.put(group: AgentKeychainGroup.broker, service: brokerService, account: protAccount, data: validProt)
+		fakeKeychain.put(group: AgentKeychainGroup.broker, service: brokerService, account: bindingsAccount, data: encoded)
+		service.processNoticeForTesting([
+			"type": "notice",
+			"notice": "project_in_use",
+			"home": ["homeDigest": homeDigest],
+			"vaultId": vaultId,
+		], identity: identity)
+		fakeKeychain.failReadsWith = .macLocked
+		let warmLockedOk = service.handleInspectBindings([
+			"type": "inspect_bindings",
+			"home": ["homeDigest": homeDigest],
+			"vaultId": vaultId,
+			"environment": "live",
+		])
+		#expect(warmLockedOk["ok"] as? Bool == true)
+
+		// `project_changed` MUST evict the warmed cache entry so subsequent locked inspection returns `mac_locked`.
+		service.processNoticeForTesting([
+			"type": "notice",
+			"notice": "project_changed",
+			"home": ["homeDigest": homeDigest],
+			"vaultId": vaultId,
+		], identity: identity)
+		let evictedLockedResp = service.handleInspectBindings([
+			"type": "inspect_bindings",
+			"home": ["homeDigest": homeDigest],
+			"vaultId": vaultId,
+			"environment": "live",
+		])
+		#expect(evictedLockedResp["ok"] as? Bool == false)
+		#expect((evictedLockedResp["error"] as? [String: Any])?["code"] as? String == "mac_locked")
+
+		// Now store a foreign bindings document, re-warm via `project_in_use`, and verify locked read refuses it.
+		fakeKeychain.failReadsWith = nil
+		let foreignDoc = try JSONSerialization.data(withJSONObject: [
+			"schemaVersion": 1,
+			"vaultId": "foreign-vault",
+			"generation": 1,
+			"projectLabel": "foreign",
+			"bindings": [
+				[
+					"id": "bind_foreign",
+					"generation": 1,
+					"environment": "live",
+					"key": "FOREIGN_TOKEN",
+					"label": "api.foreign.com",
+					"hiddenForm": "lpm_••••",
+					"placeholderShape": "alnum32",
+					"state": ["status": "active"],
+					"spec": [
+						"kind": "http",
+						"hosts": ["api.foreign.com"],
+						"placements": [["kind": "authorization-bearer"]],
+						"pathPolicy": ["mode": "deny-list", "denied": []],
+						"isAdminClass": false,
+					],
+				]
+			],
+		])
+		fakeKeychain.put(group: AgentKeychainGroup.broker, service: brokerService, account: bindingsAccount, data: foreignDoc)
+		service.processNoticeForTesting([
+			"type": "notice",
+			"notice": "project_in_use",
+			"home": ["homeDigest": homeDigest],
+			"vaultId": vaultId,
+		], identity: identity)
+		fakeKeychain.failReadsWith = .macLocked
+		let lockedForeignResp = service.handleInspectBindings([
+			"type": "inspect_bindings",
+			"home": ["homeDigest": homeDigest],
+			"vaultId": vaultId,
+			"environment": "live",
+		])
+		#expect(lockedForeignResp["ok"] as? Bool == false)
+		#expect((lockedForeignResp["error"] as? [String: Any])?["code"] as? String == "mac_locked")
+
+		// Canonically equivalent Unicode vault IDs (NFC `é` vs NFD `e\u{0301}`) MUST NOT match ownership.
+		fakeKeychain.failReadsWith = nil
+		let nfcVaultId = "proj-caf\u{00E9}"
+		let nfdVaultId = "proj-cafe\u{0301}"
+		let nfcAccount = AgentKeychainGroup.bindingsAccount(vaultId: nfcVaultId)
+		let nfdDoc = try JSONSerialization.data(withJSONObject: [
+			"schemaVersion": 1,
+			"vaultId": nfdVaultId,
+			"generation": 1,
+			"projectLabel": "nfd",
+			"bindings": [],
+		])
+		fakeKeychain.put(group: AgentKeychainGroup.broker, service: brokerService, account: nfcAccount, data: nfdDoc)
+		let unicodeMismatchResp = service.handleInspectBindings([
+			"type": "inspect_bindings",
+			"home": ["homeDigest": homeDigest],
+			"vaultId": nfcVaultId,
+			"environment": "live",
+		])
+		#expect(unicodeMismatchResp["ok"] as? Bool == false)
+		#expect((unicodeMismatchResp["error"] as? [String: Any])?["code"] as? String == "session_refused")
+
+		// Independent NFC vs NFD cache warming and `project_changed` eviction.
+		let nfcProt = try JSONSerialization.data(withJSONObject: [
+			"schemaVersion": 1, "vaultId": nfcVaultId, "generation": 1, "public": [:], "destinations": [],
+		])
+		let nfdProt = try JSONSerialization.data(withJSONObject: [
+			"schemaVersion": 1, "vaultId": nfdVaultId, "generation": 1, "public": [:], "destinations": [],
+		])
+		let nfcBindings = try JSONSerialization.data(withJSONObject: [
+			"schemaVersion": 1, "vaultId": nfcVaultId, "generation": 1, "projectLabel": "nfc", "bindings": [],
+		])
+		let nfdBindings = try JSONSerialization.data(withJSONObject: [
+			"schemaVersion": 1, "vaultId": nfdVaultId, "generation": 1, "projectLabel": "nfd", "bindings": [],
+		])
+		fakeKeychain.put(group: AgentKeychainGroup.shared, service: sharedService, account: nfcVaultId, data: validValues)
+		fakeKeychain.put(group: AgentKeychainGroup.shared, service: sharedService, account: nfdVaultId, data: validValues)
+		fakeKeychain.put(group: AgentKeychainGroup.broker, service: brokerService, account: AgentKeychainGroup.protectionAccount(vaultId: nfcVaultId), data: nfcProt)
+		fakeKeychain.put(group: AgentKeychainGroup.broker, service: brokerService, account: AgentKeychainGroup.protectionAccount(vaultId: nfdVaultId), data: nfdProt)
+		fakeKeychain.put(group: AgentKeychainGroup.broker, service: brokerService, account: nfcAccount, data: nfcBindings)
+		fakeKeychain.put(group: AgentKeychainGroup.broker, service: brokerService, account: AgentKeychainGroup.bindingsAccount(vaultId: nfdVaultId), data: nfdBindings)
+		service.processNoticeForTesting(["type": "notice", "notice": "project_in_use", "home": ["homeDigest": homeDigest], "vaultId": nfcVaultId], identity: identity)
+		service.processNoticeForTesting(["type": "notice", "notice": "project_in_use", "home": ["homeDigest": homeDigest], "vaultId": nfdVaultId], identity: identity)
+		fakeKeychain.failReadsWith = .macLocked
+		// Evicting NFC must NOT evict NFD.
+		service.processNoticeForTesting(["type": "notice", "notice": "project_changed", "home": ["homeDigest": homeDigest], "vaultId": nfcVaultId], identity: identity)
+		let nfcAfterEvict = service.handleInspectBindings(["type": "inspect_bindings", "home": ["homeDigest": homeDigest], "vaultId": nfcVaultId, "environment": "live"])
+		let nfdStillWarm = service.handleInspectBindings(["type": "inspect_bindings", "home": ["homeDigest": homeDigest], "vaultId": nfdVaultId, "environment": "live"])
+		#expect(nfcAfterEvict["ok"] as? Bool == false)
+		#expect(nfdStillWarm["ok"] as? Bool == true)
+	}
 }

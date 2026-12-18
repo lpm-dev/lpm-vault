@@ -345,7 +345,7 @@ struct AddVariableSheet: View {
 			.vaultInputField(focused: isValueFocused, invalid: !valueProblems.isEmpty)
 			if !valueProblems.isEmpty {
 				Label {
-					Text(valueProblems.joined(separator: "; ") + " — you can still add it; the LPM CLI will flag it.")
+					Text(valueProblems.joined(separator: "; "))
 						.fixedSize(horizontal: false, vertical: true)
 				} icon: {
 					Image(systemName: "exclamationmark.triangle")
@@ -409,10 +409,52 @@ struct AddVariableSheet: View {
 		)
 	}
 
-	/// Why the typed value fails its rules in the selected environments.
+	/// Why the typed value fails its rules or shadows a brokered key in the selected environments.
 	private var valueProblems: [String] {
 		guard let valueCheck, valueCheck.input == valueCheckInput else { return [] }
 		return valueCheck.problems
+	}
+
+	private var fallbackWarnings: [String] {
+		guard let project else { return [] }
+		let key = draft.key.trimmingCharacters(in: .whitespaces)
+		guard !key.isEmpty else { return [] }
+		var warnings: [String] = []
+		let defaultBrokered = store.brokeredKeys(in: "default", projectId: project.id)
+		for environment in store.orderedEnvironmentNames(for: project) where draft.selection.contains(environment) {
+			let dropped = RustSchemaEngine.fallbackDroppedKeys(
+				environment: environment,
+				environments: project.environments,
+				edits: [.set(key, value)],
+				brokeredKeys: store.brokeredKeys(in: environment, projectId: project.id),
+				defaultBrokeredKeys: defaultBrokered
+			)
+			if let text = VaultSchemaWriteGate.formatFallbackWarning(environment: environment, droppedKeys: dropped) {
+				warnings.append(text)
+			}
+		}
+		return warnings
+	}
+
+	private var liveBrokeredShadowedEnvironments: [String] {
+		guard let project else { return [] }
+		let key = draft.key.trimmingCharacters(in: .whitespaces)
+		guard !key.isEmpty else { return [] }
+		return store.orderedEnvironmentNames(for: project).filter { environment in
+			guard draft.selection.contains(environment) else { return false }
+			let brokered = store.brokeredKeys(in: environment, projectId: project.id)
+			return brokered.contains(key)
+				|| brokered.contains(where: { $0.caseInsensitiveCompare(key) == .orderedSame })
+		}
+	}
+
+	private var blockingMessages: [String] {
+		var messages = valueProblems
+		for environment in liveBrokeredShadowedEnvironments {
+			let key = draft.key.trimmingCharacters(in: .whitespaces)
+			messages.append("\(key) is managed Through LPM in \(VaultProject.displayName(for: environment)) and cannot be overwritten as a raw value.")
+		}
+		return messages
 	}
 
 	private func checkValue(_ input: ValueCheckInput?) async {
@@ -425,24 +467,45 @@ struct AddVariableSheet: View {
 		}
 		do { try await Task.sleep(for: .milliseconds(150)) } catch { return }
 		guard !Task.isCancelled, valueCheckInput == input else { return }
-		var edited = project.environments
-		for environment in input.environments { edited[environment, default: [:]][input.key] = input.value.text }
-		let environments = edited
-		let check = await store.valueCheckWorker.check(rules: rules, environments: environments)
-		guard !Task.isCancelled, valueCheckInput == input else { return }
-		let presentation = VaultValueCheckPresentation(check: check, rules: rules,
-			project: VaultProject(id: project.id, name: project.name, path: project.path, environments: environments))
 		let ordered = store.orderedEnvironmentNames(for: project).filter(input.environments.contains)
-		var reasons: [(text: String, environments: [String])] = []
-		for environment in ordered {
-			for reason in presentation.reason(for: input.key, in: environment)?.split(separator: "\n").map(String.init) ?? [] {
-				if let index = reasons.firstIndex(where: { $0.text == reason }) {
-					reasons[index].environments.append(environment)
-				} else {
-					reasons.append((reason, [environment]))
+		var brokeredByEnv: [String: Set<String>] = [:]
+		for env in ordered {
+			brokeredByEnv[env] = store.brokeredKeys(in: env, projectId: project.id)
+		}
+		brokeredByEnv["default"] = store.brokeredKeys(in: "default", projectId: project.id)
+		let snapshotBrokeredByEnv = brokeredByEnv
+		let beforeEnvs = project.environments
+		let effectiveSchema = input.effectiveSchema
+		let editKey = input.key
+		let editValue = input.value.text
+		let reasons: [(text: String, environments: [String])] = await VaultSchemaWriteGate.runCancellableDetached {
+			var collected: [(text: String, environments: [String])] = []
+			for environment in ordered {
+				if Task.isCancelled { break }
+				let verdict = VaultSchemaWriteGate.evaluate(
+					effectiveSchema: effectiveSchema,
+					beforeEnvironments: beforeEnvs,
+					editsByEnvironment: [environment: [.set(editKey, editValue)]],
+					brokeredKeys: snapshotBrokeredByEnv
+				)
+				let envReasons: [String] = switch verdict {
+				case .allowed: []
+				case .blocked(let problems, let shadowed):
+					shadowed.map { "\($0) is managed Through LPM and cannot be overwritten." } + problems.map(\.inlineReason)
+				case .invalidSchema(let reason): [reason]
+				case .schemaChanged: ["lpm.json changed before saving."]
+				}
+				for reason in envReasons {
+					if let index = collected.firstIndex(where: { $0.text == reason }) {
+						collected[index].environments.append(environment)
+					} else {
+						collected.append((reason, [environment]))
+					}
 				}
 			}
+			return collected
 		}
+		guard !Task.isCancelled, valueCheckInput == input else { return }
 		valueCheck = (input, reasons.map { reason in
 			reason.environments.count == ordered.count
 				? reason.text
@@ -510,6 +573,15 @@ struct AddVariableSheet: View {
 				.font(.system(size: 11))
 				.foregroundStyle(VaultPalette.textFaint)
 				.fixedSize(horizontal: false, vertical: true)
+			ForEach(fallbackWarnings, id: \.self) { warning in
+				Label {
+					Text(warning).fixedSize(horizontal: false, vertical: true)
+				} icon: {
+					Image(systemName: "exclamationmark.triangle")
+				}
+				.font(.system(size: 11))
+				.foregroundStyle(VaultPalette.orangeTintText)
+			}
 		}
 	}
 
@@ -531,10 +603,10 @@ struct AddVariableSheet: View {
 			VaultBarButton(title: "Cancel", disabled: isSubmitting, height: 30, action: discard)
 				.keyboardShortcut(.cancelAction)
 			VaultBarButton(
-				title: isSubmitting ? "Adding…" : (valueProblems.isEmpty ? draft.submitTitle : "Add anyway"),
+				title: isSubmitting ? "Adding…" : draft.submitTitle,
 				shortcut: "⏎",
 				filled: true,
-				disabled: !draft.canSubmit || isSubmitting,
+				disabled: !draft.canSubmit || !blockingMessages.isEmpty || isSubmitting,
 				height: 30
 			) { submit(keepOpen: false) }
 			.keyboardShortcut(.defaultAction)

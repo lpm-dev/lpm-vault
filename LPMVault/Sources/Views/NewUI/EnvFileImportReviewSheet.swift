@@ -7,7 +7,7 @@ import SwiftUI
 /// the environment is created.
 struct EnvFileImportReviewSheet: View {
 	private enum Filter: CaseIterable {
-		case all, added, changed, unchanged
+		case all, added, changed, unchanged, blocked
 	}
 
 	private struct Completion {
@@ -34,8 +34,16 @@ struct EnvFileImportReviewSheet: View {
 	@State private var filter = Filter.all
 	@State private var revealed = false
 	@State private var revealGeneration = 0
+	private struct ValidationInput: Equatable, Hashable {
+		let reviewID: UUID
+		let replacingKeys: Set<String>
+		let skippingKeys: Set<String>
+	}
+
 	@State private var replacingKeys: Set<String> = []
 	@State private var skippingKeys: Set<String> = []
+	@State private var cachedValidation: EnvFileImportReview.ValidationSummary
+	@State private var validatedInput: ValidationInput?
 	@State private var task: Task<Void, Never>?
 	@State private var failure: String?
 	@State private var completion: Completion?
@@ -45,6 +53,9 @@ struct EnvFileImportReviewSheet: View {
 		_store = Bindable(wrappedValue: store)
 		_review = State(initialValue: review)
 		importedWithoutReview = receipt != nil
+		let initialNoSchema = review.schemaSnapshot?.effectiveSchema == nil
+		_cachedValidation = State(initialValue: initialNoSchema ? review.validation() : .empty)
+		_validatedInput = State(initialValue: initialNoSchema ? ValidationInput(reviewID: review.id, replacingKeys: [], skippingKeys: []) : nil)
 		_completion = State(initialValue: receipt.map {
 			Completion(receipt: $0, outcome: review.outcome(), written: review.writtenKeys(), undo: $0.changed ? .available : .expired)
 		})
@@ -52,6 +63,12 @@ struct EnvFileImportReviewSheet: View {
 
 	private var isWorking: Bool { task != nil }
 	private var outcome: EnvFileImportReview.Outcome { review.outcome(replacing: replacingKeys, skipping: skippingKeys) }
+	private var validationInput: ValidationInput {
+		ValidationInput(reviewID: review.id, replacingKeys: replacingKeys, skippingKeys: skippingKeys)
+	}
+	private var validation: EnvFileImportReview.ValidationSummary {
+		cachedValidation
+	}
 
 	var body: some View {
 		let isCurrent = store.isCurrentEnvFileImportReview(review)
@@ -61,9 +78,9 @@ struct EnvFileImportReviewSheet: View {
 			if let completion {
 				completionBody(completion)
 			} else {
-				reviewBody(isCurrent: isCurrent)
+				reviewBody(isCurrent: isCurrent, validation: validation)
 			}
-			footer
+			footer(isCurrent: isCurrent, validation: validation)
 		}
 		// An import without a review stays as wide as the import sheet it was made from.
 		.frame(width: importedWithoutReview ? 520 : 640)
@@ -72,6 +89,22 @@ struct EnvFileImportReviewSheet: View {
 		.vaultUnsavedSheetWork(store, projectID: review.projectId, projectName: review.projectName, title: "Import review",
 			detail: completion == nil
 				? "\(review.source.name) into \(VaultProject.displayName(for: review.environment))" : nil)
+		.task(id: validationInput) {
+			guard completion == nil else { return }
+			let input = validationInput
+			let currentReview = review
+			if currentReview.schemaSnapshot?.effectiveSchema == nil {
+				cachedValidation = currentReview.validation(replacing: input.replacingKeys, skipping: input.skippingKeys)
+				validatedInput = input
+				return
+			}
+			let summary = await VaultSchemaWriteGate.runCancellableDetached {
+				currentReview.validation(replacing: input.replacingKeys, skipping: input.skippingKeys)
+			}
+			guard !Task.isCancelled else { return }
+			cachedValidation = summary
+			validatedInput = input
+		}
 		.task(id: completion?.undo == .available) {
 			guard completion?.undo == .available else { return }
 			do { try await undoTimer.wait() } catch { return }
@@ -82,6 +115,7 @@ struct EnvFileImportReviewSheet: View {
 			task = nil
 			replacingKeys.removeAll()
 			skippingKeys.removeAll()
+			cachedValidation = .empty
 			hideValues()
 		}
 		.onChange(of: store.isUnlocked) { _, unlocked in if !unlocked { close() } }
@@ -153,15 +187,69 @@ struct EnvFileImportReviewSheet: View {
 
 	// MARK: - Review
 
-	private func reviewBody(isCurrent: Bool) -> some View {
+	private func reviewBody(isCurrent: Bool, validation: EnvFileImportReview.ValidationSummary) -> some View {
 		VStack(alignment: .leading, spacing: 0) {
-			filters(isCurrent: isCurrent)
+			filters(isCurrent: isCurrent, validation: validation)
 				.padding(.horizontal, 24)
 				.padding(.top, 14)
 			ScrollView {
 				LazyVStack(alignment: .leading, spacing: 14) {
-					if shows(.added), !review.added.isEmpty { addedSection(isCurrent: isCurrent) }
-					if shows(.changed), !review.changed.isEmpty { changedSection(isCurrent: isCurrent) }
+					if !isCurrent {
+						Label {
+							Text("This environment or its env schema changed while the review was open. Review again before applying.")
+								.fixedSize(horizontal: false, vertical: true)
+						} icon: {
+							Image(systemName: "arrow.clockwise.circle.fill")
+						}
+						.font(.system(size: 11.5, weight: .medium))
+						.foregroundStyle(VaultPalette.orangeTintText)
+						.padding(10)
+						.frame(maxWidth: .infinity, alignment: .leading)
+						.background(RoundedRectangle(cornerRadius: 8).fill(VaultPalette.orangeTint))
+					}
+					if let schemaError = validation.schemaError {
+						Label {
+							Text("Could not validate against lpm.json: \(schemaError)")
+								.fixedSize(horizontal: false, vertical: true)
+						} icon: {
+							Image(systemName: "exclamationmark.octagon.fill")
+						}
+						.font(.system(size: 11.5, weight: .medium))
+						.foregroundStyle(VaultPalette.redText)
+						.padding(10)
+						.frame(maxWidth: .infinity, alignment: .leading)
+						.background(RoundedRectangle(cornerRadius: 8).fill(VaultPalette.redTint))
+					}
+					if !validation.generalBlocking.isEmpty {
+						VStack(alignment: .leading, spacing: 4) {
+							ForEach(validation.generalBlocking.indices, id: \.self) { index in
+								Text(validation.generalBlocking[index].message)
+									.font(.system(size: 11.5))
+									.foregroundStyle(VaultPalette.redText)
+									.fixedSize(horizontal: false, vertical: true)
+							}
+						}
+						.padding(10)
+						.frame(maxWidth: .infinity, alignment: .leading)
+						.background(RoundedRectangle(cornerRadius: 8).fill(VaultPalette.redTint))
+					}
+					if let fallbackWarning = VaultSchemaWriteGate.formatFallbackWarning(
+						environment: review.environment, droppedKeys: validation.fallbackDroppedKeys
+					) {
+						Label {
+							Text(fallbackWarning).fixedSize(horizontal: false, vertical: true)
+						} icon: {
+							Image(systemName: "exclamationmark.triangle")
+						}
+						.font(.system(size: 11.5))
+						.foregroundStyle(VaultPalette.orangeTintText)
+						.padding(10)
+						.frame(maxWidth: .infinity, alignment: .leading)
+						.background(RoundedRectangle(cornerRadius: 8).fill(VaultPalette.orangeTint))
+					}
+					if shows(.blocked), !review.blockedBrokered.isEmpty { blockedBrokeredSection }
+					if shows(.added), !review.added.isEmpty { addedSection(isCurrent: isCurrent, validation: validation) }
+					if shows(.changed), !review.changed.isEmpty { changedSection(isCurrent: isCurrent, validation: validation) }
 					if shows(.unchanged), !review.unchanged.isEmpty { unchangedSection(isCurrent: isCurrent) }
 				}
 				.padding(.horizontal, 24)
@@ -184,14 +272,19 @@ struct EnvFileImportReviewSheet: View {
 
 	private func shows(_ section: Filter) -> Bool { filter == .all || filter == section }
 
-	private func filters(isCurrent: Bool) -> some View {
+	private func filters(isCurrent: Bool, validation: EnvFileImportReview.ValidationSummary) -> some View {
 		HStack(spacing: 6) {
-			// Every key of a new environment is new, so there's nothing to filter.
-			if !review.createsEnvironment {
+			// Every key of a new environment is new, so there's nothing to filter unless some are blocked.
+			if !review.createsEnvironment || validation.blockingCount > 0 {
 				VaultFilterChip(title: "All · \(review.rows.count)", selected: filter == .all) { filter = .all }
 				filterChip(.added, "New", count: review.addedCount, dot: VaultPalette.green)
-				filterChip(.changed, "Changed", count: review.changedKeys.count, dot: VaultPalette.orange)
-				filterChip(.unchanged, "Unchanged", count: review.unchangedCount, dot: nil)
+				if !review.createsEnvironment {
+					filterChip(.changed, "Changed", count: review.changedKeys.count, dot: VaultPalette.orange)
+					filterChip(.unchanged, "Unchanged", count: review.unchangedCount, dot: nil)
+				}
+				if !review.blockedBrokered.isEmpty {
+					filterChip(.blocked, "Blocked", count: review.blockedBrokered.count, dot: VaultPalette.redText)
+				}
 			}
 			Spacer(minLength: 8)
 			Button(action: toggleReveal) {
@@ -237,12 +330,38 @@ struct EnvFileImportReviewSheet: View {
 		.overlay { RoundedRectangle(cornerRadius: 9).strokeBorder(VaultPalette.border, lineWidth: 1) }
 	}
 
-	private func addedSection(isCurrent: Bool) -> some View {
+	private var blockedBrokeredSection: some View {
+		VStack(alignment: .leading, spacing: 6) {
+			sectionHeader("BLOCKED", count: review.blockedBrokered.count, dot: VaultPalette.redText,
+				caption: "managed Through LPM · cannot be overwritten as raw values")
+			rows(review.blockedBrokered) { row in
+				VStack(alignment: .leading, spacing: 3) {
+					HStack(spacing: 12) {
+						keyText(row.key, faded: false)
+						Text("Blocked · Through LPM")
+							.font(.system(size: 11, weight: .semibold))
+							.foregroundStyle(VaultPalette.redText)
+							.frame(width: 140, alignment: .trailing)
+					}
+					Text("\(row.key) is converted to a Through LPM credential in \(VaultProject.displayName(for: review.environment)) and will not be overwritten.")
+						.font(.system(size: 11))
+						.foregroundStyle(VaultPalette.redText)
+						.fixedSize(horizontal: false, vertical: true)
+				}
+				.padding(.horizontal, 12)
+				.padding(.vertical, 8)
+				.frame(minHeight: 44)
+			}
+		}
+	}
+
+	private func addedSection(isCurrent: Bool, validation: EnvFileImportReview.ValidationSummary) -> some View {
 		VStack(alignment: .leading, spacing: 6) {
 			sectionHeader("NEW", count: review.addedCount, dot: VaultPalette.green,
 				caption: skippingKeys.isEmpty ? "will be added" : "will be added, except those you turn off")
 			rows(review.added) { row in
 				let skipped = skippingKeys.contains(row.key)
+				let problems = validation.blockingByKey[row.key] ?? []
 				VStack(alignment: .leading, spacing: 4) {
 					HStack(spacing: 12) {
 						keyText(row.key, faded: skipped)
@@ -252,16 +371,22 @@ struct EnvFileImportReviewSheet: View {
 							.accessibilityLabel("Add \(row.key)")
 							.frame(width: 120, alignment: .trailing)
 					}
+					ForEach(problems.indices, id: \.self) { index in
+						Text("Blocked: \(problems[index].message)")
+							.font(.system(size: 11))
+							.foregroundStyle(VaultPalette.redText)
+							.fixedSize(horizontal: false, vertical: true)
+					}
 					characterWarning(of: row.key, isCurrent: isCurrent)
 				}
 				.padding(.horizontal, 12)
-				.padding(.vertical, review.characters[row.key] == nil ? 0 : 8)
+				.padding(.vertical, review.characters[row.key] == nil && problems.isEmpty ? 0 : 8)
 				.frame(minHeight: 42)
 			}
 		}
 	}
 
-	private func changedSection(isCurrent: Bool) -> some View {
+	private func changedSection(isCurrent: Bool, validation: EnvFileImportReview.ValidationSummary) -> some View {
 		let replacesAll = review.changedKeys.isSubset(of: replacingKeys)
 		return VStack(alignment: .leading, spacing: 6) {
 			HStack(spacing: 8) {
@@ -279,6 +404,7 @@ struct EnvFileImportReviewSheet: View {
 			}
 			rows(review.changed) { row in
 				let replacing = replacingKeys.contains(row.key)
+				let problems = validation.blockingByKey[row.key] ?? []
 				VStack(alignment: .leading, spacing: 4) {
 					HStack(spacing: 12) {
 						keyText(row.key, faded: false)
@@ -290,6 +416,12 @@ struct EnvFileImportReviewSheet: View {
 						.frame(maxWidth: .infinity, alignment: .leading)
 						KeepReplaceControl(key: row.key, replacing: replacement(of: row.key))
 							.frame(width: 120, alignment: .trailing)
+					}
+					ForEach(problems.indices, id: \.self) { index in
+						Text("Blocked: \(problems[index].message)")
+							.font(.system(size: 11))
+							.foregroundStyle(VaultPalette.redText)
+							.fixedSize(horizontal: false, vertical: true)
 					}
 					characterWarning(of: row.key, isCurrent: isCurrent)
 				}
@@ -457,7 +589,7 @@ struct EnvFileImportReviewSheet: View {
 
 	// MARK: - Footer
 
-	private var footer: some View {
+	private func footer(isCurrent: Bool, validation: EnvFileImportReview.ValidationSummary) -> some View {
 		VaultSheetFooter {
 			if completion == nil {
 				VStack(alignment: .leading, spacing: 2) {
@@ -481,12 +613,17 @@ struct EnvFileImportReviewSheet: View {
 			} else {
 				VaultBarButton(title: "Cancel", height: 30, action: cancel)
 					.keyboardShortcut(.cancelAction)
-				if failure != nil {
+				if failure != nil || !isCurrent {
 					VaultBarButton(title: isWorking ? "Reviewing…" : "Review again", filled: true, disabled: isWorking, height: 30, action: reload)
 						.keyboardShortcut(.defaultAction)
 				} else {
-					VaultBarButton(title: importTitle, shortcut: "⏎", filled: true, disabled: isWorking || outcome.changes == 0, height: 30, action: apply)
-						.keyboardShortcut(.defaultAction)
+					let isValidationPending = review.schemaSnapshot?.effectiveSchema != nil && validatedInput != validationInput
+					VaultBarButton(
+						title: importTitle, shortcut: "⏎", filled: true,
+						disabled: isWorking || isValidationPending || outcome.changes == 0 || validation.isBlocked,
+						height: 30, action: apply
+					)
+					.keyboardShortcut(.defaultAction)
 				}
 			}
 		}

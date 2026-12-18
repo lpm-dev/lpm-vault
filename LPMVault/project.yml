@@ -43,6 +43,8 @@ targets:
         CFBundleName: "LPM Vault Relay"
         CFBundleDisplayName: "LPM Vault Relay"
         CFBundlePackageType: "XPC!"
+        CFBundleShortVersionString: "$(MARKETING_VERSION)"
+        CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
         LSMinimumSystemVersion: "14.0"
         XPCService:
           ServiceType: Application
@@ -71,6 +73,8 @@ targets:
       properties:
         CFBundleName: "LPM Vault Agent"
         CFBundleDisplayName: "LPM Vault Agent"
+        CFBundleShortVersionString: "$(MARKETING_VERSION)"
+        CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
         LSUIElement: true
         LSMinimumSystemVersion: "14.0"
     sources:
@@ -102,6 +106,11 @@ targets:
     info:
       path: Info.plist
       properties:
+        CFBundleURLTypes:
+          - CFBundleTypeRole: Viewer
+            CFBundleURLName: dev.lpm.vault.open
+            CFBundleURLSchemes:
+              - lpm-vault
         SUFeedURL: https://vault.lpm.dev/updates/channels.xml
         SUPublicEDKey: "g8YlEsyut4fJ+dnO/FdFrD/AicRACq9FjZbHm8PClUs="
         SURequireSignedFeed: true

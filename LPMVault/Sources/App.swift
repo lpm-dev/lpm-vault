@@ -26,6 +26,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 	]
 
 	var openWindow: (() -> Void)?
+	var handleOpenURL: ((URL) -> Void)?
+	private var earlyOpenURLs: [URL] = []
 	var lockVault: (() -> Void)? {
 		didSet {
 			guard lockVault != nil, hasPendingSecurityLock else { return }
@@ -166,6 +168,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 		return false
 	}
 
+	func application(_ application: NSApplication, open urls: [URL]) {
+		guard let last = urls.last, VaultDeepLink.parse(last) != nil else { return }
+		if let handleOpenURL {
+			openWindow?()
+			NSApp.activate(ignoringOtherApps: true)
+			handleOpenURL(last)
+		} else {
+			earlyOpenURLs = [last]
+		}
+	}
+
+	func drainEarlyOpenURLs() {
+		guard let handleOpenURL, !earlyOpenURLs.isEmpty else { return }
+		let queued = earlyOpenURLs
+		earlyOpenURLs.removeAll()
+		for url in queued {
+			handleOpenURL(url)
+		}
+	}
+
 	/// Clicking the Dock icon brings the main window back, even while another
 	/// window, such as Settings, is open.
 	func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
@@ -217,10 +239,20 @@ struct LPMVaultApp: App {
 					await store.loadAccount()
 				}
 				.task { await store.projectIcons.collectUnusedImages() }
+				.onOpenURL { url in
+					guard VaultDeepLink.parse(url) != nil else { return }
+					openWindow(id: "main")
+					NSApp.activate(ignoringOtherApps: true)
+					_ = store.handleIncomingURL(url)
+				}
 				.onAppear {
 					appDelegate.openWindow = { [openWindow] in
 						openWindow(id: "main")
 					}
+					appDelegate.handleOpenURL = { [store] url in
+						_ = store.handleIncomingURL(url)
+					}
+					appDelegate.drainEarlyOpenURLs()
 					appDelegate.lockVault = { [store] in
 						store.lock()
 					}

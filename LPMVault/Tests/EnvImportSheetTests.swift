@@ -15,7 +15,7 @@ extension SheetInteractionTests {
 			defer { host.window.close() }
 			let sheet = try await fixture.openImport(in: host)
 			for text in ["billing-app", "From file", "Paste text", "Drop an .env file here", "Choose File…", "Import into",
-				"one file per import", "See new, changed and unchanged keys first", "Parsed locally. Comments and blank lines are ignored."]
+				"Multiple environments", "See new, changed and unchanged keys first", "Parsed locally. Comments and blank lines are ignored."]
 			{
 				#expect(try await host.waitForText(text, in: sheet), "The sheet says \(text)")
 			}

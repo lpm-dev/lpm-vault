@@ -75,6 +75,8 @@ struct VaultLocalHistoryTests {
 				case .success: .saved
 				case .conflict: .changed
 				case .targetUnavailable: .unavailable
+				case .schemaChanged: .failed("schema changed")
+				case .validationFailed(let message): .failed(message)
 				case .failure(let error): .failed(error.description)
 				}
 			},
