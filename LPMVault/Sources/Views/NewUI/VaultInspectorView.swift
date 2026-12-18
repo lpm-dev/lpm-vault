@@ -102,6 +102,15 @@ private struct VaultKeyEditor: View {
 		let workspaceSnapshotIdentity: UUID
 	}
 
+	private struct GateInput: Equatable {
+		let newKey: String
+		let values: [String: ExactText]
+		let schemaState: ProjectEnvSchemaState?
+		let ownsSourceRule: Bool
+		let workspaceSnapshotIdentity: UUID
+		let brokeredByEnv: [String: Set<String>]
+	}
+
 	private enum Field: Hashable {
 		case name
 		case description
@@ -140,8 +149,8 @@ private struct VaultKeyEditor: View {
 	@State private var focusedValue: String?
 	/// The environment whose value the generator is making, from its field's More menu.
 	@State private var generatingEnvironment: String?
-	@State private var personalOverrides: [String: PersonalOverrideKeyPresence] = [:]
 	@State private var brokerSuggestion: BrokerConversionSuggestion?
+	@State private var gateEvaluation: (input: GateInput, verdict: VaultSchemaWriteGate.Verdict?)?
 	/// The environment whose value's More menu is showing.
 	@State private var moreMenuEnvironment: String?
 	/// Whether the menu of environments to delete the key from is showing.
@@ -190,6 +199,12 @@ private struct VaultKeyEditor: View {
 		let newKey = draft?.name ?? key
 		let checkInput = editCheckInput(edits, newKey: newKey)
 		let checks = valueChecks(edits, newKey: newKey, input: checkInput)
+		let gateInput = writeGateInput(draft, descriptions: descriptions)
+		let suggestionFolder = store.projectFolder(for: project)
+		let suggestionRulePublic: Bool? = {
+			guard case .loaded(let savedOverview, _)? = descriptions?.schema else { return nil }
+			return (currentPreview?.rules ?? savedOverview).rule(for: newKey)?.isPublic
+		}()
 		VStack(spacing: 0) {
 			ScrollView {
 				VStack(alignment: .leading, spacing: 0) {
@@ -212,16 +227,17 @@ private struct VaultKeyEditor: View {
 			// History can run past the footer; its cut line fades instead of being sliced through.
 			.vaultBottomFade()
 			VaultHairline()
-			footer(draft, issue: issue)
+			footer(draft, issue: issue, gateInput: gateInput)
 		}
 		.background(VaultEscapeResponder(onEscape: onClose))
 		.task(id: checkInput) { await checkEdits(checkInput) }
+		.task(id: gateInput) { await evaluateWriteGate(gateInput) }
 		.task(id: project.id) {
-			personalOverrides = await store.loadPersonalOverridePresence(for: project.id)
+			await store.ensurePersonalOverridePresenceLoaded(for: project.id)
 		}
-		.task(id: "\(project.id):\(checkedKey):\(project.path)") {
-			let folder = project.path
-			let currentKey = checkedKey
+		.task(id: "\(project.id):\(newKey):\(suggestionFolder):\(suggestionRulePublic.map(String.init) ?? "nil")") {
+			let folder = suggestionFolder
+			let currentKey = newKey
 			let rule: ProjectEnvSchemaOverview.Rule? = {
 				guard case .loaded(let savedOverview, _)? = store.keyDescriptions[project.id]?.schema else { return nil }
 				return (currentPreview?.rules ?? savedOverview).rule(for: currentKey)
@@ -238,7 +254,10 @@ private struct VaultKeyEditor: View {
 			await inspectCharacters(inspectedValues(draft, cards: cards))
 		}
 		.onChange(of: store.valueAccess.hideGeneration) { _, _ in revealedEnvironments.removeAll() }
-		.onDisappear { characterInspections = [:] }
+		.onDisappear {
+			characterInspections = [:]
+			gateEvaluation = nil
+		}
 	}
 
 	// MARK: - Hidden characters
@@ -997,25 +1016,31 @@ private struct VaultKeyEditor: View {
 
 	private func storedOnThisMacSummary() -> VaultStoredOnThisMacSummary {
 		let activeEnv = singleEnvironment ?? store.selectedEnvironment
-		let rule: ProjectEnvSchemaOverview.Rule? = {
+		let effectiveOverview: ProjectEnvSchemaOverview? = {
 			guard case .loaded(let savedOverview, _)? = store.keyDescriptions[project.id]?.schema else {
 				return nil
 			}
-			return (currentPreview?.rules ?? savedOverview).rule(for: checkedKey)
+			return currentPreview?.rules ?? savedOverview
 		}()
+		let rule = effectiveOverview?.rule(for: checkedKey)
 		let isProtected = store.isProjectProtected(project.id)
 		let isExplicitlyPublic = store.publicKeysInProtection(in: activeEnv, projectId: project.id).contains(checkedKey)
-		let hasSchemaDefault = rule?.badges.contains(where: { $0.text.hasPrefix("Default:") || $0.text == "Scoped defaults" }) == true
+		let isExplicitlyPublicInDefault = store.publicKeysInProtection(in: "default", projectId: project.id).contains(checkedKey)
+		let hasSchemaDefault = effectiveOverview?.hasDefault(for: checkedKey, in: activeEnv) ?? false
+		let overrideState = store.personalOverridePresenceByProject[project.id]
 		return VaultStoredOnThisMacSummary.build(
 			key: checkedKey,
 			environment: activeEnv,
 			environments: project.environments,
-			overrides: personalOverrides,
+			overrides: overrideState?.presenceMap ?? [:],
 			brokerBindings: store.brokerBindings(for: project.id),
 			isProtected: isProtected,
 			isExplicitlyPublic: isExplicitlyPublic,
+			isExplicitlyPublicInDefault: isExplicitlyPublicInDefault,
 			isSchemaSecret: rule?.isSecret ?? false,
-			hasSchemaDefault: hasSchemaDefault
+			hasSchemaDefault: hasSchemaDefault,
+			overridesUnavailable: overrideState?.isUnavailable ?? false,
+			protectionUnavailable: !store.hasLoadedProtectionState(for: project.id)
 		)
 	}
 
@@ -1271,7 +1296,7 @@ private struct VaultKeyEditor: View {
 		.padding(.vertical, 12)
 	}
 
-	private func draftWriteGateVerdict(_ draft: VaultKeyDraft?) -> VaultSchemaWriteGate.Verdict? {
+	private func writeGateInput(_ draft: VaultKeyDraft?, descriptions: ProjectKeyDescriptions?) -> GateInput? {
 		guard let draft, draft.unsavedChangeCount > 0 else { return nil }
 		guard case .success(let candidateEnvs) = draft.keyEdit().applied(to: project.environments) else {
 			return nil
@@ -1288,22 +1313,88 @@ private struct VaultKeyEditor: View {
 			brokeredByEnv[env] = store.brokeredKeys(in: env, projectId: project.id)
 		}
 		brokeredByEnv["default"] = store.brokeredKeys(in: "default", projectId: project.id)
-		if case .unreadable(let problem)? = store.keyDescriptions[project.id]?.schema {
-			return .invalidSchema(problem.reason)
+		let ownsSourceRule: Bool = if case .success(let rules)? = descriptions?.rules {
+			rules.keys.contains(key)
+		} else {
+			false
 		}
-		let effectiveSchema = store.keyDescriptions[project.id]?.schema?.overview?.effectiveSchema
-		return VaultSchemaWriteGate.evaluate(
-			effectiveSchema: effectiveSchema,
-			beforeEnvironments: project.environments,
-			editsByEnvironment: editsByEnv,
-			brokeredKeys: brokeredByEnv
+		var draftValues: [String: ExactText] = [:]
+		for (env, value) in draft.values {
+			draftValues[env] = ExactText(value.draft)
+		}
+		return GateInput(
+			newKey: draft.name,
+			values: draftValues,
+			schemaState: descriptions?.schema,
+			ownsSourceRule: ownsSourceRule,
+			workspaceSnapshotIdentity: project.workspaceSnapshotIdentity,
+			brokeredByEnv: brokeredByEnv
 		)
 	}
 
-	private func footer(_ draft: VaultKeyDraft?, issue: VaultKeyEditError?) -> some View {
+	private func evaluateWriteGate(_ input: GateInput?) async {
+		guard let input else {
+			gateEvaluation = nil
+			return
+		}
+		if case .unreadable(let problem)? = input.schemaState {
+			gateEvaluation = (input, .invalidSchema(problem.reason))
+			return
+		}
+		do { try await Task.sleep(for: .milliseconds(120)) } catch { return }
+		guard !Task.isCancelled else { return }
+		guard let draft = store.keyDrafts.draft(id),
+			case .success(let candidateEnvs) = draft.keyEdit().applied(to: project.environments)
+		else {
+			gateEvaluation = nil
+			return
+		}
+		let beforeEnvs = project.environments
+		let sourceKey = key
+		let newKey = input.newKey
+		let brokeredByEnv = input.brokeredByEnv
+		let savedOverview = input.schemaState?.overview
+		let ownsSourceRule = input.ownsSourceRule
+		let verdict: VaultSchemaWriteGate.Verdict? = await Task.detached(priority: .userInitiated) {
+			let touchedEnvs = Array(Set(beforeEnvs.keys).union(candidateEnvs.keys)).sorted()
+			let editsByEnv = VaultSchemaWriteGate.editsDiff(
+				before: beforeEnvs,
+				after: candidateEnvs,
+				environments: touchedEnvs
+			)
+			guard !editsByEnv.isEmpty else { return nil }
+			// When renaming a key whose own rule lives in lpm.json and the
+			// destination is not already declared, coordinatedKeyRename moves
+			// that rule before validating; preview against the renamed schema
+			// so renaming a required key is not falsely blocked.
+			let effectiveSchema: Data? = {
+				guard let savedOverview else { return nil }
+				if newKey != sourceKey,
+					ownsSourceRule,
+					savedOverview.rule(for: newKey) == nil,
+					let renamed = savedOverview.renamingKey(from: sourceKey, to: newKey)
+				{
+					return renamed.effectiveSchema
+				}
+				return savedOverview.effectiveSchema
+			}()
+			return VaultSchemaWriteGate.evaluate(
+				effectiveSchema: effectiveSchema,
+				beforeEnvironments: beforeEnvs,
+				editsByEnvironment: editsByEnv,
+				brokeredKeys: brokeredByEnv
+			)
+		}.value
+		guard !Task.isCancelled else { return }
+		gateEvaluation = (input, verdict)
+	}
+
+	private func footer(_ draft: VaultKeyDraft?, issue: VaultKeyEditError?, gateInput: GateInput?) -> some View {
 		let changes = draft?.unsavedChangeCount ?? 0
 		let isSaving = draft?.isSaveInFlight == true
-		let gateVerdict = draftWriteGateVerdict(draft)
+		let gateVerdict: VaultSchemaWriteGate.Verdict? = (gateInput != nil && gateEvaluation?.input == gateInput)
+			? gateEvaluation?.verdict
+			: nil
 		let gateBlockingMessage: String? = switch gateVerdict {
 		case .blocked(let problems, let shadowed):
 			VaultSchemaWriteGate.formatBlockingMessage(problems: problems, shadowedBrokered: shadowed)
@@ -1494,9 +1585,12 @@ private struct VaultKeyEditor: View {
 	private func save() {
 		guard let draft = store.keyDrafts.draft(id), draft.canSave,
 			Self.issue(for: draft, in: project) == nil,
-			draftWriteGateVerdict(draft)?.isAllowed ?? true,
 			store.canUseLocalSecrets, store.canEditValues(of: project.id)
 		else { return }
+		let currentGate = writeGateInput(draft, descriptions: store.keyDescriptions[project.id])
+		if let currentGate, gateEvaluation?.input == currentGate, let verdict = gateEvaluation?.verdict, !verdict.isAllowed {
+			return
+		}
 		let renamedTo = draft.isRenamed ? draft.name : nil
 		let generation = store.keyDrafts.generation
 		saveError = nil

@@ -346,6 +346,28 @@ struct ProjectEnvSchemaOverview: Equatable, Sendable {
 		declarations[key]
 	}
 
+	/// Whether the schema supplies a default value for `key` in `environment`
+	/// under the standard runtime context (no service filter).
+	func hasDefault(for key: String, in environment: String) -> Bool {
+		guard let decl = declarations[key] else { return false }
+		if case .string? = decl["default"] { return true }
+		guard case .array(let defaults)? = decl["defaultsIn"] else { return false }
+		for scoped in defaults {
+			guard case .string? = scoped["value"], let selector = scoped["when"] else { continue }
+			if case .array(let services)? = selector["service"], !services.isEmpty { continue }
+			if case .array(let stages)? = selector["stage"], !stages.isEmpty {
+				let matchesRuntime = stages.contains { if case .string("runtime") = $0 { true } else { false } }
+				if !matchesRuntime { continue }
+			}
+			if case .array(let environments)? = selector["environment"], !environments.isEmpty {
+				let matchesEnv = environments.contains { if case .string(let name) = $0 { name == environment } else { false } }
+				if !matchesEnv { continue }
+			}
+			return true
+		}
+		return false
+	}
+
 	/// The resolved schema decides the rest, unless it was too large to keep.
 	static func == (lhs: Self, rhs: Self) -> Bool {
 		lhs.rules == rhs.rules && lhs.groups == rhs.groups && lhs.clientPrefixes == rhs.clientPrefixes && lhs.effectiveSchema == rhs.effectiveSchema

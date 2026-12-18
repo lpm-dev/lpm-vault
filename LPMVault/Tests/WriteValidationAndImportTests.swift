@@ -439,4 +439,125 @@ struct WriteValidationAndImportTests {
 		#expect(warning.contains("API_URL"))
 		#expect(warning.contains("DB_HOST"))
 	}
+
+	@Test("Import drops case-variant brokered keys from persisted payload and coordinated rename with description edit still validates destination constraints")
+	@MainActor
+	func importDropsCaseVariantBrokeredKeyAndRenameWithDescriptionEditValidatesDestination() async throws {
+		let vaultId = "proj-broker-case-1"
+		let dir = try makeProjectFolder(
+			vaultId: vaultId,
+			schemaJSON: """
+			{
+				"vars": {
+					"TARGET_MIN_ONE": { "format": "integer", "min": 1 },
+					"OTHER": {}
+				}
+			}
+			"""
+		)
+		defer { try? FileManager.default.removeItem(at: dir) }
+
+		let service = KeychainService(
+			testingService: "dev.lpm.vault.broker-case.\(UUID().uuidString)",
+			backend: InMemoryKeychainBackend(),
+			brokerBackend: TestBrokerKeychainBackend()
+		)
+		let project = VaultProject(
+			id: vaultId,
+			name: "Broker Case App",
+			path: dir.path,
+			environments: [
+				"default": [
+					"RAW_ZERO": "0",
+					"STRIPE_SECRET_KEY": "sk_" + "test_1234567890",
+				]
+			]
+		)
+		_ = service.applyVaultTransaction(
+			project: .create(project, source: VaultHistorySource(.createEnvironment)),
+			data: []
+		)
+		let store = try makeStore(project: project, service: service)
+		guard case .success = await store.setProjectHidingEnabled(true, for: project) else {
+			Issue.record("Expected hiding enable to succeed")
+			return
+		}
+		let stripeBinding = ProjectBindingsRecord.BindingRecord(
+			id: "b-stripe-case",
+			generation: 1,
+			environment: "default",
+			key: "STRIPE_SECRET_KEY",
+			label: "Stripe",
+			hiddenForm: "sk_" + "test_lpm*** → api.stripe.com",
+			placeholderShape: "sk_" + "test_lpm",
+			credentialGroup: nil,
+			state: .active,
+			policy: .init(),
+			spec: .http(.init(
+				hosts: ["api.stripe.com"],
+				placements: [.authorizationBearer],
+				presetId: "stripe",
+				placeholder: .prefixed(prefix: "sk_" + "test_lpm", charset: .alphanumeric, length: 48)
+			))
+		)
+		let secretRaw = "sk_" + "test_1234567890"
+		let secretBytes = Data(secretRaw.utf8).withUnsafeBytes { SecretBytes(copying: $0) }
+		guard case .success = await store.convertToBrokered(VaultBrokerConversionRequest(
+			vaultId: project.id,
+			projectLabel: project.name,
+			bindings: [stripeBinding],
+			secrets: [.init(bindingId: "b-stripe-case", secret: secretBytes)],
+			purgeValues: [secretBytes]
+		)) else {
+			Issue.record("Expected broker conversion to succeed")
+			return
+		}
+
+		// 1. Lowercase variant `stripe_secret_key` must be classified blocked and NEVER persisted.
+		let imported = ImportedEnvFile(
+			secrets: ["stripe_secret_key": "overwrite", "OTHER": "safe"],
+			byteCount: 48
+		)
+		guard case .success(let review) = await store.prepareEnvImport(
+			imported, from: .pastedText, to: vaultId, environment: "default", creating: false
+		) else {
+			Issue.record("Expected prepareEnvImport to succeed")
+			return
+		}
+		#expect(review.blockedBrokered.map(\.key) == ["stripe_secret_key"])
+		guard case .success = await store.applyEnvFileImport(review, replacingKeys: [], skippingKeys: []) else {
+			Issue.record("Expected applyEnvFileImport of non-blocked keys to succeed")
+			return
+		}
+		let storedAfterImport = try #require(try service.getProjectResult(vaultId: vaultId).get())
+		#expect(storedAfterImport.environments["default"]?["OTHER"] == "safe")
+		#expect(storedAfterImport.environments["default"]?["stripe_secret_key"] == nil)
+		#expect(storedAfterImport.environments["default"]?["STRIPE_SECRET_KEY"] == nil)
+
+		// 2. Coordinated rename onto already-declared TARGET_MIN_ONE WITH a description edit
+		// must NOT bypass destination schema validation (movedOwnSchemaRule is false).
+		let coordinator = VaultPersistenceCoordinator(service: service)
+		let renameEdit = VaultKeyEdit(
+			key: "RAW_ZERO",
+			environments: storedAfterImport.environments,
+			newKey: "TARGET_MIN_ONE",
+			values: [:]
+		)
+		let renameWithDescription = coordinator.coordinatedKeyRename(
+			project: storedAfterImport,
+			edit: renameEdit,
+			change: ProjectEnvSchemaFile.Change(
+				rename: .init(from: "RAW_ZERO", to: "TARGET_MIN_ONE"),
+				description: .init(key: "TARGET_MIN_ONE", text: "Updated description")
+			),
+			folder: dir.path
+		)
+		guard case .failure(.refused(let message)) = renameWithDescription else {
+			Issue.record("Expected coordinatedKeyRename with description edit to refuse invalid value 0, got \(renameWithDescription)")
+			return
+		}
+		#expect(message.contains("TARGET_MIN_ONE"))
+		#expect(try service.getProjectResult(vaultId: vaultId).get()?.environments["default"]?["RAW_ZERO"] == "0")
+		#expect(try service.getProjectResult(vaultId: vaultId).get()?.environments["default"]?["TARGET_MIN_ONE"] == nil)
+	}
 }

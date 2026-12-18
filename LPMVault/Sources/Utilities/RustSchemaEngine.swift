@@ -288,9 +288,15 @@ enum RustSchemaEngine {
 		service: String? = nil
 	) -> WritePreviewResult? {
 		guard EnvEngineABI.matches, !schema.isEmpty else { return nil }
+		// Only serialize `environment` and `"default"` (when present); lpm_env_preview_write
+		// never reads other environments, so avoid copying unrelated secrets across FFI.
 		var envMembers: [LPMConfigJSON.Member] = []
-		envMembers.reserveCapacity(environments.count)
-		for (envName, values) in environments.sorted(by: { $0.key < $1.key }) {
+		var relevantEnvs = [environment]
+		if environment != "default" {
+			relevantEnvs.append("default")
+		}
+		for envName in relevantEnvs.sorted() {
+			guard let values = environments[envName] else { continue }
 			let pairs = values.sorted(by: { $0.key < $1.key }).map { LPMConfigJSON.Member(key: $0.key, value: .string($0.value)) }
 			envMembers.append(.init(key: envName, value: .object(pairs)))
 		}
@@ -321,8 +327,13 @@ enum RustSchemaEngine {
 		if let service {
 			requestMembers.append(.init(key: "service", value: .string(service)))
 		}
-		guard let requestData = try? LPMConfigJSON.object(requestMembers).compactData(maximumBytes: inputLimit) else {
+		guard var requestData = try? LPMConfigJSON.object(requestMembers).compactData(maximumBytes: inputLimit) else {
 			return nil
+		}
+		defer {
+			if !requestData.isEmpty {
+				requestData.resetBytes(in: 0..<requestData.count)
+			}
 		}
 		let owned = schema.withUnsafeBytes { schemaBytes in
 			requestData.withUnsafeBytes { requestBytes in
@@ -336,25 +347,28 @@ enum RustSchemaEngine {
 		return decodeWritePreview(output)
 	}
 
-	/// Computes `default` keys that stop being inherited when a first write makes
-	/// a previously empty named environment non-empty, even without an `envSchema`.
+	/// Computes `default` keys (stored values and brokered bindings) that stop
+	/// being inherited when a first write makes a previously empty named
+	/// environment non-empty, even without an `envSchema`.
 	static func fallbackDroppedKeys(
 		environment: String,
 		environments: [String: [String: String]],
 		edits: [WriteEdit],
-		brokeredKeys: Set<String> = []
+		brokeredKeys: Set<String> = [],
+		defaultBrokeredKeys: Set<String> = []
 	) -> [String] {
 		guard environment != "default" else { return [] }
 		let ownBefore = environments[environment] ?? [:]
 		let hasOwnBefore = !ownBefore.isEmpty || !brokeredKeys.isEmpty
 		guard !hasOwnBefore else { return [] }
-		var ownAfter = ownBefore
+		var afterKeys = Set(ownBefore.keys)
 		for edit in edits {
-			if let value = edit.value { ownAfter[edit.key] = value } else { ownAfter.removeValue(forKey: edit.key) }
+			if edit.value != nil { afterKeys.insert(edit.key) } else { afterKeys.remove(edit.key) }
 		}
-		guard !ownAfter.isEmpty || !brokeredKeys.isEmpty else { return [] }
-		let defaultKeys = environments["default"]?.keys ?? Dictionary<String, String>().keys
-		return defaultKeys.filter { ownAfter[$0] == nil && !brokeredKeys.contains($0) }.sorted()
+		guard !afterKeys.isEmpty || !brokeredKeys.isEmpty else { return [] }
+		var defaultKeys = Set(environments["default"]?.keys ?? Dictionary<String, String>().keys)
+		defaultKeys.formUnion(defaultBrokeredKeys)
+		return defaultKeys.filter { !afterKeys.contains($0) && !brokeredKeys.contains($0) }.sorted()
 	}
 
 	private static func decodeWritePreview(_ output: LPMConfigJSON) -> WritePreviewResult? {

@@ -75,6 +75,9 @@ struct EnvImportSheet: View {
 		.onDisappear {
 			task?.cancel()
 			task = nil
+			step = .choosing
+			source = EnvImportSourceState()
+			characterKeys = nil
 		}
 	}
 
@@ -388,8 +391,11 @@ struct EnvImportSheet: View {
 			case .success(let prepared): review = prepared
 			case .failure(let error): return fail(error, from: origin)
 			}
-			let validation = review.validation()
-			if reviewsFirst || validation.isBlocked || !validation.shadowedBrokered.isEmpty {
+			let validation = await Task.detached(priority: .userInitiated) {
+				review.validation()
+			}.value
+			guard !Task.isCancelled else { return }
+			if reviewsFirst || validation.isBlocked || !validation.shadowedBrokered.isEmpty || !validation.fallbackDroppedKeys.isEmpty {
 				return show(.reviewing(review))
 			}
 			if creating {
@@ -431,6 +437,9 @@ struct EnvImportSheet: View {
 	private func close() {
 		task?.cancel()
 		task = nil
+		step = .choosing
+		source = EnvImportSourceState()
+		characterKeys = nil
 		dismiss()
 	}
 }

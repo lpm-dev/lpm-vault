@@ -53,26 +53,41 @@ struct BrokerConversionSheet: View {
 	@State private var headerName: String = "x-api-key"
 	@State private var basicUsername: String = ""
 	@State private var queryParam: String = "apikey"
-	enum HttpMethodScope: String, CaseIterable, Identifiable, Equatable {
-		case allMethods = "All methods"
-		case getOnly = "GET only (read-only)"
-		case getAndHead = "GET & HEAD"
+	enum HttpMethodScope: Hashable, Identifiable, Equatable {
+		case allMethods
+		case getOnly
+		case getAndHead
+		case custom([String])
 
-		var id: String { rawValue }
+		static let standardCases: [HttpMethodScope] = [.allMethods, .getOnly, .getAndHead]
+
+		var id: String { displayLabel }
+
+		var displayLabel: String {
+			switch self {
+			case .allMethods: "All methods"
+			case .getOnly: "GET only (read-only)"
+			case .getAndHead: "GET & HEAD"
+			case .custom(let methods): "Custom (\(methods.joined(separator: ", ")))"
+			}
+		}
 
 		var methods: [String] {
 			switch self {
 			case .allMethods: []
 			case .getOnly: ["GET"]
 			case .getAndHead: ["GET", "HEAD"]
+			case .custom(let methods): methods
 			}
 		}
 
 		static func from(methods: [String]) -> HttpMethodScope {
-			let normalized = Set(methods.map { $0.uppercased() })
-			if normalized == ["GET"] { return .getOnly }
-			if normalized == ["GET", "HEAD"] { return .getAndHead }
-			return .allMethods
+			let normalized = methods.map { $0.uppercased() }.filter { !$0.isEmpty }
+			if normalized.isEmpty { return .allMethods }
+			let unique = Set(normalized)
+			if unique == ["GET"] { return .getOnly }
+			if unique == ["GET", "HEAD"] { return .getAndHead }
+			return .custom(Array(unique).sorted())
 		}
 	}
 
@@ -586,8 +601,14 @@ struct BrokerConversionSheet: View {
 							.foregroundStyle(VaultPalette.textSecondary)
 						Spacer()
 						Picker("", selection: $httpMethodScope) {
-							ForEach(HttpMethodScope.allCases) { scope in
-								Text(scope.rawValue).tag(scope)
+							let choices: [HttpMethodScope] = {
+								if case .custom = httpMethodScope {
+									return HttpMethodScope.standardCases + [httpMethodScope]
+								}
+								return HttpMethodScope.standardCases
+							}()
+							ForEach(choices) { scope in
+								Text(scope.displayLabel).tag(scope)
 							}
 						}
 						.labelsHidden()
@@ -1094,9 +1115,21 @@ struct BrokerConversionSheet: View {
 		if let existing, !pathPolicyEdited {
 			return existing
 		}
+		// Never silently drop extra rules from an existing multi-rule allow-list.
+		if case .allowList(let existingRules) = existing, existingRules.count > 1 {
+			return .allowList(allowed: existingRules)
+		}
 		let trimmed = pathPrefix.trimmingCharacters(in: .whitespaces)
 		if !trimmed.isEmpty {
-			return .allowList(allowed: [.init(methods: httpMethodScope.methods, pathPrefix: trimmed)])
+			let preserveExact: Bool = {
+				if case .allowList(let existingRules) = existing, let first = existingRules.first {
+					return first.exact
+				}
+				return false
+			}()
+			return .allowList(allowed: [
+				.init(methods: httpMethodScope.methods, pathPrefix: trimmed, exact: preserveExact)
+			])
 		}
 		if let preset = activePreset {
 			return preset.defaultPathPolicy

@@ -169,7 +169,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 	}
 
 	func application(_ application: NSApplication, open urls: [URL]) {
-		guard let last = urls.last else { return }
+		guard let last = urls.last, VaultDeepLink.parse(last) != nil else { return }
 		if let handleOpenURL {
 			openWindow?()
 			NSApp.activate(ignoringOtherApps: true)
@@ -240,6 +240,7 @@ struct LPMVaultApp: App {
 				}
 				.task { await store.projectIcons.collectUnusedImages() }
 				.onOpenURL { url in
+					guard VaultDeepLink.parse(url) != nil else { return }
 					openWindow(id: "main")
 					NSApp.activate(ignoringOtherApps: true)
 					_ = store.handleIncomingURL(url)

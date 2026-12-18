@@ -169,5 +169,163 @@ struct DeepLinkAndInspectorTests {
 		)
 		#expect(schemaDefault.winner == .schemaDefault)
 		#expect(schemaDefault.setupStatus == .public)
+
+		// 6. Broker-only target environment blocks default fallback; disabled bindings do not.
+		let activeTargetBinding = ProjectBindingsRecord.BindingRecord(
+			id: "b-active",
+			generation: 1,
+			environment: "empty_env",
+			key: "OTHER_TOKEN",
+			label: "Stripe",
+			hiddenForm: "sk_***",
+			placeholderShape: "sk_",
+			credentialGroup: nil,
+			state: .active,
+			policy: .init(),
+			spec: .http(.init(
+				hosts: ["api.stripe.com"],
+				placements: [.authorizationBearer],
+				presetId: "stripe",
+				placeholder: .prefixed(prefix: "sk_", charset: .alphanumeric, length: 32)
+			))
+		)
+		let disabledTargetBinding = ProjectBindingsRecord.BindingRecord(
+			id: "b-disabled",
+			generation: 1,
+			environment: "empty_env",
+			key: "POOL_SIZE",
+			label: "Disabled",
+			hiddenForm: "x",
+			placeholderShape: "x",
+			credentialGroup: nil,
+			state: .disabled,
+			policy: .init(),
+			spec: .http(.init(
+				hosts: ["api.stripe.com"],
+				placements: [.authorizationBearer],
+				presetId: "stripe",
+				placeholder: .prefixed(prefix: "sk_", charset: .alphanumeric, length: 32)
+			))
+		)
+		let blockedByOwnBinding = VaultStoredOnThisMacSummary.build(
+			key: "POOL_SIZE",
+			environment: "empty_env",
+			environments: envs,
+			overrides: [:],
+			brokerBindings: [activeTargetBinding],
+			isProtected: false,
+			isExplicitlyPublic: false,
+			isSchemaSecret: false,
+			hasSchemaDefault: false
+		)
+		#expect(blockedByOwnBinding.winner == .missing)
+		#expect(blockedByOwnBinding.fallbackNote?.contains("does not fall back") == true)
+
+		let disabledIgnored = VaultStoredOnThisMacSummary.build(
+			key: "POOL_SIZE",
+			environment: "empty_env",
+			environments: envs,
+			overrides: [:],
+			brokerBindings: [disabledTargetBinding],
+			isProtected: true,
+			isExplicitlyPublic: false,
+			isExplicitlyPublicInDefault: true,
+			isSchemaSecret: false,
+			hasSchemaDefault: false
+		)
+		#expect(disabledIgnored.winner == .vaultDefaultFallback)
+		#expect(disabledIgnored.setupStatus == .public)
+
+		// 7. Unavailable overrides and protection fail closed to Hidden with an explicit note.
+		let unavailable = VaultStoredOnThisMacSummary.build(
+			key: "POOL_SIZE",
+			environment: "default",
+			environments: envs,
+			overrides: [:],
+			brokerBindings: [],
+			isProtected: false,
+			isExplicitlyPublic: true,
+			isSchemaSecret: false,
+			hasSchemaDefault: false,
+			overridesUnavailable: true,
+			protectionUnavailable: true
+		)
+		#expect(unavailable.setupStatus == .hidden)
+		#expect(unavailable.overrideNote?.contains("could not be verified") == true)
+	}
+
+	@Test("deep link to unloaded project opens via openProject and lock clears buffered deep link state")
+	@MainActor
+	func deepLinkOpensUnloadedProjectAndLockClearsPendingState() throws {
+		let defaults = try #require(UserDefaults(suiteName: "dev.lpm.vault.tests.deeplink-unloaded.\(UUID().uuidString)"))
+		let keychain = MockKeychainService()
+		let unloaded = VaultProject(
+			metadata: VaultProjectMetadata(
+				id: "proj-unloaded",
+				name: "Unloaded App",
+				path: "/tmp/unloaded",
+				environmentSummaries: [
+					VaultProjectEnvironmentSummary(name: "default", keyCount: 1),
+					VaultProjectEnvironmentSummary(name: "live", keyCount: 1),
+				]
+			)
+		)
+		let store = VaultStore(
+			keychainService: keychain,
+			biometricService: MockBiometricService(),
+			apiService: MockAPIService(),
+			preferences: defaults
+		)
+		store.projects = [unloaded]
+		store.isUnlocked = true
+
+		let t0 = Date(timeIntervalSince1970: 2_000_000)
+		let url = try #require(URL(string: "lpm-vault://open?vault=proj-unloaded&env=live&key=API_KEY"))
+		#expect(store.handleIncomingURL(url, now: t0) == true)
+		let target = store.consumePendingDeepLink(hasBlockingUI: false, now: t0.addingTimeInterval(1))
+		#expect(target == VaultDeepLink.Target(vaultId: "proj-unloaded", environment: "live", key: "API_KEY"))
+		#expect(store.selectedProjectId == "proj-unloaded")
+		#expect(store.activeDeepLinkTarget == target)
+
+		// Queue another pending link, then lock: both pending and active deep links must clear.
+		#expect(store.handleIncomingURL(url, now: t0.addingTimeInterval(2)) == true)
+		store.lock()
+		#expect(store.pendingDeepLink.pending == nil)
+		#expect(store.activeDeepLinkTarget == nil)
+	}
+
+	@Test("schema overview hasDefault matches direct defaults and runtime-compatible defaultsIn scopes")
+	func schemaOverviewHasDefaultMatchesScopedDefaults() throws {
+		let effectiveJSON = """
+		{
+			"vars": {
+				"ALWAYS_DEFAULT": { "default": "fallback" },
+				"LIVE_ONLY_DEFAULT": {
+					"defaultsIn": [
+						{ "when": { "environment": ["live"] }, "value": "live-val" }
+					]
+				},
+				"BUILD_ONLY_DEFAULT": {
+					"defaultsIn": [
+						{ "when": { "environment": ["live"], "stage": ["build"] }, "value": "build-val" }
+					]
+				},
+				"SERVICE_ONLY_DEFAULT": {
+					"defaultsIn": [
+						{ "when": { "service": ["worker"] }, "value": "worker-val" }
+					]
+				}
+			}
+		}
+		"""
+		let effective = try LPMConfigJSON(parsing: Data(effectiveJSON.utf8))
+		let resolution = try RustSchemaEngine.resolve(effective, inFolder: FileManager.default.temporaryDirectory.path)
+		let overview = ProjectEnvSchemaOverview(resolution: resolution)
+
+		#expect(overview.hasDefault(for: "ALWAYS_DEFAULT", in: "dev") == true)
+		#expect(overview.hasDefault(for: "LIVE_ONLY_DEFAULT", in: "live") == true)
+		#expect(overview.hasDefault(for: "LIVE_ONLY_DEFAULT", in: "dev") == false)
+		#expect(overview.hasDefault(for: "BUILD_ONLY_DEFAULT", in: "live") == false)
+		#expect(overview.hasDefault(for: "SERVICE_ONLY_DEFAULT", in: "live") == false)
 	}
 }

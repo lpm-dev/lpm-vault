@@ -133,6 +133,22 @@ struct PersonalOverrideKeyPresence: Equatable, Sendable {
 
 /// Effective "Stored on this Mac" breakdown for one key in one environment,
 /// matching LPM's whole-environment `default` fallback and override rules.
+enum PersonalOverridePresenceState: Equatable, Sendable {
+	case loading
+	case loaded([String: PersonalOverrideKeyPresence])
+	case unavailable
+
+	var presenceMap: [String: PersonalOverrideKeyPresence] {
+		if case .loaded(let map) = self { return map }
+		return [:]
+	}
+
+	var isUnavailable: Bool {
+		if case .unavailable = self { return true }
+		return false
+	}
+}
+
 struct VaultStoredOnThisMacSummary: Equatable, Sendable {
 	enum SetupStatus: String, Equatable, Sendable {
 		case throughLPM = "Through LPM"
@@ -167,19 +183,28 @@ struct VaultStoredOnThisMacSummary: Equatable, Sendable {
 		brokerBindings: [ProjectBindingsRecord.BindingRecord],
 		isProtected: Bool,
 		isExplicitlyPublic: Bool,
+		isExplicitlyPublicInDefault: Bool? = nil,
 		isSchemaSecret: Bool,
-		hasSchemaDefault: Bool
+		hasSchemaDefault: Bool,
+		overridesUnavailable: Bool = false,
+		protectionUnavailable: Bool = false
 	) -> VaultStoredOnThisMacSummary {
 		let envSecrets = environments[environment] ?? [:]
 		let defaultSecrets = environments["default"] ?? [:]
-		let usesDefaultFallback = environment != "default" && envSecrets.isEmpty && !defaultSecrets.isEmpty
+		let activeBindings = brokerBindings.filter {
+			if case .disabled = $0.state { return false }
+			return true
+		}
+		let hasOwnBindings = activeBindings.contains { $0.environment == environment }
+		let hasOwnValues = !envSecrets.isEmpty || hasOwnBindings
+		let usesDefaultFallback = environment != "default" && !hasOwnValues
 		let envOverrides = overrides[environment] ?? PersonalOverrideKeyPresence()
 
-		let directBroker = brokerBindings.first { binding in
+		let directBroker = activeBindings.first { binding in
 			binding.environment == environment && bindingMatchesKey(binding, key: key)
 		}
 		let fallbackBroker: ProjectBindingsRecord.BindingRecord? = (directBroker == nil && usesDefaultFallback)
-			? brokerBindings.first { binding in
+			? activeBindings.first { binding in
 				binding.environment == "default" && bindingMatchesKey(binding, key: key)
 			}
 			: nil
@@ -194,7 +219,7 @@ struct VaultStoredOnThisMacSummary: Equatable, Sendable {
 			winner = .throughLPM(environment: activeBroker.environment)
 			winnerLabel = "Through LPM (\(activeBroker.environment))"
 			if activeBroker.environment != environment {
-				fallbackNote = "Environment “\(environment)” has no stored values, so LPM falls back to “\(activeBroker.environment)” for the whole environment."
+				fallbackNote = "Environment “\(environment)” has no stored values or bindings, so LPM falls back to “\(activeBroker.environment)” for the whole environment."
 			}
 		} else if envOverrides.setKeys.contains(key) {
 			winner = .personalOverrideSet(environment: environment)
@@ -210,18 +235,27 @@ struct VaultStoredOnThisMacSummary: Equatable, Sendable {
 		} else if usesDefaultFallback, defaultSecrets[key] != nil {
 			winner = .vaultDefaultFallback
 			winnerLabel = "Inherited from default"
-			fallbackNote = "Environment “\(environment)” has no stored values, so LPM falls back to “default” for the whole environment."
+			fallbackNote = "Environment “\(environment)” has no stored values or bindings, so LPM falls back to “default” for the whole environment."
 		} else if hasSchemaDefault {
 			winner = .schemaDefault
 			winnerLabel = "Schema default (lpm.json)"
 		} else {
 			winner = .missing
 			winnerLabel = "Not set in \(environment)"
-			if environment != "default" && !envSecrets.isEmpty && defaultSecrets[key] != nil {
-				fallbackNote = "“default” has a value, but “\(environment)” has its own stored values so LPM does not fall back to “default”."
+			if environment != "default" && hasOwnValues && defaultSecrets[key] != nil {
+				fallbackNote = "“default” has a value, but “\(environment)” has its own stored values or bindings so LPM does not fall back to “default”."
 			}
 		}
 
+		if overridesUnavailable && activeBroker == nil && overrideNote == nil {
+			overrideNote = "Personal override status on this Mac could not be verified."
+		}
+
+		let effectiveIsExplicitlyPublic: Bool = if case .vaultDefaultFallback = winner {
+			isExplicitlyPublicInDefault ?? isExplicitlyPublic
+		} else {
+			isExplicitlyPublic
+		}
 		let setupStatus: SetupStatus
 		if activeBroker != nil {
 			setupStatus = .throughLPM
@@ -229,7 +263,9 @@ struct VaultStoredOnThisMacSummary: Equatable, Sendable {
 			setupStatus = .missing
 		} else if case .personalOverrideUnset = winner, !hasSchemaDefault {
 			setupStatus = .missing
-		} else if isSchemaSecret || (isProtected && !isExplicitlyPublic) {
+		} else if protectionUnavailable {
+			setupStatus = .hidden
+		} else if isSchemaSecret || (isProtected && !effectiveIsExplicitlyPublic) {
 			setupStatus = .hidden
 		} else {
 			setupStatus = .public

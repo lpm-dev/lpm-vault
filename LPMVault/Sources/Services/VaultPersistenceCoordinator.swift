@@ -685,6 +685,7 @@ actor VaultPersistenceCoordinator {
 		projectId: String,
 		projectName: String,
 		projectPath: String,
+		schemaFolder: String? = nil,
 		environments targetEnvironments: Set<String>,
 		key: String,
 		value: String
@@ -694,6 +695,7 @@ actor VaultPersistenceCoordinator {
 				projectId: projectId,
 				projectName: projectName,
 				projectPath: projectPath,
+				schemaFolder: schemaFolder,
 				environments: targetEnvironments,
 				key: key,
 				value: value
@@ -731,6 +733,7 @@ actor VaultPersistenceCoordinator {
 		projectId: String,
 		projectName: String,
 		projectPath: String,
+		schemaFolder: String? = nil,
 		environments targetEnvironments: Set<String>,
 		key: String,
 		value: String
@@ -760,7 +763,7 @@ actor VaultPersistenceCoordinator {
 		}
 		switch validateSchemaWriteUnlocked(
 			projectId: projectId,
-			projectPath: projectPath,
+			projectPath: schemaFolder ?? projectPath,
 			beforeEnvironments: storedProject.environments,
 			editsByEnvironment: editsByEnv
 		) {
@@ -912,7 +915,17 @@ actor VaultPersistenceCoordinator {
 						throw VaultKeyEditError.refused(VaultSchemaWriteGate.formatBlockingMessage(problems: problems, shadowedBrokered: shadowed))
 					}
 					if updatedRules != nil, let rootSchema {
-						let movedOwnSchemaRule = sawInitialRootSchema && rootSchema != initialRootSchema
+						// Only treat the source key's rule as moved when the source rule existed
+						// before, was removed, and the destination rule was newly created.
+						// Description-only edits on an already-declared destination must still validate values.
+						let initialVars = initialRootSchema?["vars"]
+						let updatedVars = rootSchema["vars"]
+						let movedOwnSchemaRule = sawInitialRootSchema
+							&& edit.newKey != edit.key
+							&& initialVars?[edit.key] != nil
+							&& initialVars?[edit.newKey] == nil
+							&& updatedVars?[edit.key] == nil
+							&& updatedVars?[edit.newKey] != nil
 						let schemaEditsByEnv: [String: [RustSchemaEngine.WriteEdit]] = movedOwnSchemaRule
 							? renameEditsByEnv.filter { edit.values[$0.key] != nil }
 							: renameEditsByEnv
@@ -982,6 +995,7 @@ actor VaultPersistenceCoordinator {
 		projectId: String,
 		expectedName: String,
 		expectedPath: String,
+		schemaFolder: String? = nil,
 		mutation: VaultProjectMutation
 	) -> ProjectMutationPersistenceResult {
 		switch service.withKeychainTransaction({
@@ -989,6 +1003,7 @@ actor VaultPersistenceCoordinator {
 				projectId: projectId,
 				expectedName: expectedName,
 				expectedPath: expectedPath,
+				schemaFolder: schemaFolder,
 				mutation: mutation
 			)
 		}) {
@@ -1001,6 +1016,7 @@ actor VaultPersistenceCoordinator {
 		projectId: String,
 		expectedName: String,
 		expectedPath: String,
+		schemaFolder: String? = nil,
 		mutation: VaultProjectMutation
 	) -> ProjectMutationPersistenceResult {
 		if case .renameProject(let renamedFrom, let replacement) = mutation {
@@ -1127,7 +1143,7 @@ actor VaultPersistenceCoordinator {
 			if !editsByEnv.isEmpty {
 				switch validateSchemaWriteUnlocked(
 					projectId: projectId,
-					projectPath: project.path,
+					projectPath: schemaFolder ?? project.path,
 					beforeEnvironments: previousProject.environments,
 					editsByEnvironment: editsByEnv
 				) {
@@ -1709,6 +1725,7 @@ actor VaultPersistenceCoordinator {
 		projectId: String,
 		projectName: String,
 		projectPath: String,
+		schemaFolder: String? = nil,
 		environment: String,
 		secrets: [String: String],
 		expectedSecrets: [String: String]?,
@@ -1723,6 +1740,7 @@ actor VaultPersistenceCoordinator {
 				projectId: projectId,
 				projectName: projectName,
 				projectPath: projectPath,
+				schemaFolder: schemaFolder,
 				environment: environment,
 				secrets: secrets,
 				expectedSecrets: expectedSecrets,
@@ -1742,6 +1760,7 @@ actor VaultPersistenceCoordinator {
 		projectId: String,
 		projectName: String,
 		projectPath: String,
+		schemaFolder: String? = nil,
 		environment: String,
 		secrets: [String: String],
 		expectedSecrets: [String: String]?,
@@ -1787,7 +1806,7 @@ actor VaultPersistenceCoordinator {
 		if !writeEdits.isEmpty {
 			switch validateSchemaWriteUnlocked(
 				projectId: projectId,
-				projectPath: projectPath,
+				projectPath: schemaFolder ?? projectPath,
 				beforeEnvironments: storedProject.environments,
 				editsByEnvironment: [environment: writeEdits],
 				expectedSnapshot: expectedSchemaSnapshot
@@ -1833,9 +1852,12 @@ actor VaultPersistenceCoordinator {
 		projectId: String,
 		projectName: String,
 		projectPath: String,
+		schemaFolder: String? = nil,
 		baselinesByEnvironment: [String: [String: String]],
 		secretsByEnvironment: [String: [String: String]],
 		replacingByEnvironment: [String: Set<String>],
+		requestId: UUID? = nil,
+		authority: LocalEnvImportAuthority? = nil,
 		source: VaultHistorySource,
 		expectedSchemaSnapshot: VaultSchemaWriteGate.Snapshot? = nil
 	) -> LocalEnvImportPersistenceResult {
@@ -1844,9 +1866,12 @@ actor VaultPersistenceCoordinator {
 				projectId: projectId,
 				projectName: projectName,
 				projectPath: projectPath,
+				schemaFolder: schemaFolder,
 				baselinesByEnvironment: baselinesByEnvironment,
 				secretsByEnvironment: secretsByEnvironment,
 				replacingByEnvironment: replacingByEnvironment,
+				requestId: requestId,
+				authority: authority,
 				source: source,
 				expectedSchemaSnapshot: expectedSchemaSnapshot
 			)
@@ -1860,9 +1885,12 @@ actor VaultPersistenceCoordinator {
 		projectId: String,
 		projectName: String,
 		projectPath: String,
+		schemaFolder: String? = nil,
 		baselinesByEnvironment: [String: [String: String]],
 		secretsByEnvironment: [String: [String: String]],
 		replacingByEnvironment: [String: Set<String>],
+		requestId: UUID? = nil,
+		authority: LocalEnvImportAuthority? = nil,
 		source: VaultHistorySource,
 		expectedSchemaSnapshot: VaultSchemaWriteGate.Snapshot? = nil
 	) -> LocalEnvImportPersistenceResult {
@@ -1916,10 +1944,11 @@ actor VaultPersistenceCoordinator {
 			return .validationFailed(preflightError)
 		}
 
+		let resolvedSchemaFolder = schemaFolder ?? projectPath
 		if !editsByEnv.isEmpty {
 			switch validateSchemaWriteUnlocked(
 				projectId: projectId,
-				projectPath: projectPath,
+				projectPath: resolvedSchemaFolder,
 				beforeEnvironments: storedProject.environments,
 				editsByEnvironment: editsByEnv,
 				expectedSnapshot: expectedSchemaSnapshot
@@ -1945,6 +1974,13 @@ actor VaultPersistenceCoordinator {
 		if allUnchanged {
 			switch readSyncMetadataRecordSnapshotResult(vaultId: projectId) {
 			case .success(let snapshot):
+				if let authority, let requestId {
+					for env in targetEnvs {
+						guard authority.beginCommit(LocalEnvImportTarget(projectId: projectId, environment: env), requestId: requestId) else {
+							return .cancelled
+						}
+					}
+				}
 				return .success(LocalEnvImportPersistenceCommit(project: storedProject, syncMetadata: snapshot.metadata, warning: nil))
 			case .failure(let error):
 				return .failure(error)
@@ -1960,6 +1996,13 @@ actor VaultPersistenceCoordinator {
 		item.isDirty = true
 		guard let metadataMutation = syncMetadataMutation(item, vaultId: projectId) else {
 			return .failure(.encodingFailed)
+		}
+		if let authority, let requestId {
+			for env in targetEnvs {
+				guard authority.beginCommit(LocalEnvImportTarget(projectId: projectId, environment: env), requestId: requestId) else {
+					return .cancelled
+				}
+			}
 		}
 		let saveResult = service.applyVaultTransaction(
 			project: .update(vaultId: projectId, environments: updatedEnvironments, source: source),
@@ -1984,6 +2027,7 @@ actor VaultPersistenceCoordinator {
 		projectId: String,
 		projectName: String,
 		projectPath: String,
+		schemaFolder: String? = nil,
 		environment: String,
 		secrets: [String: String],
 		requestId: UUID,
@@ -1996,6 +2040,7 @@ actor VaultPersistenceCoordinator {
 				projectId: projectId,
 				projectName: projectName,
 				projectPath: projectPath,
+				schemaFolder: schemaFolder,
 				environment: environment,
 				secrets: secrets,
 				requestId: requestId,
@@ -2013,6 +2058,7 @@ actor VaultPersistenceCoordinator {
 		projectId: String,
 		projectName: String,
 		projectPath: String,
+		schemaFolder: String? = nil,
 		environment: String,
 		secrets: [String: String],
 		requestId: UUID,
@@ -2033,7 +2079,7 @@ actor VaultPersistenceCoordinator {
 			let writeEdits = secrets.keys.sorted().map { RustSchemaEngine.WriteEdit.set($0, secrets[$0] ?? "") }
 			switch validateSchemaWriteUnlocked(
 				projectId: projectId,
-				projectPath: projectPath,
+				projectPath: schemaFolder ?? projectPath,
 				beforeEnvironments: storedProject.environments,
 				editsByEnvironment: [environment: writeEdits],
 				expectedSnapshot: expectedSchemaSnapshot

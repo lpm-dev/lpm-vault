@@ -420,12 +420,14 @@ struct AddVariableSheet: View {
 		let key = draft.key.trimmingCharacters(in: .whitespaces)
 		guard !key.isEmpty else { return [] }
 		var warnings: [String] = []
+		let defaultBrokered = store.brokeredKeys(in: "default", projectId: project.id)
 		for environment in store.orderedEnvironmentNames(for: project) where draft.selection.contains(environment) {
 			let dropped = RustSchemaEngine.fallbackDroppedKeys(
 				environment: environment,
 				environments: project.environments,
 				edits: [.set(key, value)],
-				brokeredKeys: store.brokeredKeys(in: environment, projectId: project.id)
+				brokeredKeys: store.brokeredKeys(in: environment, projectId: project.id),
+				defaultBrokeredKeys: defaultBrokered
 			)
 			if let text = VaultSchemaWriteGate.formatFallbackWarning(environment: environment, droppedKeys: dropped) {
 				warnings.append(text)
@@ -471,29 +473,37 @@ struct AddVariableSheet: View {
 			brokeredByEnv[env] = store.brokeredKeys(in: env, projectId: project.id)
 		}
 		brokeredByEnv["default"] = store.brokeredKeys(in: "default", projectId: project.id)
-		var reasons: [(text: String, environments: [String])] = []
-		for environment in ordered {
-			let verdict = VaultSchemaWriteGate.evaluate(
-				effectiveSchema: input.effectiveSchema,
-				beforeEnvironments: project.environments,
-				editsByEnvironment: [environment: [.set(input.key, input.value.text)]],
-				brokeredKeys: brokeredByEnv
-			)
-			let envReasons: [String] = switch verdict {
-			case .allowed: []
-			case .blocked(let problems, let shadowed):
-				shadowed.map { "\($0) is managed Through LPM and cannot be overwritten." } + problems.map(\.message)
-			case .invalidSchema(let reason): [reason]
-			case .schemaChanged: ["lpm.json changed before saving."]
-			}
-			for reason in envReasons {
-				if let index = reasons.firstIndex(where: { $0.text == reason }) {
-					reasons[index].environments.append(environment)
-				} else {
-					reasons.append((reason, [environment]))
+		let beforeEnvs = project.environments
+		let effectiveSchema = input.effectiveSchema
+		let editKey = input.key
+		let editValue = input.value.text
+		let reasons: [(text: String, environments: [String])] = await Task.detached(priority: .userInitiated) {
+			var collected: [(text: String, environments: [String])] = []
+			for environment in ordered {
+				let verdict = VaultSchemaWriteGate.evaluate(
+					effectiveSchema: effectiveSchema,
+					beforeEnvironments: beforeEnvs,
+					editsByEnvironment: [environment: [.set(editKey, editValue)]],
+					brokeredKeys: brokeredByEnv
+				)
+				let envReasons: [String] = switch verdict {
+				case .allowed: []
+				case .blocked(let problems, let shadowed):
+					shadowed.map { "\($0) is managed Through LPM and cannot be overwritten." } + problems.map(\.message)
+				case .invalidSchema(let reason): [reason]
+				case .schemaChanged: ["lpm.json changed before saving."]
+				}
+				for reason in envReasons {
+					if let index = collected.firstIndex(where: { $0.text == reason }) {
+						collected[index].environments.append(environment)
+					} else {
+						collected.append((reason, [environment]))
+					}
 				}
 			}
-		}
+			return collected
+		}.value
+		guard !Task.isCancelled, valueCheckInput == input else { return }
 		valueCheck = (input, reasons.map { reason in
 			reason.environments.count == ordered.count
 				? reason.text

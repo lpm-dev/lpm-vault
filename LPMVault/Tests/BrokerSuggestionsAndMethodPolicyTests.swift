@@ -63,9 +63,27 @@ struct BrokerSuggestionsAndMethodPolicyTests {
 		)
 		#expect(BrokerSuggestions.inferFromCatalog(key: "CLOUDFLARE_API_TOKEN", schemaRule: publicRule) == nil)
 		#expect(BrokerSuggestions.inferFromCatalog(key: "STRIPE_PUBLISHABLE_KEY", schemaRule: nil) == nil)
+		#expect(BrokerSuggestions.inferFromCatalog(key: "GITHUB_PATH", schemaRule: nil) == nil)
+		#expect(BrokerSuggestions.inferFromCatalog(key: "STRIPE_WEBHOOK_SECRET", schemaRule: nil) == nil)
+
+		// Explicit lpm.json brokerSuggestions must also skip public keys.
+		let dir = FileManager.default.temporaryDirectory
+			.appendingPathComponent("lpm-vault-suggestions-\(UUID().uuidString)")
+		try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+		defer { try? FileManager.default.removeItem(at: dir) }
+		let lpmJSON = """
+		{
+			"brokerSuggestions": {
+				"CLOUDFLARE_API_TOKEN": { "presetId": "cloudflare" }
+			}
+		}
+		"""
+		try? lpmJSON.write(to: dir.appendingPathComponent("lpm.json"), atomically: true, encoding: .utf8)
+		#expect(BrokerSuggestions.resolve(key: "CLOUDFLARE_API_TOKEN", inFolder: dir.path, schemaRule: publicRule) == nil)
+		#expect(BrokerSuggestions.resolve(key: "CLOUDFLARE_API_TOKEN", inFolder: dir.path, schemaRule: nil)?.presetId == "cloudflare")
 	}
 
-	@Test("HTTP method allow-list maps GET-only, GET & HEAD, and all methods cleanly to HttpPathRule.methods")
+	@Test("HTTP method allow-list maps GET-only, GET & HEAD, custom sets, and all methods without widening custom policies")
 	func httpMethodScopeRoundTrips() {
 		#expect(BrokerConversionSheet.HttpMethodScope.getOnly.methods == ["GET"])
 		#expect(BrokerConversionSheet.HttpMethodScope.getAndHead.methods == ["GET", "HEAD"])
@@ -74,5 +92,7 @@ struct BrokerSuggestionsAndMethodPolicyTests {
 		#expect(BrokerConversionSheet.HttpMethodScope.from(methods: ["GET"]) == .getOnly)
 		#expect(BrokerConversionSheet.HttpMethodScope.from(methods: ["get", "head"]) == .getAndHead)
 		#expect(BrokerConversionSheet.HttpMethodScope.from(methods: []) == .allMethods)
+		#expect(BrokerConversionSheet.HttpMethodScope.from(methods: ["POST"]) == .custom(["POST"]))
+		#expect(BrokerConversionSheet.HttpMethodScope.from(methods: ["post", "get"]).methods == ["GET", "POST"])
 	}
 }

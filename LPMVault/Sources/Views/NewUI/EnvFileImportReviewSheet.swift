@@ -34,8 +34,15 @@ struct EnvFileImportReviewSheet: View {
 	@State private var filter = Filter.all
 	@State private var revealed = false
 	@State private var revealGeneration = 0
+	private struct ValidationInput: Equatable, Hashable {
+		let reviewID: UUID
+		let replacingKeys: Set<String>
+		let skippingKeys: Set<String>
+	}
+
 	@State private var replacingKeys: Set<String> = []
 	@State private var skippingKeys: Set<String> = []
+	@State private var cachedValidation: EnvFileImportReview.ValidationSummary
 	@State private var task: Task<Void, Never>?
 	@State private var failure: String?
 	@State private var completion: Completion?
@@ -45,6 +52,7 @@ struct EnvFileImportReviewSheet: View {
 		_store = Bindable(wrappedValue: store)
 		_review = State(initialValue: review)
 		importedWithoutReview = receipt != nil
+		_cachedValidation = State(initialValue: review.schemaSnapshot?.effectiveSchema == nil ? review.validation() : .empty)
 		_completion = State(initialValue: receipt.map {
 			Completion(receipt: $0, outcome: review.outcome(), written: review.writtenKeys(), undo: $0.changed ? .available : .expired)
 		})
@@ -52,8 +60,11 @@ struct EnvFileImportReviewSheet: View {
 
 	private var isWorking: Bool { task != nil }
 	private var outcome: EnvFileImportReview.Outcome { review.outcome(replacing: replacingKeys, skipping: skippingKeys) }
+	private var validationInput: ValidationInput {
+		ValidationInput(reviewID: review.id, replacingKeys: replacingKeys, skippingKeys: skippingKeys)
+	}
 	private var validation: EnvFileImportReview.ValidationSummary {
-		review.validation(replacing: replacingKeys, skipping: skippingKeys)
+		cachedValidation
 	}
 
 	var body: some View {
@@ -75,6 +86,21 @@ struct EnvFileImportReviewSheet: View {
 		.vaultUnsavedSheetWork(store, projectID: review.projectId, projectName: review.projectName, title: "Import review",
 			detail: completion == nil
 				? "\(review.source.name) into \(VaultProject.displayName(for: review.environment))" : nil)
+		.task(id: validationInput) {
+			guard completion == nil else { return }
+			let currentReview = review
+			let replacing = replacingKeys
+			let skipping = skippingKeys
+			if currentReview.schemaSnapshot?.effectiveSchema == nil {
+				cachedValidation = currentReview.validation(replacing: replacing, skipping: skipping)
+				return
+			}
+			let summary = await Task.detached(priority: .userInitiated) {
+				currentReview.validation(replacing: replacing, skipping: skipping)
+			}.value
+			guard !Task.isCancelled else { return }
+			cachedValidation = summary
+		}
 		.task(id: completion?.undo == .available) {
 			guard completion?.undo == .available else { return }
 			do { try await undoTimer.wait() } catch { return }
@@ -85,6 +111,7 @@ struct EnvFileImportReviewSheet: View {
 			task = nil
 			replacingKeys.removeAll()
 			skippingKeys.removeAll()
+			cachedValidation = .empty
 			hideValues()
 		}
 		.onChange(of: store.isUnlocked) { _, unlocked in if !unlocked { close() } }

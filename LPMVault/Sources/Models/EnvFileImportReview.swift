@@ -42,6 +42,7 @@ struct EnvFileImportReview: Identifiable, Sendable {
 	let projectId: String
 	let projectName: String
 	let projectPath: String
+	let schemaFolder: String
 	let environment: String
 	/// The review is of `environment` as a new environment, which every key is
 	/// new to, rather than of an import into one that exists.
@@ -74,6 +75,7 @@ struct EnvFileImportReview: Identifiable, Sendable {
 	init(
 		id: UUID, project: VaultProject, environment: String, creating: Bool = false, source: EnvImportSource,
 		sessionGeneration: Int, imported: ImportedEnvFile,
+		schemaFolder: String? = nil,
 		schemaSnapshot: VaultSchemaWriteGate.Snapshot? = nil,
 		schemaStateError: String? = nil,
 		allBrokeredKeys: [String: Set<String>] = [:]
@@ -96,6 +98,7 @@ struct EnvFileImportReview: Identifiable, Sendable {
 		self.projectId = project.id
 		self.projectName = project.name
 		self.projectPath = project.path
+		self.schemaFolder = schemaFolder ?? project.path
 		self.environment = environment
 		self.createsEnvironment = creating
 		self.source = source
@@ -197,7 +200,8 @@ struct EnvFileImportReview: Identifiable, Sendable {
 				environment: environment,
 				environments: allEnvironments,
 				edits: edits,
-				brokeredKeys: brokeredKeys
+				brokeredKeys: brokeredKeys,
+				defaultBrokeredKeys: allBrokeredKeys["default"] ?? []
 			)
 			return ValidationSummary(
 				blockingByKey: byKey,

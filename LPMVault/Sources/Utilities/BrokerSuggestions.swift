@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 /// Safe, preset-ID-only Through LPM conversion suggestion resolved from
@@ -23,6 +24,19 @@ struct BrokerConversionSuggestion: Equatable, Sendable {
 
 enum BrokerSuggestions {
 	static let maxReasonBytes = 240
+	private static let maxConfigFileBytes = 1024 * 1024
+
+	private struct CachedFolderSuggestions {
+		let dev: dev_t
+		let ino: ino_t
+		let mtimeSec: Int
+		let mtimeNsec: Int
+		let size: off_t
+		let suggestions: [String: BrokerConversionSuggestion]
+	}
+
+	private static let cacheLock = NSLock()
+	private nonisolated(unsafe) static var folderCache: [String: CachedFolderSuggestions] = [:]
 
 	static func parseFromConfigData(_ data: Data) -> [String: BrokerConversionSuggestion] {
 		guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
@@ -58,20 +72,70 @@ enum BrokerSuggestions {
 		return out
 	}
 
+	/// Reads `lpm.json` via `O_NOFOLLOW` with a regular-file + size-cap check and
+	/// caches parsed suggestions by file `(dev, ino, mtime, size)` so repeated
+	/// lookups in SwiftUI inspectors avoid disk I/O and re-parsing.
 	static func loadFromFolder(_ folder: String) -> [String: BrokerConversionSuggestion] {
 		guard !folder.isEmpty else { return [:] }
-		let url = URL(fileURLWithPath: folder).appendingPathComponent("lpm.json")
-		guard let data = try? Data(contentsOf: url) else { return [:] }
-		return parseFromConfigData(data)
+		let path = (folder as NSString).appendingPathComponent("lpm.json")
+		let fd = Darwin.open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+		guard fd >= 0 else { return [:] }
+		defer { Darwin.close(fd) }
+
+		var st = stat()
+		guard fstat(fd, &st) == 0,
+			(st.st_mode & S_IFMT) == S_IFREG,
+			st.st_size >= 0,
+			st.st_size <= off_t(maxConfigFileBytes)
+		else {
+			return [:]
+		}
+
+		if let cached = cacheLock.withLock({ folderCache[folder] }),
+			cached.dev == st.st_dev,
+			cached.ino == st.st_ino,
+			cached.mtimeSec == st.st_mtimespec.tv_sec,
+			cached.mtimeNsec == st.st_mtimespec.tv_nsec,
+			cached.size == st.st_size
+		{
+			return cached.suggestions
+		}
+
+		let expectedSize = Int(st.st_size)
+		var data = Data()
+		data.reserveCapacity(expectedSize)
+		var buffer = [UInt8](repeating: 0, count: 16384)
+		while true {
+			let n = Darwin.read(fd, &buffer, buffer.count)
+			if n < 0 { return [:] }
+			if n == 0 { break }
+			if data.count + n > maxConfigFileBytes { return [:] }
+			data.append(buffer, count: n)
+		}
+		let parsed = parseFromConfigData(data)
+		cacheLock.withLock {
+			if folderCache.count >= 64 { folderCache.removeAll() }
+			folderCache[folder] = CachedFolderSuggestions(
+				dev: st.st_dev,
+				ino: st.st_ino,
+				mtimeSec: st.st_mtimespec.tv_sec,
+				mtimeNsec: st.st_mtimespec.tv_nsec,
+				size: st.st_size,
+				suggestions: parsed
+			)
+		}
+		return parsed
 	}
 
 	/// Resolves an explicit `lpm.json` suggestion first, or falls back to
-	/// catalog inference from the key name and schema rule.
+	/// catalog inference from the key name and schema rule. Never suggests
+	/// Through LPM for keys marked public/browser-visible.
 	static func resolve(
 		key: String,
 		inFolder folder: String,
 		schemaRule: ProjectEnvSchemaOverview.Rule?
 	) -> BrokerConversionSuggestion? {
+		if schemaRule?.isPublic == true { return nil }
 		if let explicit = loadFromFolder(folder)[key] {
 			return explicit
 		}
@@ -83,17 +147,22 @@ enum BrokerSuggestions {
 		schemaRule: ProjectEnvSchemaOverview.Rule?
 	) -> BrokerConversionSuggestion? {
 		let upper = key.uppercased()
+		let segments = Set(upper.split(separator: "_").map(String.init))
 		// Never suggest Through LPM for explicitly public/browser-visible keys.
 		if schemaRule?.isPublic == true { return nil }
-		let candidatePresetId: String? = if upper.contains("CLOUDFLARE") && (upper.contains("TOKEN") || upper.contains("KEY")) {
+		let candidatePresetId: String? = if upper.contains("CLOUDFLARE") && (segments.contains("TOKEN") || segments.contains("KEY")) {
 			"cloudflare"
-		} else if upper.contains("STRIPE") && (upper.contains("SECRET") || upper.contains("KEY")) && !upper.contains("PUBLISHABLE") {
+		} else if upper.contains("STRIPE")
+			&& (segments.contains("SECRET") || segments.contains("KEY"))
+			&& !upper.contains("PUBLISHABLE")
+			&& !upper.contains("WEBHOOK")
+		{
 			"stripe"
-		} else if upper.contains("OPENAI") && upper.contains("KEY") {
+		} else if upper.contains("OPENAI") && segments.contains("KEY") {
 			"openai"
-		} else if upper.contains("ANTHROPIC") && upper.contains("KEY") {
+		} else if upper.contains("ANTHROPIC") && segments.contains("KEY") {
 			"anthropic"
-		} else if (upper.contains("GITHUB") || upper == "GH_TOKEN") && (upper.contains("TOKEN") || upper.contains("PAT")) {
+		} else if (upper.contains("GITHUB") || upper == "GH_TOKEN") && (segments.contains("TOKEN") || segments.contains("PAT")) {
 			"github"
 		} else if upper == "DATABASE_URL" || upper == "POSTGRES_URL" || upper == "POSTGRESQL_URL" {
 			"postgresql"

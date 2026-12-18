@@ -282,6 +282,7 @@ final class AgentService: @unchecked Sendable {
 		"session_status",
 		"cancel_session_queries",
 		"session_log",
+		"inspect_bindings",
 		"notice",
 	]
 
@@ -1547,102 +1548,219 @@ final class AgentService: @unchecked Sendable {
 
 	// MARK: - Level-3 Sessions
 
+	private static let inspectBindingsAllowedKeys: Set<String> = [
+		"type",
+		"home",
+		"vaultId",
+		"environment",
+		"key",
+	]
+	private static let homeScopeAllowedKeys: Set<String> = [
+		"homeDigest",
+		"credentialScope",
+	]
+	private static let maxInspectBindingsReturned = 128
+	private static let maxInspectHostsPerBinding = 64
+	private static let maxInspectPlacementsPerBinding = 32
+	private static let maxInspectFieldLength = 512
+	private static let maxInspectReplyBytes = 256 * 1024
+
+	private static func isLowercaseHex(_ value: String) -> Bool {
+		!value.isEmpty && value.utf8.allSatisfy { ($0 >= 48 && $0 <= 57) || ($0 >= 97 && $0 <= 102) }
+	}
+
+	private static func isValidInspectVaultId(_ value: String) -> Bool {
+		guard !value.isEmpty, value.count <= 128, !value.contains("..") else { return false }
+		return value.utf8.allSatisfy { b in
+			(b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57)
+				|| b == 45 || b == 95 || b == 46
+		}
+	}
+
+	private static func isValidInspectEnvironmentName(_ value: String) -> Bool {
+		guard !value.isEmpty, value.count <= 64, !value.contains("..") else { return false }
+		guard let first = value.utf8.first,
+			(first >= 97 && first <= 122) || (first >= 48 && first <= 57)
+		else {
+			return false
+		}
+		return value.utf8.allSatisfy { b in
+			(b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 45 || b == 95 || b == 46
+		}
+	}
+
+	private static func isValidInspectEnvVarName(_ value: String) -> Bool {
+		guard !value.isEmpty, value.count <= 256 else { return false }
+		guard let first = value.utf8.first,
+			(first >= 65 && first <= 90) || (first >= 97 && first <= 122) || first == 95
+		else {
+			return false
+		}
+		return value.utf8.allSatisfy { b in
+			(b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 95
+		}
+	}
+
 	/// Read-only metadata-only projection of `ProjectBindingsRecord` for one
 	/// environment. Never opens a credential session, never reads raw secret
 	/// credentials, computes canonical environment/class Agent-side, sanitizes
 	/// free-text fields, and returns only the allowlisted safe fields.
 	func handleInspectBindings(_ root: [String: Any]) -> [String: Any] {
-		guard let homeObj = root["home"] as? [String: Any],
+		guard Set(root.keys).isSubset(of: Self.inspectBindingsAllowedKeys),
+			let homeObj = root["home"] as? [String: Any],
+			Set(homeObj.keys).isSubset(of: Self.homeScopeAllowedKeys),
 			let homeDigest = homeObj["homeDigest"] as? String,
 			homeDigest.count == 64,
+			Self.isLowercaseHex(homeDigest),
 			let vaultId = root["vaultId"] as? String,
-			!vaultId.isEmpty,
+			Self.isValidInspectVaultId(vaultId),
 			let environment = root["environment"] as? String,
-			!environment.isEmpty
+			Self.isValidInspectEnvironmentName(environment)
 		else {
 			return Self.makeErrorResponse(type: "inspect_bindings", code: "scope_denied", message: "Malformed InspectBindingsRequest.")
 		}
-		let filterKey = root["key"] as? String
-		let credentialScope = homeObj["credentialScope"] as? String
+
+		let credentialScope: String?
+		if let rawScope = homeObj["credentialScope"], !(rawScope is NSNull) {
+			guard let scopeStr = rawScope as? String,
+				scopeStr == String(homeDigest.prefix(16))
+			else {
+				return Self.makeErrorResponse(type: "inspect_bindings", code: "scope_denied", message: "Invalid credentialScope in InspectBindingsRequest.")
+			}
+			credentialScope = scopeStr
+		} else {
+			credentialScope = nil
+		}
+
+		let filterKey: String?
+		if let rawKey = root["key"], !(rawKey is NSNull) {
+			guard let keyStr = rawKey as? String,
+				Self.isValidInspectEnvVarName(keyStr)
+			else {
+				return Self.makeErrorResponse(type: "inspect_bindings", code: "scope_denied", message: "Invalid key filter in InspectBindingsRequest.")
+			}
+			filterKey = keyStr
+		} else {
+			filterKey = nil
+		}
+
 		let sharedService = AgentKeychainGroup.sharedService(credentialScope: credentialScope)
 		let brokerService = AgentKeychainGroup.brokerService(credentialScope: credentialScope)
-		let projectMeta = loadProjectMetadata(brokerService: brokerService, sharedService: sharedService, vaultId: vaultId)
+		let cacheKey = Self.projectCacheKey(sharedService: sharedService, vaultId: vaultId)
+		let projectMeta: ProjectMetadata
+		if let cached = stateLock.withLock({ cachedProjects[cacheKey]?.metadata }) {
+			projectMeta = cached
+		} else {
+			switch loadProjectMetadataForInspect(brokerService: brokerService, sharedService: sharedService, vaultId: vaultId) {
+			case .success(let loaded):
+				projectMeta = loaded
+			case .failure(let loadErr):
+				return Self.makeErrorResponse(
+					type: "inspect_bindings",
+					code: loadErr.code,
+					message: loadErr.message
+				)
+			}
+		}
+
 		let envClass = AgentBlobProjector.classifyEnvironment(environment, sensitiveEnvironments: projectMeta.sensitiveEnvironments)
 		let rawBindings = (projectMeta.bindingsDocument?["bindings"] as? [[String: Any]]) ?? []
-		let recordGeneration = (projectMeta.bindingsDocument?["generation"] as? NSNumber)?.uint64Value ?? 0
+		let recordGeneration = Self.jsonUInt64(projectMeta.bindingsDocument?["generation"]) ?? 0
 
 		var projected: [[String: Any]] = []
 		for binding in rawBindings {
+			guard projected.count < Self.maxInspectBindingsReturned else { break }
 			guard let bindingEnv = binding["environment"] as? String,
 				bindingEnv == environment,
 				let key = binding["key"] as? String
 			else { continue }
-			if let filterKey, key != filterKey { continue }
+			if let filterKey, !Self.bindingMatchesFilterKey(binding, primaryKey: key, filterKey: filterKey) {
+				continue
+			}
 			projected.append(Self.projectBindingMetadata(binding, fallbackGeneration: recordGeneration))
 		}
 
-		return [
+		let response: [String: Any] = [
 			"type": "inspect_bindings",
 			"ok": true,
 			"environment": environment,
 			"environmentClass": envClass,
 			"bindings": projected,
 		]
+		if let encoded = try? JSONSerialization.data(withJSONObject: response),
+			encoded.count > Self.maxInspectReplyBytes
+		{
+			return Self.makeErrorResponse(
+				type: "inspect_bindings",
+				code: "storage_error",
+				message: "Binding metadata response exceeds wire size limit."
+			)
+		}
+		return response
+	}
+
+	private static func bindingMatchesFilterKey(
+		_ binding: [String: Any],
+		primaryKey: String,
+		filterKey: String
+	) -> Bool {
+		if primaryKey == filterKey { return true }
+		if let spec = binding["spec"] as? [String: Any] {
+			let pg = (spec["postgresql"] as? [String: Any])
+				?? ((spec["kind"] as? String) == "postgresql" ? spec : nil)
+			if let discrete = pg?["discreteKeys"] as? [String: Any] {
+				for field in ["host", "port", "database", "user", "password"] {
+					if let discreteKey = discrete[field] as? String, discreteKey == filterKey {
+						return true
+					}
+				}
+			}
+		}
+		return false
 	}
 
 	private static func projectBindingMetadata(
 		_ binding: [String: Any],
 		fallbackGeneration: UInt64
 	) -> [String: Any] {
-		let bindingId = sanitizeFreeText((binding["bindingId"] as? String) ?? (binding["id"] as? String) ?? "")
-		let generation = (binding["generation"] as? NSNumber)?.uint64Value ?? fallbackGeneration
-		let environment = (binding["environment"] as? String) ?? ""
-		let key = (binding["key"] as? String) ?? ""
-		let label = sanitizeFreeText((binding["label"] as? String) ?? "")
-		let hiddenForm = sanitizeFreeText((binding["hiddenForm"] as? String) ?? "")
-		let placeholderShape = sanitizeFreeText((binding["placeholderShape"] as? String) ?? "")
+		let bindingId = clampText(sanitizeFreeText((binding["bindingId"] as? String) ?? (binding["id"] as? String) ?? ""))
+		let generation = Self.jsonUInt64(binding["generation"]) ?? fallbackGeneration
+		let environment = clampText(sanitizeFreeText((binding["environment"] as? String) ?? ""))
+		let key = clampText(sanitizeFreeText((binding["key"] as? String) ?? ""))
+		let label = clampText(sanitizeFreeText((binding["label"] as? String) ?? ""))
+		let hiddenForm = clampText(sanitizeFreeText((binding["hiddenForm"] as? String) ?? ""))
+		let placeholderShape = clampText(sanitizeFreeText((binding["placeholderShape"] as? String) ?? ""))
 
-		let (stateName, heldReason): (String, String?) = {
-			if let stateStr = binding["state"] as? String {
-				return (sanitizeFreeText(stateStr), nil)
-			}
-			if let stateDict = binding["state"] as? [String: Any] {
-				if let held = stateDict["held"] as? [String: Any] {
-					let reason = (held["reason"] as? String).map(sanitizeFreeText)
-					return ("held", reason)
-				}
-				if let type = stateDict["type"] as? String {
-					let reason = (stateDict["reason"] as? String).map(sanitizeFreeText)
-					return (sanitizeFreeText(type), reason)
-				}
-			}
-			return ("active", nil)
-		}()
+		let (stateName, heldReason): (String, String?) = Self.decodeBindingState(binding["state"])
 
 		var kind = "unknown"
 		var presetId: String?
 		var hosts: [String] = []
 		var placementsSummary: [String] = []
-		var pathPolicySummary = "default"
+		var pathPolicySummary = "unknown policy"
 		var isAdminClass = false
 
 		if let spec = binding["spec"] as? [String: Any] {
 			if let http = (spec["http"] as? [String: Any]) ?? ((spec["kind"] as? String) == "http" ? spec : nil) {
 				kind = "http"
-				presetId = (http["presetId"] as? String).map(sanitizeFreeText)
-				hosts = ((http["hosts"] as? [String]) ?? []).map(sanitizeFreeText)
+				presetId = (http["presetId"] as? String).map { clampText(sanitizeFreeText($0)) }
+				hosts = Array(((http["hosts"] as? [String]) ?? []).prefix(Self.maxInspectHostsPerBinding))
+					.map { clampText(sanitizeFreeText($0)) }
 				isAdminClass = (http["isAdminClass"] as? Bool) ?? false
 				if let placements = http["placements"] as? [[String: Any]] {
-					placementsSummary = placements.map(Self.summarizePlacement)
+					placementsSummary = Array(placements.prefix(Self.maxInspectPlacementsPerBinding))
+						.map { clampText(Self.summarizePlacement($0)) }
 				}
 				if let policy = http["pathPolicy"] as? [String: Any] {
-					pathPolicySummary = Self.summarizePathPolicy(policy)
+					pathPolicySummary = clampText(Self.summarizePathPolicy(policy))
+				} else {
+					pathPolicySummary = "preset default"
 				}
 			} else if let pg = (spec["postgresql"] as? [String: Any]) ?? ((spec["kind"] as? String) == "postgresql" ? spec : nil) {
 				kind = "postgresql"
 				presetId = "postgresql"
 				if let host = pg["host"] as? String {
-					hosts = [sanitizeFreeText(host)]
+					hosts = [clampText(sanitizeFreeText(host))]
 				}
 				placementsSummary = ["PostgreSQL wire protocol"]
 				pathPolicySummary = "PostgreSQL proxy"
@@ -1669,23 +1787,77 @@ final class AgentService: @unchecked Sendable {
 		return out
 	}
 
+	private static func decodeBindingState(_ raw: Any?) -> (String, String?) {
+		if let stateDict = raw as? [String: Any] {
+			if let status = stateDict["status"] as? String {
+				switch status {
+				case "active":
+					return ("active", nil)
+				case "disabled":
+					return ("disabled", nil)
+				case "held":
+					let reason = (stateDict["reason"] as? String).map { clampText(sanitizeFreeText($0)) }
+					return ("held", reason)
+				default:
+					return ("unknown", nil)
+				}
+			}
+			if let held = stateDict["held"] as? [String: Any] {
+				let reason = (held["reason"] as? String).map { clampText(sanitizeFreeText($0)) }
+				return ("held", reason)
+			}
+			if let type = stateDict["type"] as? String {
+				switch type {
+				case "active": return ("active", nil)
+				case "disabled": return ("disabled", nil)
+				case "held":
+					let reason = (stateDict["reason"] as? String).map { clampText(sanitizeFreeText($0)) }
+					return ("held", reason)
+				default: return ("unknown", nil)
+				}
+			}
+			return ("unknown", nil)
+		}
+		if let stateStr = raw as? String {
+			switch stateStr {
+			case "active", "disabled", "held":
+				return (stateStr, nil)
+			default:
+				return ("unknown", nil)
+			}
+		}
+		return ("unknown", nil)
+	}
+
 	private static func summarizePlacement(_ placement: [String: Any]) -> String {
 		if let kind = placement["kind"] as? String {
 			switch kind {
-			case "authorization_bearer": return "Authorization: Bearer"
-			case "basic_username": return "HTTP Basic (username)"
-			case "basic_password": return "HTTP Basic (password)"
+			case "authorization-bearer", "authorization_bearer":
+				return "Authorization: Bearer"
+			case "raw-authorization", "raw_authorization":
+				return "Authorization (raw)"
+			case "authorization-scheme", "authorization_scheme":
+				let scheme = sanitizeFreeText((placement["scheme"] as? String) ?? "")
+				return scheme.isEmpty ? "Authorization (scheme)" : "Authorization: \(scheme)"
+			case "basic-username", "basic_username":
+				return "HTTP Basic (username)"
+			case "basic-password", "basic_password":
+				return "HTTP Basic (password)"
 			case "header":
 				let name = sanitizeFreeText((placement["name"] as? String) ?? "")
 				return name.isEmpty ? "Header" : "Header: \(name)"
-			case "query_param":
+			case "query-param", "query_param":
 				let name = sanitizeFreeText((placement["name"] as? String) ?? "")
 				return name.isEmpty ? "Query parameter" : "Query: \(name)"
+			case "websocket-json-field", "websocket_json_field":
+				let path = ((placement["fieldPath"] as? [String]) ?? []).map(sanitizeFreeText).joined(separator: ".")
+				return path.isEmpty ? "WebSocket JSON field" : "WebSocket field: \(path)"
 			default:
 				return sanitizeFreeText(kind)
 			}
 		}
 		if placement["authorizationBearer"] != nil { return "Authorization: Bearer" }
+		if placement["rawAuthorization"] != nil { return "Authorization (raw)" }
 		if placement["basicUsername"] != nil { return "HTTP Basic (username)" }
 		if placement["basicPassword"] != nil { return "HTTP Basic (password)" }
 		if let header = placement["header"] as? [String: Any], let name = header["name"] as? String {
@@ -1697,22 +1869,38 @@ final class AgentService: @unchecked Sendable {
 		return "Custom placement"
 	}
 
+	private static func formatPathRule(_ rule: [String: Any]) -> String {
+		let methods = ((rule["methods"] as? [String]) ?? []).map(sanitizeFreeText).filter { !$0.isEmpty }
+		let prefix = sanitizeFreeText((rule["pathPrefix"] as? String) ?? "/")
+		let exact = (rule["exact"] as? Bool) ?? false
+		let pathPart = exact ? "\(prefix) (exact)" : prefix
+		if methods.isEmpty { return pathPart }
+		return "\(methods.joined(separator: ",")) \(pathPart)"
+	}
+
 	private static func summarizePathPolicy(_ policy: [String: Any]) -> String {
-		if let allowed = (policy["allowed"] as? [[String: Any]]) ?? ((policy["allowList"] as? [String: Any])?["allowed"] as? [[String: Any]]) {
-			let rules = allowed.map { rule -> String in
-				let methods = ((rule["methods"] as? [String]) ?? []).map(sanitizeFreeText)
-				let prefix = sanitizeFreeText((rule["pathPrefix"] as? String) ?? "/")
-				if methods.isEmpty { return prefix }
-				return "\(methods.joined(separator: ",")) \(prefix)"
-			}
+		let mode = policy["mode"] as? String
+		if mode == "allow-list" || mode == "allowList" || (mode == nil && (policy["allowed"] != nil || policy["allowList"] != nil)) {
+			let allowed = (policy["allowed"] as? [[String: Any]])
+				?? ((policy["allowList"] as? [String: Any])?["allowed"] as? [[String: Any]])
+				?? []
+			let rules = allowed.prefix(32).map(Self.formatPathRule)
 			return rules.isEmpty ? "allow (empty)" : "allow " + rules.joined(separator: "; ")
 		}
-		if let denied = (policy["denied"] as? [[String: Any]]) ?? ((policy["denyList"] as? [String: Any])?["denied"] as? [[String: Any]]) {
+		if mode == "deny-list" || mode == "denyList" || (mode == nil && (policy["denied"] != nil || policy["denyList"] != nil)) {
+			let denied = (policy["denied"] as? [[String: Any]])
+				?? ((policy["denyList"] as? [String: Any])?["denied"] as? [[String: Any]])
+				?? []
 			if denied.isEmpty { return "preset default (no extra denied paths)" }
-			let prefixes = denied.compactMap { ($0["pathPrefix"] as? String).map(sanitizeFreeText) }
-			return "deny " + prefixes.joined(separator: "; ")
+			let rules = denied.prefix(32).map(Self.formatPathRule)
+			return "deny " + rules.joined(separator: "; ")
 		}
-		return "preset default"
+		return "unknown policy"
+	}
+
+	private static func clampText(_ text: String) -> String {
+		guard text.count > Self.maxInspectFieldLength else { return text }
+		return String(text.prefix(Self.maxInspectFieldLength))
 	}
 
 	private static func sanitizeFreeText(_ text: String) -> String {
@@ -2774,6 +2962,127 @@ final class AgentService: @unchecked Sendable {
 			cacheEpochByVault.removeAll(keepingCapacity: false)
 			cachedProjects.removeAll()
 		}
+	}
+
+	private struct InspectMetadataLoadError: Error {
+		let code: String
+		let message: String
+	}
+
+	private func loadProjectMetadataForInspect(
+		brokerService: String,
+		sharedService: String,
+		vaultId: String
+	) -> Result<ProjectMetadata, InspectMetadataLoadError> {
+		func readStrict(group: String, service: String, account: String) -> Result<Data?, InspectMetadataLoadError> {
+			do {
+				let item = try keychain.readItem(
+					group: group,
+					service: service,
+					account: account,
+					authContext: nil,
+					nonInteractive: true
+				)
+				return .success(item?.data.copiedData())
+			} catch .itemNotFound {
+				return .success(nil)
+			} catch .macLocked {
+				return .failure(InspectMetadataLoadError(
+					code: "mac_locked",
+					message: "Your Mac is locked; unlock it to inspect binding metadata."
+				))
+			} catch {
+				return .failure(InspectMetadataLoadError(
+					code: "storage_error",
+					message: "Could not read project metadata from Keychain."
+				))
+			}
+		}
+
+		let protData: Data?
+		switch readStrict(
+			group: AgentKeychainGroup.broker,
+			service: brokerService,
+			account: AgentKeychainGroup.protectionAccount(vaultId: vaultId)
+		) {
+		case .success(let brokerProtData?):
+			protData = brokerProtData
+		case .success(nil):
+			switch readStrict(
+				group: AgentKeychainGroup.shared,
+				service: sharedService,
+				account: AgentKeychainGroup.sharedRecordAccount(kind: "protection", vaultId: vaultId)
+			) {
+			case .success(let sharedProtData):
+				protData = sharedProtData
+			case .failure(let err):
+				return .failure(err)
+			}
+		case .failure(let err):
+			return .failure(err)
+		}
+
+		var isProtected = false
+		var protGen: UInt64 = 0
+		var sensitive = Set<String>()
+		var publicByEnv: [String: Set<String>] = [:]
+		if let protData {
+			guard let obj = (try? JSONSerialization.jsonObject(with: protData)) as? [String: Any] else {
+				return .failure(InspectMetadataLoadError(
+					code: "storage_error",
+					message: "Stored protection metadata is unreadable."
+				))
+			}
+			isProtected = true
+			protGen = Self.jsonUInt64(obj["generation"]) ?? 0
+			sensitive = Set((obj["sensitiveEnvironments"] as? [String]) ?? [])
+			if let pubMap = obj["public"] as? [String: [String]] {
+				for (env, keys) in pubMap {
+					publicByEnv[env] = Set(keys)
+				}
+			}
+		}
+
+		let bindingsData: Data?
+		switch readStrict(
+			group: AgentKeychainGroup.broker,
+			service: brokerService,
+			account: AgentKeychainGroup.bindingsAccount(vaultId: vaultId)
+		) {
+		case .success(let data):
+			bindingsData = data
+		case .failure(let err):
+			return .failure(err)
+		}
+
+		var bindingsDoc: [String: Any]?
+		var bindingsGen: UInt64 = 0
+		var projectLabel = vaultId
+		if let bindingsData {
+			guard let parsed = (try? JSONSerialization.jsonObject(with: bindingsData)) as? [String: Any] else {
+				return .failure(InspectMetadataLoadError(
+					code: "storage_error",
+					message: "Stored broker bindings metadata is unreadable."
+				))
+			}
+			bindingsDoc = parsed
+			bindingsGen = Self.jsonUInt64(parsed["generation"]) ?? 1
+			if let label = parsed["projectLabel"] as? String, !label.isEmpty {
+				projectLabel = label
+			}
+		}
+
+		let effective = Self.combineGenerations(protection: protGen, bindings: bindingsGen)
+		return .success(ProjectMetadata(
+			isProtected: isProtected,
+			protectionGeneration: protGen,
+			bindingsGeneration: bindingsGen,
+			effectiveGeneration: effective,
+			projectLabel: projectLabel,
+			sensitiveEnvironments: sensitive,
+			publicKeysByEnvironment: publicByEnv,
+			bindingsDocument: bindingsDoc
+		))
 	}
 
 	private func loadProjectMetadata(

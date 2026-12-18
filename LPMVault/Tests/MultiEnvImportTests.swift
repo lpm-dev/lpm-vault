@@ -177,5 +177,73 @@ struct MultiEnvImportTests {
 			targetEnvironmentCount: 2
 		)
 		#expect(ok == nil)
+
+		// Boundary check: raw map fits in 90 KiB, but {"environments":...} envelope pushes it over 90 KiB.
+		struct Envelope: Encodable { let environments: [String: [String: String]] }
+		let emptyEnvelopeBytes = (try? JSONEncoder().encode(Envelope(environments: ["dev": ["A": ""]])).count) ?? 0
+		let exactBoundaryValue = String(repeating: "a", count: max(0, 90 * 1024 - emptyEnvelopeBytes + 1))
+		let rawMapBytes = (try? JSONEncoder().encode(["dev": ["A": exactBoundaryValue]]).count) ?? 0
+		#expect(rawMapBytes <= 90 * 1024)
+		let envelopeOver = MultiEnvImportReview.preflightLimits(
+			mergedEnvironments: ["dev": ["A": exactBoundaryValue]],
+			targetEnvironmentCount: 1
+		)
+		#expect(envelopeOver?.contains("90 KiB") == true)
+	}
+
+	@Test("Multi-env import refuses commit when authority cancels the in-flight request")
+	func multiEnvImportHonorsLocalEnvImportAuthorityCancellation() async throws {
+		let vaultId = "proj-multi-cancel-1"
+		let dir = try makeProjectFolder(vaultId: vaultId, schemaJSON: #"{ "vars": {} }"#)
+		defer { try? FileManager.default.removeItem(at: dir) }
+
+		let service = KeychainService(
+			testingService: "dev.lpm.vault.multi-cancel.\(UUID().uuidString)",
+			backend: InMemoryKeychainBackend(),
+			brokerBackend: TestBrokerKeychainBackend()
+		)
+		let project = VaultProject(
+			id: vaultId,
+			name: "Cancel App",
+			path: dir.path,
+			environments: ["dev": ["A": "1"], "staging": ["B": "2"]]
+		)
+		_ = service.applyVaultTransaction(
+			project: .create(project, source: VaultHistorySource(.createEnvironment)),
+			data: []
+		)
+		let coordinator = VaultPersistenceCoordinator(service: service)
+		let authority = LocalEnvImportAuthority()
+		let requestId = UUID()
+		let targets = [
+			LocalEnvImportTarget(projectId: vaultId, environment: "dev"),
+			LocalEnvImportTarget(projectId: vaultId, environment: "staging"),
+		]
+		for target in targets {
+			authority.begin(target, requestId: requestId)
+		}
+		// Cancel one target before persistence commits.
+		authority.cancel(targets[1], requestId: requestId)
+
+		let result = await coordinator.importSecretsMultiEnvironment(
+			projectId: vaultId,
+			projectName: project.name,
+			projectPath: project.path,
+			schemaFolder: dir.path,
+			baselinesByEnvironment: ["dev": ["A": "1"], "staging": ["B": "2"]],
+			secretsByEnvironment: ["dev": ["NEW": "v"], "staging": ["NEW": "v"]],
+			replacingByEnvironment: [:],
+			requestId: requestId,
+			authority: authority,
+			source: VaultHistorySource(.import),
+			expectedSchemaSnapshot: nil
+		)
+		guard case .cancelled = result else {
+			Issue.record("Expected .cancelled when authority cancels a target, got \(result)")
+			return
+		}
+		let stored = try #require(try service.getProjectResult(vaultId: vaultId).get())
+		#expect(stored.environments["dev"]?["NEW"] == nil)
+		#expect(stored.environments["staging"]?["NEW"] == nil)
 	}
 }

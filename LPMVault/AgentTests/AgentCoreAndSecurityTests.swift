@@ -1696,6 +1696,7 @@ struct AgentCoreAndSecurityTests {
 	func inspectBindingsReturnsAllowlistedSanitizedMetadataWithoutOpeningSession() throws {
 		final class InspectFakeKeychain: AgentKeychainAccessing, @unchecked Sendable {
 			private var items: [String: Data] = [:]
+			var failReadsWith: AgentKeychainError?
 			func put(group: String, service: String, account: String, data: Data) {
 				items["\(group)|\(service)|\(account)"] = data
 			}
@@ -1706,6 +1707,7 @@ struct AgentCoreAndSecurityTests {
 				authContext: LAContext?,
 				nonInteractive: Bool
 			) throws(AgentKeychainError) -> (data: AgentSecretBytes, access: AgentKeychainAccessClass, mdat: String)? {
+				if let err = failReadsWith { throw err }
 				guard let data = items["\(group)|\(service)|\(account)"] else { return nil }
 				return (AgentSecretBytes(copying: data), .automatic, "2026-12-18T00:00:00.000Z")
 			}
@@ -1750,61 +1752,101 @@ struct AgentCoreAndSecurityTests {
 		let brokerService = AgentKeychainGroup.brokerService(credentialScope: nil)
 		let bindingsAccount = AgentKeychainGroup.bindingsAccount(vaultId: vaultId)
 
+		// Canonical persisted JSON shape matching Rust `BindingRecord` / Swift `ProjectBindingsRecord`.
 		let bindingsDoc: [String: Any] = [
 			"version": 1,
 			"vaultId": vaultId,
 			"generation": 4,
 			"bindings": [
 				[
-					"bindingId": "bind_cf_1",
+					"id": "bind_cf_1",
 					"generation": 4,
 					"environment": "live",
 					"key": "CLOUDFLARE_API_TOKEN",
 					"label": "api.cloudflare.com\u{202E}spoof",
 					"hiddenForm": "lpm_cf_••••",
 					"placeholderShape": "alnum40",
-					"state": "active",
+					"state": ["status": "active"],
 					"spec": [
-						"http": [
-							"presetId": "cloudflare",
-							"hosts": ["api.cloudflare.com"],
-							"placements": [["authorizationBearer": [:]]],
-							"pathPolicy": [
-								"allowList": [
-									"allowed": [
-										["methods": ["GET"], "pathPrefix": "/client/v4/zones/zone_demo_01/dns_records"]
-									]
-								]
+						"kind": "http",
+						"presetId": "cloudflare",
+						"hosts": ["api.cloudflare.com"],
+						"placements": [
+							["kind": "authorization-bearer"],
+							["kind": "query-param", "name": "api_key"],
+							["kind": "authorization-scheme", "scheme": "Token"],
+						],
+						"pathPolicy": [
+							"mode": "allow-list",
+							"allowed": [
+								["methods": ["GET"], "pathPrefix": "/client/v4/zones/zone_demo_01/dns_records", "exact": true]
 							],
-							"isAdminClass": false,
-						]
+						],
+						"isAdminClass": false,
 					],
 					// Unread policy fields that MUST be omitted from the projection.
 					"policy": [
 						"scripts": ["deploy"],
-						"tools": ["curl"],
+						"tools": true,
 						"exec": true,
 						"allowTunnel": false,
 						"revokeOnScreenLock": true,
 					],
 				],
 				[
-					"bindingId": "bind_dev_1",
+					"id": "bind_held_1",
+					"generation": 4,
+					"environment": "live",
+					"key": "HELD_TOKEN",
+					"label": "api.stripe.com",
+					"hiddenForm": "sk_live_••••",
+					"placeholderShape": "alnum32",
+					"state": ["status": "held", "reason": "upstream returned 401\u{001B}[31m"],
+					"spec": [
+						"kind": "http",
+						"presetId": "stripe",
+						"hosts": ["api.stripe.com"],
+						"placements": [["kind": "raw-authorization"]],
+						"pathPolicy": [
+							"mode": "deny-list",
+							"denied": [
+								["methods": ["DELETE"], "pathPrefix": "/v1/customers", "exact": true]
+							],
+						],
+						"isAdminClass": true,
+					],
+				],
+				[
+					"id": "bind_disabled_1",
+					"generation": 4,
+					"environment": "live",
+					"key": "DISABLED_PG",
+					"label": "db.internal:5432/app",
+					"hiddenForm": "postgres://app:[hidden]@db.internal:5432/app",
+					"placeholderShape": "pg",
+					"state": ["status": "disabled"],
+					"spec": [
+						"kind": "postgresql",
+						"host": "db.internal",
+						"discreteKeys": ["password": "PGPASSWORD"],
+					],
+				],
+				[
+					"id": "bind_dev_1",
 					"generation": 4,
 					"environment": "development",
 					"key": "DEV_TOKEN",
 					"label": "api.stripe.com",
 					"hiddenForm": "sk_test_••••",
 					"placeholderShape": "alnum32",
-					"state": "active",
+					"state": ["status": "active"],
 					"spec": [
-						"http": [
-							"presetId": "stripe",
-							"hosts": ["api.stripe.com"],
-							"placements": [["authorizationBearer": [:]]],
-							"pathPolicy": ["denyList": ["denied": []]],
-							"isAdminClass": false,
-						]
+						"kind": "http",
+						"presetId": "stripe",
+						"hosts": ["api.stripe.com"],
+						"placements": [["kind": "authorization-bearer"]],
+						"pathPolicy": ["mode": "deny-list", "denied": []],
+						"isAdminClass": false,
 					],
 				],
 			],
@@ -1822,15 +1864,78 @@ struct AgentCoreAndSecurityTests {
 		#expect(resp["environment"] as? String == "live")
 		#expect(resp["environmentClass"] as? String == "production")
 		let bindings = try #require(resp["bindings"] as? [[String: Any]])
-		#expect(bindings.count == 1)
-		let cf = try #require(bindings.first)
+		#expect(bindings.count == 3)
+
+		let cf = try #require(bindings.first { ($0["key"] as? String) == "CLOUDFLARE_API_TOKEN" })
 		#expect(cf["bindingId"] as? String == "bind_cf_1")
+		#expect(cf["state"] as? String == "active")
 		#expect(cf["presetId"] as? String == "cloudflare")
 		#expect(cf["label"] as? String == "api.cloudflare.comspoof")
 		#expect((cf["hosts"] as? [String]) == ["api.cloudflare.com"])
-		#expect((cf["pathPolicySummary"] as? String) == "allow GET /client/v4/zones/zone_demo_01/dns_records")
+		#expect((cf["placementsSummary"] as? [String]) == [
+			"Authorization: Bearer",
+			"Query: api_key",
+			"Authorization: Token",
+		])
+		#expect((cf["pathPolicySummary"] as? String) == "allow GET /client/v4/zones/zone_demo_01/dns_records (exact)")
 		#expect(cf["policy"] == nil)
 		#expect(cf["scripts"] == nil)
 		#expect(cf["allowTunnel"] == nil)
+
+		let held = try #require(bindings.first { ($0["key"] as? String) == "HELD_TOKEN" })
+		#expect(held["state"] as? String == "held")
+		#expect(held["heldReason"] as? String == "upstream returned 401[31m")
+		#expect((held["placementsSummary"] as? [String]) == ["Authorization (raw)"])
+		#expect((held["pathPolicySummary"] as? String) == "deny DELETE /v1/customers (exact)")
+
+		let disabled = try #require(bindings.first { ($0["key"] as? String) == "DISABLED_PG" })
+		#expect(disabled["state"] as? String == "disabled")
+
+		// Filtering by PostgreSQL discrete key matches the parent binding.
+		let pgResp = service.handleInspectBindings([
+			"type": "inspect_bindings",
+			"home": ["homeDigest": homeDigest],
+			"vaultId": vaultId,
+			"environment": "live",
+			"key": "PGPASSWORD",
+		])
+		#expect((pgResp["bindings"] as? [[String: Any]])?.count == 1)
+
+		// Malformed requests (non-hex digest, mismatched credentialScope, non-string key, bad env) are rejected.
+		let badDigest = service.handleInspectBindings([
+			"type": "inspect_bindings",
+			"home": ["homeDigest": String(repeating: "z", count: 64)],
+			"vaultId": vaultId,
+			"environment": "live",
+		])
+		#expect(badDigest["ok"] as? Bool == false)
+
+		let badScope = service.handleInspectBindings([
+			"type": "inspect_bindings",
+			"home": ["homeDigest": homeDigest, "credentialScope": "deadbeef12345678"],
+			"vaultId": vaultId,
+			"environment": "live",
+		])
+		#expect(badScope["ok"] as? Bool == false)
+
+		let badKeyType = service.handleInspectBindings([
+			"type": "inspect_bindings",
+			"home": ["homeDigest": homeDigest],
+			"vaultId": vaultId,
+			"environment": "live",
+			"key": 42,
+		])
+		#expect(badKeyType["ok"] as? Bool == false)
+
+		// Keychain read errors fail closed instead of returning ok: true with empty bindings.
+		fakeKeychain.failReadsWith = .macLocked
+		let lockedResp = service.handleInspectBindings([
+			"type": "inspect_bindings",
+			"home": ["homeDigest": homeDigest],
+			"vaultId": vaultId,
+			"environment": "live",
+		])
+		#expect(lockedResp["ok"] as? Bool == false)
+		#expect((lockedResp["error"] as? [String: Any])?["code"] as? String == "mac_locked")
 	}
 }

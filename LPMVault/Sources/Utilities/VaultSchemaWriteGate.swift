@@ -113,10 +113,20 @@ enum VaultSchemaWriteGate {
 		var allShadowed: [String] = []
 		var fallbackDroppedByEnv: [String: [String]] = [:]
 
+		let defaultBrokered = brokeredKeys["default"] ?? []
 		for environment in editsByEnvironment.keys.sorted() {
 			let edits = editsByEnvironment[environment] ?? []
 			if edits.isEmpty { continue }
 			let envBrokered = brokeredKeys[environment] ?? []
+			// Always enforce case-insensitive brokered-key shadowing regardless of
+			// whether an envSchema is configured so review and commit rules never diverge.
+			for edit in edits where edit.value != nil {
+				if envBrokered.contains(edit.key)
+					|| envBrokered.contains(where: { $0.caseInsensitiveCompare(edit.key) == .orderedSame })
+				{
+					allShadowed.append(edit.key)
+				}
+			}
 			if let effectiveSchema {
 				guard let preview = RustSchemaEngine.previewWrite(
 					schema: effectiveSchema,
@@ -133,18 +143,12 @@ enum VaultSchemaWriteGate {
 					fallbackDroppedByEnv[environment] = preview.fallbackDroppedKeys
 				}
 			} else {
-				for edit in edits where edit.value != nil {
-					if envBrokered.contains(edit.key)
-						|| envBrokered.contains(where: { $0.caseInsensitiveCompare(edit.key) == .orderedSame })
-					{
-						allShadowed.append(edit.key)
-					}
-				}
 				let dropped = RustSchemaEngine.fallbackDroppedKeys(
 					environment: environment,
 					environments: beforeEnvironments,
 					edits: edits,
-					brokeredKeys: envBrokered
+					brokeredKeys: envBrokered,
+					defaultBrokeredKeys: defaultBrokered
 				)
 				if !dropped.isEmpty {
 					fallbackDroppedByEnv[environment] = dropped
@@ -159,11 +163,13 @@ enum VaultSchemaWriteGate {
 		return .allowed(fallbackDroppedByEnv: fallbackDroppedByEnv)
 	}
 
-	/// Extracts `environment -> Set<key>` (including discrete PostgreSQL keys)
-	/// from an authoritative `ProjectBindingsRecord`.
+	/// Extracts active `environment -> Set<key>` (including discrete PostgreSQL
+	/// keys, excluding disabled bindings to match Rust's mirror) from an
+	/// authoritative `ProjectBindingsRecord`.
 	static func brokeredKeysByEnvironment(from record: ProjectBindingsRecord?) -> [String: Set<String>] {
 		var result: [String: Set<String>] = [:]
 		for binding in record?.bindings ?? [] {
+			if case .disabled = binding.state { continue }
 			var keys = result[binding.environment] ?? []
 			keys.insert(binding.key)
 			if case .postgresql(let pg) = binding.spec, let discrete = pg.discreteKeys {

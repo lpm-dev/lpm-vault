@@ -24,6 +24,7 @@ struct MultiEnvImportReview: Identifiable, Sendable {
 	let projectId: String
 	let projectName: String
 	let projectPath: String
+	let schemaFolder: String
 	/// Explicitly selected canonical target environments in display order.
 	let environments: [String]
 	let perEnvironment: [String: EnvFileImportReview]
@@ -54,6 +55,7 @@ struct MultiEnvImportReview: Identifiable, Sendable {
 	init(
 		id: UUID,
 		project: VaultProject,
+		schemaFolder: String? = nil,
 		environments targetEnvironments: [String],
 		source: EnvImportSource,
 		sessionGeneration: Int,
@@ -88,6 +90,7 @@ struct MultiEnvImportReview: Identifiable, Sendable {
 		self.projectId = project.id
 		self.projectName = project.name
 		self.projectPath = project.path
+		self.schemaFolder = schemaFolder ?? project.path
 		self.environments = deduped
 		self.perEnvironment = reviews
 		self.source = source
@@ -115,13 +118,17 @@ struct MultiEnvImportReview: Identifiable, Sendable {
 			let skipping = skippingByEnv[env] ?? []
 			var next = envReview.baseline
 			for key in envReview.writtenKeys(replacing: replacing, skipping: skipping) {
-				if let value = imported.secrets[key], !envReview.brokeredKeys.contains(key) {
+				if let value = imported.secrets[key] {
 					next[key] = value
 				}
 			}
 			merged[env] = next
 		}
 		return merged
+	}
+
+	private struct KeychainPayloadEnvelope: Encodable {
+		let environments: [String: [String: String]]
 	}
 
 	static func preflightLimits(
@@ -132,9 +139,15 @@ struct MultiEnvImportReview: Identifiable, Sendable {
 		if targetEnvironmentCount + 2 > maxTransactionOperations {
 			return "Too many target environments (\(targetEnvironmentCount)) for one atomic transaction (maximum \(maxTransactionOperations - 2))."
 		}
-		if let encoded = try? JSONEncoder().encode(mergedEnvironments),
-			encoded.count > maxProjectPayloadBytes
-		{
+		guard var encoded = try? JSONEncoder().encode(KeychainPayloadEnvelope(environments: mergedEnvironments)) else {
+			return "Could not encode the combined project payload to verify size limits."
+		}
+		defer {
+			if !encoded.isEmpty {
+				encoded.resetBytes(in: 0..<encoded.count)
+			}
+		}
+		if encoded.count > maxProjectPayloadBytes {
 			let kb = (encoded.count + 1023) / 1024
 			let capKB = maxProjectPayloadBytes / 1024
 			return "Combined project payload (\(kb) KiB) exceeds the \(capKB) KiB Keychain item limit. Deselect some keys or environments and try again."

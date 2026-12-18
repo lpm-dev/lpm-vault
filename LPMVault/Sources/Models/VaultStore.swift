@@ -1435,6 +1435,16 @@ final class VaultStore {
   @ObservationIgnored var agentManageClient: any AgentManaging = AgentManageClient.shared
   private(set) var pendingDeepLink = VaultPendingDeepLinkBuffer()
   private(set) var activeDeepLinkTarget: VaultDeepLink.Target?
+  @ObservationIgnored private(set) var activeDeepLinkReceivedAt: Date?
+  var personalOverridePresenceByProject: [String: PersonalOverridePresenceState] = [:]
+
+  var hasAnyUnsavedWork: Bool {
+    !keyDrafts.drafts.isEmpty
+      || !rawTextDrafts.isEmpty
+      || schemaDrafts.values.contains(where: { !$0.isEmpty })
+      || !projectSettingsDrafts.isEmpty
+      || !openSheetWork.isEmpty
+  }
 
   @discardableResult
   func handleIncomingURL(_ url: URL, now: Date = Date()) -> Bool {
@@ -1443,6 +1453,8 @@ final class VaultStore {
 
   /// Consumes any queued deep link when Vault is unlocked, no blocking edit or
   /// sheet is open, and the target project exists in Vault's own link records.
+  /// Routes through `openProject(id:environment:)` so account switching, org
+  /// membership checks, and unloaded metadata-only projects work cleanly.
   /// Navigation only — never auto-reveals secret values.
   @discardableResult
   func consumePendingDeepLink(
@@ -1463,27 +1475,58 @@ final class VaultStore {
       hasBlockingUI: hasBlockingUI,
       now: now
     ) else { return nil }
+    openProject(id: project.id, environment: target.environment)
+    guard selectedProjectId == project.id else {
+      activeDeepLinkTarget = nil
+      activeDeepLinkReceivedAt = nil
+      return nil
+    }
     activeDeepLinkTarget = target
-    selectedProjectId = project.id
-    if project.environments[target.environment] != nil {
-      selectedEnvironment = target.environment
-    } else if project.environments["default"] != nil {
-      selectedEnvironment = "default"
+    activeDeepLinkReceivedAt = now
+    return target
+  }
+
+  func activeDeepLinkIfFresh(now: Date = Date()) -> VaultDeepLink.Target? {
+    guard let target = activeDeepLinkTarget else { return nil }
+    if let receivedAt = activeDeepLinkReceivedAt,
+      now.timeIntervalSince(receivedAt) > pendingDeepLink.ttl
+    {
+      activeDeepLinkTarget = nil
+      activeDeepLinkReceivedAt = nil
+      return nil
     }
     return target
   }
 
   func finishActiveDeepLinkTarget() {
     activeDeepLinkTarget = nil
+    activeDeepLinkReceivedAt = nil
   }
 
   func loadPersonalOverridePresence(for projectId: String) async -> [String: PersonalOverrideKeyPresence] {
-    guard isUnlocked else { return [:] }
+    await refreshPersonalOverridePresence(for: projectId)
+    return personalOverridePresenceByProject[projectId]?.presenceMap ?? [:]
+  }
+
+  func ensurePersonalOverridePresenceLoaded(for projectId: String) async {
+    guard isUnlocked else { return }
+    if case .loaded = personalOverridePresenceByProject[projectId] { return }
+    await refreshPersonalOverridePresence(for: projectId)
+  }
+
+  func refreshPersonalOverridePresence(for projectId: String) async {
+    guard isUnlocked else { return }
+    let session = vaultSessionGeneration
+    if personalOverridePresenceByProject[projectId] == nil {
+      personalOverridePresenceByProject[projectId] = .loading
+    }
     switch await persistence.personalOverridePresence(vaultId: projectId) {
     case .success(let presence):
-      return presence
+      guard session == vaultSessionGeneration, isUnlocked else { return }
+      personalOverridePresenceByProject[projectId] = .loaded(presence)
     case .failure:
-      return [:]
+      guard session == vaultSessionGeneration, isUnlocked else { return }
+      personalOverridePresenceByProject[projectId] = .unavailable
     }
   }
   @ObservationIgnored var protectionLoadTask: Task<Void, Never>?
@@ -3663,12 +3706,14 @@ final class VaultStore {
     guard project.environments[review.environment] == nil else {
       return .failure(.environmentExists(review.environment))
     }
+    let allowedKeys = review.writtenKeys(replacing: [], skipping: skippingKeys)
     let secrets = review.imported.secrets.filter { key, _ in
-      !skippingKeys.contains(key) && !review.brokeredKeys.contains(key)
+      allowedKeys.contains(key)
     }
     let source = VaultHistorySource(.createEnvironment, detail: review.source.historyDetail)
     return await insertEnvironment(
       review.environment, secrets: secrets, into: project, source: source,
+      schemaFolder: review.schemaFolder,
       expectedSchemaSnapshot: review.schemaSnapshot
     )
   }
@@ -3677,6 +3722,7 @@ final class VaultStore {
   /// shows it. A review of that environment ends here, whatever the outcome.
   private func insertEnvironment(
     _ name: String, secrets: [String: String], into project: VaultProject, source: VaultHistorySource,
+    schemaFolder: String? = nil,
     expectedSchemaSnapshot: VaultSchemaWriteGate.Snapshot? = nil
   ) async -> Result<Void, EnvFileImportError> {
     let write = writes.begin()
@@ -3700,6 +3746,7 @@ final class VaultStore {
         projectId: projectId,
         projectName: project.name,
         projectPath: project.path,
+        schemaFolder: schemaFolder ?? projectFolder(for: project),
         environment: name,
         secrets: secrets,
         requestId: requestId,
@@ -3888,11 +3935,12 @@ final class VaultStore {
         return .failure(.persistence(failure.description))
       }
       guard isWanted() else { return .failure(.cancelled) }
-      let loadedSchema: ProjectEnvSchemaFile.Loaded? = if current.path.isEmpty {
+      let schemaFolder = projectFolder(for: current)
+      let loadedSchema: ProjectEnvSchemaFile.Loaded? = if schemaFolder.isEmpty {
         nil
       } else {
         await Task.detached(priority: .userInitiated) {
-          ProjectEnvSchemaFile.load(inFolder: current.path, vaultID: projectId)
+          ProjectEnvSchemaFile.load(inFolder: schemaFolder, vaultID: projectId)
         }.value
       }
       guard isWanted() else { return .failure(.cancelled) }
@@ -3907,6 +3955,7 @@ final class VaultStore {
           try EnvFileImportReview(
             id: reviewID, project: current, environment: environment, creating: creating,
             source: source, sessionGeneration: session, imported: imported,
+            schemaFolder: schemaFolder,
             schemaSnapshot: schemaSnapshot, schemaStateError: schemaStateError,
             allBrokeredKeys: allBrokeredKeys
           )
@@ -3998,14 +4047,16 @@ final class VaultStore {
 
     invalidateProjectLoad()
     let source = VaultHistorySource(.import, detail: review.source.historyDetail)
+    let allowedKeys = review.writtenKeys(replacing: replacingKeys, skipping: skippingKeys)
     let filteredSecrets = review.imported.secrets.filter { key, _ in
-      !skippingKeys.contains(key) && !review.brokeredKeys.contains(key)
+      allowedKeys.contains(key)
     }
     let commit = await withTaskCancellationHandler {
       await persistence.importSecrets(
         projectId: projectId,
         projectName: review.projectName,
         projectPath: review.projectPath,
+        schemaFolder: review.schemaFolder,
         environment: environment,
         secrets: filteredSecrets,
         expectedSecrets: review.baseline,
@@ -4134,11 +4185,12 @@ final class VaultStore {
       }
       let sensitiveEnvironments: Set<String> = []
       guard isWanted() else { return .failure(.cancelled) }
-      let loadedSchema: ProjectEnvSchemaFile.Loaded? = if current.path.isEmpty {
+      let schemaFolder = projectFolder(for: current)
+      let loadedSchema: ProjectEnvSchemaFile.Loaded? = if schemaFolder.isEmpty {
         nil
       } else {
         await Task.detached(priority: .userInitiated) {
-          ProjectEnvSchemaFile.load(inFolder: current.path, vaultID: projectId)
+          ProjectEnvSchemaFile.load(inFolder: schemaFolder, vaultID: projectId)
         }.value
       }
       guard isWanted() else { return .failure(.cancelled) }
@@ -4153,6 +4205,7 @@ final class VaultStore {
           try MultiEnvImportReview(
             id: reviewID,
             project: current,
+            schemaFolder: schemaFolder,
             environments: targetEnvironments,
             source: source,
             sessionGeneration: session,
@@ -4187,9 +4240,11 @@ final class VaultStore {
     skippingByEnv: [String: Set<String>] = [:],
     confirmedProduction: Bool = false
   ) async -> Result<EnvironmentChangeReceipt, EnvFileImportError> {
-    guard isUnlocked else { return .failure(.vaultLocked) }
+    guard isUnlocked, canUseLocalSecrets, !isShowingAccountPage else { return .failure(.vaultLocked) }
     guard review.sessionGeneration == vaultSessionGeneration,
-      selectedProjectId == review.projectId
+      selectedProjectId == review.projectId,
+      let project = projects.first(where: { $0.id == review.projectId }),
+      canEditValues(of: project.id)
     else { return .failure(.cancelled) }
     if review.requiresProductionConfirmation && !confirmedProduction {
       return .failure(.validationFailed("Confirm Production-class target environments before applying."))
@@ -4207,23 +4262,50 @@ final class VaultStore {
       guard replacing.isSubset(of: envReview.changedKeys),
         skipping.isSubset(of: envReview.addedKeys)
       else { return .failure(.cancelled) }
+      let allowedKeys = envReview.writtenKeys(replacing: replacing, skipping: skipping)
       secretsByEnv[env] = review.imported.secrets.filter { key, _ in
-        !skipping.contains(key) && !envReview.brokeredKeys.contains(key)
+        allowedKeys.contains(key)
       }
       replacingByEnvClean[env] = replacing
     }
 
+    let requestId = UUID()
+    let sessionGeneration = vaultSessionGeneration
+    let targets = review.environments.map { LocalEnvImportTarget(projectId: review.projectId, environment: $0) }
+    for target in targets {
+      localEnvImportRequests[target] = requestId
+      localEnvImportAuthority.begin(target, requestId: requestId)
+    }
+    defer {
+      for target in targets {
+        if localEnvImportRequests[target] == requestId {
+          localEnvImportRequests.removeValue(forKey: target)
+        }
+        localEnvImportAuthority.complete(target, requestId: requestId)
+      }
+    }
+
+    invalidateProjectLoad()
     let source = VaultHistorySource(.import, detail: review.source.historyDetail)
-    let commit = await persistence.importSecretsMultiEnvironment(
-      projectId: review.projectId,
-      projectName: review.projectName,
-      projectPath: review.projectPath,
-      baselinesByEnvironment: review.baselinesByEnvironment(),
-      secretsByEnvironment: secretsByEnv,
-      replacingByEnvironment: replacingByEnvClean,
-      source: source,
-      expectedSchemaSnapshot: review.schemaSnapshot
-    )
+    let commit = await withTaskCancellationHandler {
+      await persistence.importSecretsMultiEnvironment(
+        projectId: review.projectId,
+        projectName: review.projectName,
+        projectPath: review.projectPath,
+        schemaFolder: review.schemaFolder,
+        baselinesByEnvironment: review.baselinesByEnvironment(),
+        secretsByEnvironment: secretsByEnv,
+        replacingByEnvironment: replacingByEnvClean,
+        requestId: requestId,
+        authority: localEnvImportAuthority,
+        source: source,
+        expectedSchemaSnapshot: review.schemaSnapshot
+      )
+    } onCancel: { [localEnvImportAuthority] in
+      for target in targets {
+        localEnvImportAuthority.cancel(target, requestId: requestId)
+      }
+    }
 
     switch commit {
     case .success(let persisted):
@@ -4237,9 +4319,12 @@ final class VaultStore {
         afterByEnvironment: afterByEnv,
         historyEntry: source.related(side: "after")
       )
-      if review.sessionGeneration == vaultSessionGeneration, isUnlocked {
+      if sessionGeneration == vaultSessionGeneration, isUnlocked {
         updateProjectInPlace(persisted.project)
         applySyncMetadata(persisted.syncMetadata, for: persisted.project.id)
+        if let warning = persisted.warning {
+          error = warning
+        }
       }
       return .success(receipt)
     case .reviewChanged:
@@ -4255,6 +4340,13 @@ final class VaultStore {
     case .cancelled:
       return .failure(.cancelled)
     case .failure(let persistenceError):
+      if case .transactionOutcomeIndeterminate = persistenceError {
+        if sessionGeneration == vaultSessionGeneration, isUnlocked,
+          selectedProjectId == review.projectId
+        {
+          _ = await loadProjects()
+        }
+      }
       return .failure(.persistence(persistenceError.description))
     }
   }
@@ -4559,11 +4651,13 @@ final class VaultStore {
       }
     }
 
+    let resolvedSchemaFolder = projectFolder(for: project)
     invalidateProjectLoad()
     let commit = await persistence.addSecret(
       projectId: projectId,
       projectName: project.name,
       projectPath: project.path,
+      schemaFolder: resolvedSchemaFolder,
       environments: environments,
       key: key,
       value: value
@@ -7227,6 +7321,10 @@ final class VaultStore {
     rawTextDrafts.removeAll()
     discardAllProjectSettings()
     openSheetWork.removeAll()
+    pendingDeepLink.clear()
+    activeDeepLinkTarget = nil
+    activeDeepLinkReceivedAt = nil
+    personalOverridePresenceByProject.removeAll(keepingCapacity: true)
     clearKeyDescriptions()
     cancelCliAccessChange()
     cancelCompanionWork()
@@ -9741,6 +9839,7 @@ final class VaultStore {
     let sessionGeneration = vaultSessionGeneration
     projectMutationRequestId = requestId
     let write = writes.begin()
+    let resolvedSchemaFolder = projectFolder(for: project)
     let task = Task { @MainActor [weak self, persistence, publishing, writes] in
       defer { writes.end(write) }
       await predecessor?.value
@@ -9748,6 +9847,7 @@ final class VaultStore {
         projectId: project.id,
         expectedName: project.name,
         expectedPath: project.path,
+        schemaFolder: resolvedSchemaFolder,
         mutation: mutation
       )
       let saved: Bool? = switch result {

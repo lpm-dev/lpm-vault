@@ -3244,7 +3244,7 @@ final class SharedKeychainStore: @unchecked Sendable {
 
 	/// What `vaultId`'s marker allows, once any interrupted lifecycle step it
 	/// describes is finished.
-	private func gateUnlocked(_ vaultId: String) throws -> CompanionEngine.Assessment {
+	func gateUnlocked(_ vaultId: String) throws -> CompanionEngine.Assessment {
 		let scope = self.scope
 		if let gate = scope.gates[vaultId] { return gate }
 		var gate = try assessUnlocked(vaultId, listed: false)
