@@ -43,6 +43,8 @@ targets:
         CFBundleName: "LPM Vault Relay"
         CFBundleDisplayName: "LPM Vault Relay"
         CFBundlePackageType: "XPC!"
+        CFBundleShortVersionString: "$(MARKETING_VERSION)"
+        CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
         LSMinimumSystemVersion: "14.0"
         XPCService:
           ServiceType: Application
@@ -71,6 +73,8 @@ targets:
       properties:
         CFBundleName: "LPM Vault Agent"
         CFBundleDisplayName: "LPM Vault Agent"
+        CFBundleShortVersionString: "$(MARKETING_VERSION)"
+        CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
         LSUIElement: true
         LSMinimumSystemVersion: "14.0"
     sources:
