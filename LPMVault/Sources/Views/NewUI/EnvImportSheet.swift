@@ -287,15 +287,7 @@ struct EnvImportSheet: View {
 		switch target {
 		case .newEnvironment:
 			guard let name = newEnvironmentName else { return }
-			guard !reviewsFirst else { return prepare(imported, from: origin, into: name, creating: true) }
-			work = .creating
-			task = Task {
-				let added = await store.addEnvironment(to: projectID, name: name, secrets: imported.secrets, importedFrom: origin)
-				guard !Task.isCancelled else { return }
-				work = nil
-				task = nil
-				if added { dismiss() }
-			}
+			prepare(imported, from: origin, into: name, creating: true)
 		case .environment(let environment):
 			// The window shows the environment the import goes into, under the
 			// sheet; the review holds only while it does.
@@ -309,11 +301,11 @@ struct EnvImportSheet: View {
 	}
 
 	/// Compares `imported` with `environment`, or with nothing for a new one
-	/// it's `creating`, then reviews it. Into an environment that exists, it's
-	/// imported with no review when Review before applying is off.
+	/// it's `creating`, then reviews it. When Review before applying is off,
+	/// any blocking schema error or Through LPM shadow still routes to review
+	/// rather than bypassing validation.
 	private func prepare(_ imported: ImportedEnvFile, from origin: EnvImportSource, into environment: String, creating: Bool) {
-		let reviews = creating || reviewsFirst
-		work = reviews ? .reviewing : .importing
+		work = reviewsFirst ? .reviewing : (creating ? .creating : .importing)
 		task = Task {
 			let prepared = await store.prepareEnvImport(
 				imported, from: origin, to: projectID, environment: environment, creating: creating)
@@ -323,7 +315,22 @@ struct EnvImportSheet: View {
 			case .success(let prepared): review = prepared
 			case .failure(let error): return fail(error, from: origin)
 			}
-			guard !reviews else { return show(.reviewing(review)) }
+			let validation = review.validation()
+			if reviewsFirst || validation.isBlocked || !validation.shadowedBrokered.isEmpty {
+				return show(.reviewing(review))
+			}
+			if creating {
+				let created = await store.createEnvironment(from: review)
+				guard !Task.isCancelled else { return }
+				switch created {
+				case .success:
+					work = nil
+					task = nil
+					dismiss()
+				case .failure(let error): fail(error, from: origin)
+				}
+				return
+			}
 			let applied = await store.applyEnvFileImport(review, replacingKeys: [])
 			guard !Task.isCancelled else { return }
 			switch applied {

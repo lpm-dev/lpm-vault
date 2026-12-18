@@ -1121,16 +1121,77 @@ private struct VaultKeyEditor: View {
 		.padding(.vertical, 12)
 	}
 
+	private func draftWriteGateVerdict(_ draft: VaultKeyDraft?) -> VaultSchemaWriteGate.Verdict? {
+		guard let draft, draft.unsavedChangeCount > 0 else { return nil }
+		guard case .success(let candidateEnvs) = draft.keyEdit().applied(to: project.environments) else {
+			return nil
+		}
+		let touchedEnvs = Array(Set(project.environments.keys).union(candidateEnvs.keys)).sorted()
+		let editsByEnv = VaultSchemaWriteGate.editsDiff(
+			before: project.environments,
+			after: candidateEnvs,
+			environments: touchedEnvs
+		)
+		guard !editsByEnv.isEmpty else { return nil }
+		var brokeredByEnv: [String: Set<String>] = [:]
+		for env in touchedEnvs {
+			brokeredByEnv[env] = store.brokeredKeys(in: env, projectId: project.id)
+		}
+		brokeredByEnv["default"] = store.brokeredKeys(in: "default", projectId: project.id)
+		if case .unreadable(let problem)? = store.keyDescriptions[project.id]?.schema {
+			return .invalidSchema(problem.reason)
+		}
+		let effectiveSchema = store.keyDescriptions[project.id]?.schema?.overview?.effectiveSchema
+		return VaultSchemaWriteGate.evaluate(
+			effectiveSchema: effectiveSchema,
+			beforeEnvironments: project.environments,
+			editsByEnvironment: editsByEnv,
+			brokeredKeys: brokeredByEnv
+		)
+	}
+
 	private func footer(_ draft: VaultKeyDraft?, issue: VaultKeyEditError?) -> some View {
 		let changes = draft?.unsavedChangeCount ?? 0
 		let isSaving = draft?.isSaveInFlight == true
-		let canSave = draft?.canSave == true && issue == nil && store.canUseLocalSecrets && store.canEditValues(of: project.id)
+		let gateVerdict = draftWriteGateVerdict(draft)
+		let gateBlockingMessage: String? = switch gateVerdict {
+		case .blocked(let problems, let shadowed):
+			VaultSchemaWriteGate.formatBlockingMessage(problems: problems, shadowedBrokered: shadowed)
+		case .invalidSchema(let reason):
+			"Could not validate against lpm.json: \(reason)"
+		case .schemaChanged:
+			"lpm.json changed before saving."
+		case .allowed, nil:
+			nil
+		}
+		let fallbackWarnings: [String] = if case .allowed(let droppedByEnv) = gateVerdict {
+			droppedByEnv.keys.sorted().compactMap { env in
+				VaultSchemaWriteGate.formatFallbackWarning(environment: env, droppedKeys: droppedByEnv[env] ?? [])
+			}
+		} else {
+			[]
+		}
+		let canSave = draft?.canSave == true && issue == nil && gateBlockingMessage == nil && store.canUseLocalSecrets && store.canEditValues(of: project.id)
 		return VStack(alignment: .leading, spacing: 8) {
-			if let saveError = draft?.saveError ?? saveError {
+			if let gateBlockingMessage {
+				Text(gateBlockingMessage)
+					.font(.system(size: 11))
+					.foregroundStyle(VaultPalette.redText)
+					.fixedSize(horizontal: false, vertical: true)
+			} else if let saveError = draft?.saveError ?? saveError {
 				Text(saveError.localizedDescription)
 					.font(.system(size: 11))
 					.foregroundStyle(VaultPalette.redText)
 					.fixedSize(horizontal: false, vertical: true)
+			}
+			ForEach(fallbackWarnings, id: \.self) { warning in
+				Label {
+					Text(warning).fixedSize(horizontal: false, vertical: true)
+				} icon: {
+					Image(systemName: "exclamationmark.triangle")
+				}
+				.font(.system(size: 11))
+				.foregroundStyle(VaultPalette.orangeTintText)
 			}
 			HStack(spacing: 8) {
 				HStack(spacing: 6) {
@@ -1282,7 +1343,9 @@ private struct VaultKeyEditor: View {
 
 	private func save() {
 		guard let draft = store.keyDrafts.draft(id), draft.canSave,
-			Self.issue(for: draft, in: project) == nil, store.canUseLocalSecrets, store.canEditValues(of: project.id)
+			Self.issue(for: draft, in: project) == nil,
+			draftWriteGateVerdict(draft)?.isAllowed ?? true,
+			store.canUseLocalSecrets, store.canEditValues(of: project.id)
 		else { return }
 		let renamedTo = draft.isRenamed ? draft.name : nil
 		let generation = store.keyDrafts.generation

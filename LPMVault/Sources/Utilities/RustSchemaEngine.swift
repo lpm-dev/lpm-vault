@@ -243,6 +243,204 @@ enum RustSchemaEngine {
 		return output
 	}
 
+	struct WriteEdit: Equatable, Sendable {
+		let key: String
+		let value: String?
+
+		static func set(_ key: String, _ value: String) -> Self { Self(key: key, value: value) }
+		static func remove(_ key: String) -> Self { Self(key: key, value: nil) }
+	}
+
+	struct WritePreviewProblem: Equatable, Sendable {
+		let key: String
+		let code: String
+		let message: String
+		let format: String?
+		let constraint: String?
+		let group: String?
+		let mode: String?
+		let personalOverride: Bool
+	}
+
+	struct WritePreviewResult: Equatable, Sendable {
+		let environment: String
+		let readsDefaultEnvironmentBefore: Bool
+		let readsDefaultEnvironmentAfter: Bool
+		let fallbackDroppedKeys: [String]
+		let blocking: [WritePreviewProblem]
+		let unrelated: [WritePreviewProblem]
+		let ignored: [String]
+		let shadowedBrokered: [String]
+
+		var isBlocked: Bool { !blocking.isEmpty || !shadowedBrokered.isEmpty }
+	}
+
+	/// Previews a proposed write to `environment` against a flat effective `schema`
+	/// via the bundled Rust engine without mutating stored values or echoing secrets.
+	/// Returns `nil` if the engine rejects the input or ABI does not match.
+	static func previewWrite(
+		schema: Data,
+		environment: String,
+		environments: [String: [String: String]],
+		edits: [WriteEdit],
+		brokeredKeys: [String: Set<String>] = [:],
+		stage: String = "runtime",
+		service: String? = nil
+	) -> WritePreviewResult? {
+		guard EnvEngineABI.matches, !schema.isEmpty else { return nil }
+		var envMembers: [LPMConfigJSON.Member] = []
+		envMembers.reserveCapacity(environments.count)
+		for (envName, values) in environments.sorted(by: { $0.key < $1.key }) {
+			let pairs = values.sorted(by: { $0.key < $1.key }).map { LPMConfigJSON.Member(key: $0.key, value: .string($0.value)) }
+			envMembers.append(.init(key: envName, value: .object(pairs)))
+		}
+		let editValues: [LPMConfigJSON] = edits.map { edit in
+			if let value = edit.value {
+				return .object([
+					.init(key: "key", value: .string(edit.key)),
+					.init(key: "op", value: .string("set")),
+					.init(key: "value", value: .string(value)),
+				])
+			} else {
+				return .object([
+					.init(key: "key", value: .string(edit.key)),
+					.init(key: "op", value: .string("remove")),
+				])
+			}
+		}
+		let envBrokered = (brokeredKeys[environment] ?? []).sorted().map(LPMConfigJSON.string)
+		let defaultBrokered = (brokeredKeys["default"] ?? []).sorted().map(LPMConfigJSON.string)
+		var requestMembers: [LPMConfigJSON.Member] = [
+			.init(key: "environment", value: .string(environment)),
+			.init(key: "environments", value: .object(envMembers)),
+			.init(key: "edits", value: .array(editValues)),
+			.init(key: "brokeredKeys", value: .array(envBrokered)),
+			.init(key: "defaultBrokeredKeys", value: .array(defaultBrokered)),
+			.init(key: "stage", value: .string(stage)),
+		]
+		if let service {
+			requestMembers.append(.init(key: "service", value: .string(service)))
+		}
+		guard let requestData = try? LPMConfigJSON.object(requestMembers).compactData(maximumBytes: inputLimit) else {
+			return nil
+		}
+		let owned = schema.withUnsafeBytes { schemaBytes in
+			requestData.withUnsafeBytes { requestBytes in
+				OwnedResult(lpm_env_preview_write(
+					schemaBytes.bindMemory(to: UInt8.self).baseAddress, schemaBytes.count,
+					requestBytes.bindMemory(to: UInt8.self).baseAddress, requestBytes.count
+				))
+			}
+		}
+		guard let output = try? owned.decode(), output["abiVersion"] == EnvEngineABI.answerVersion else { return nil }
+		return decodeWritePreview(output)
+	}
+
+	/// Computes `default` keys that stop being inherited when a first write makes
+	/// a previously empty named environment non-empty, even without an `envSchema`.
+	static func fallbackDroppedKeys(
+		environment: String,
+		environments: [String: [String: String]],
+		edits: [WriteEdit],
+		brokeredKeys: Set<String> = []
+	) -> [String] {
+		guard environment != "default" else { return [] }
+		let ownBefore = environments[environment] ?? [:]
+		let hasOwnBefore = !ownBefore.isEmpty || !brokeredKeys.isEmpty
+		guard !hasOwnBefore else { return [] }
+		var ownAfter = ownBefore
+		for edit in edits {
+			if let value = edit.value { ownAfter[edit.key] = value } else { ownAfter.removeValue(forKey: edit.key) }
+		}
+		guard !ownAfter.isEmpty || !brokeredKeys.isEmpty else { return [] }
+		let defaultKeys = environments["default"]?.keys ?? Dictionary<String, String>().keys
+		return defaultKeys.filter { ownAfter[$0] == nil && !brokeredKeys.contains($0) }.sorted()
+	}
+
+	private static func decodeWritePreview(_ output: LPMConfigJSON) -> WritePreviewResult? {
+		guard case .string(let environment)? = output["environment"],
+			case .bool(let readsBefore)? = output["readsDefaultEnvironmentBefore"],
+			case .bool(let readsAfter)? = output["readsDefaultEnvironmentAfter"]
+		else { return nil }
+		func stringList(_ field: String) -> [String] {
+			guard case .array(let items)? = output[field] else { return [] }
+			return items.compactMap { if case .string(let s) = $0 { s } else { nil } }
+		}
+		func problemList(_ field: String) -> [WritePreviewProblem] {
+			guard case .array(let items)? = output[field] else { return [] }
+			return items.compactMap { item in
+				guard case .string(let key)? = item["key"],
+					case .string(let code)? = item["code"]
+				else { return nil }
+				func optText(_ name: String) -> String? {
+					if case .string(let v)? = item[name], !v.isEmpty { v } else { nil }
+				}
+				let format = optText("format")
+				let constraint = optText("constraint")
+				let group = optText("group")
+				let mode = optText("mode")
+				let personalOverride: Bool = if case .bool(let b)? = item["personalOverride"] { b } else { false }
+				let message = optText("message") ?? formatProblemMessage(
+					key: key, code: code, format: format, constraint: constraint, group: group, mode: mode
+				)
+				return WritePreviewProblem(
+					key: key,
+					code: code,
+					message: message,
+					format: format,
+					constraint: constraint,
+					group: group,
+					mode: mode,
+					personalOverride: personalOverride
+				)
+			}
+		}
+		return WritePreviewResult(
+			environment: environment,
+			readsDefaultEnvironmentBefore: readsBefore,
+			readsDefaultEnvironmentAfter: readsAfter,
+			fallbackDroppedKeys: stringList("fallbackDroppedKeys"),
+			blocking: problemList("blocking"),
+			unrelated: problemList("unrelated"),
+			ignored: stringList("ignored"),
+			shadowedBrokered: stringList("shadowedBrokered")
+		)
+	}
+
+	private static func formatProblemMessage(
+		key: String,
+		code: String,
+		format: String?,
+		constraint: String?,
+		group: String?,
+		mode: String?
+	) -> String {
+		switch code {
+		case "env.required":
+			return "\(key) is required by lpm.json."
+		case "env.empty":
+			return "\(key) cannot be empty."
+		case "env.unusable_value":
+			return "\(key) contains a character a process cannot receive."
+		case "env.invalid_format":
+			if let format { return "\(key) must be a valid \(format)." }
+			return "\(key) does not match its required format."
+		case "env.pattern_mismatch":
+			return "\(key) does not match its required pattern."
+		case "env.invalid_enum":
+			return "\(key) is not one of the allowed values."
+		case "env.constraint":
+			if let constraint { return "\(key) violates the \(constraint) constraint." }
+			return "\(key) violates a schema constraint."
+		case "env.group_violation":
+			if let group, let mode { return "\(key) violates group '\(group)' (\(mode))." }
+			if let group { return "\(key) violates group '\(group)'." }
+			return "\(key) violates a variable group rule."
+		default:
+			return "\(key) failed validation (\(code))."
+		}
+	}
+
 	/// The characters in each environment's values that are hard to see, by
 	/// the rule the LPM CLI uses. It needs no schema. Nil when the engine
 	/// refuses the input, such as a key that isn't a valid name.

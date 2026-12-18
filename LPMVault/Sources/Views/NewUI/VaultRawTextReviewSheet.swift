@@ -28,6 +28,50 @@ struct VaultRawTextReviewSheet: View {
 	private var applied: VaultEnvChanges { review.applied(skipping: skipping) }
 	private var isWorking: Bool { task != nil }
 
+	private var writeGateVerdict: VaultSchemaWriteGate.Verdict {
+		guard let project = store.projects.first(where: { $0.id == review.target.projectId }) else {
+			return .allowed(fallbackDroppedByEnv: [:])
+		}
+		if case .unreadable(let problem)? = store.keyDescriptions[project.id]?.schema {
+			return .invalidSchema(problem.reason)
+		}
+		let candidate = review.values(skipping: skipping)
+		let edits = VaultSchemaWriteGate.editsDiff(
+			before: [review.target.environment: review.current],
+			after: [review.target.environment: candidate],
+			environments: [review.target.environment]
+		)
+		guard !edits.isEmpty else { return .allowed(fallbackDroppedByEnv: [:]) }
+		var brokeredByEnv: [String: Set<String>] = [
+			"default": store.brokeredKeys(in: "default", projectId: project.id),
+		]
+		brokeredByEnv[review.target.environment] = store.brokeredKeys(in: review.target.environment, projectId: project.id)
+		let effectiveSchema = store.keyDescriptions[project.id]?.schema?.overview?.effectiveSchema
+		return VaultSchemaWriteGate.evaluate(
+			effectiveSchema: effectiveSchema,
+			beforeEnvironments: project.environments,
+			editsByEnvironment: edits,
+			brokeredKeys: brokeredByEnv
+		)
+	}
+
+	private var gateBlockingMessage: String? {
+		switch writeGateVerdict {
+		case .allowed: nil
+		case .schemaChanged: "lpm.json changed before saving."
+		case .invalidSchema(let reason): "Could not validate against lpm.json: \(reason)"
+		case .blocked(let problems, let shadowed):
+			VaultSchemaWriteGate.formatBlockingMessage(problems: problems, shadowedBrokered: shadowed)
+		}
+	}
+
+	private var fallbackWarning: String? {
+		guard case .allowed(let droppedByEnv) = writeGateVerdict,
+			let dropped = droppedByEnv[review.target.environment]
+		else { return nil }
+		return VaultSchemaWriteGate.formatFallbackWarning(environment: review.target.environment, droppedKeys: dropped)
+	}
+
 	var body: some View {
 		VStack(alignment: .leading, spacing: 0) {
 			header
@@ -61,6 +105,24 @@ struct VaultRawTextReviewSheet: View {
 			}
 			.frame(maxHeight: .infinity, alignment: .top)
 			.disabled(isWorking)
+			if let gateBlockingMessage {
+				Text(gateBlockingMessage)
+					.font(.system(size: 11.5))
+					.foregroundStyle(VaultPalette.redText)
+					.fixedSize(horizontal: false, vertical: true)
+					.padding(.horizontal, 24)
+					.padding(.bottom, 10)
+			} else if let fallbackWarning {
+				Label {
+					Text(fallbackWarning).fixedSize(horizontal: false, vertical: true)
+				} icon: {
+					Image(systemName: "exclamationmark.triangle")
+				}
+				.font(.system(size: 11.5))
+				.foregroundStyle(VaultPalette.orangeTintText)
+				.padding(.horizontal, 24)
+				.padding(.bottom, 10)
+			}
 			if let failure { failureNote(failure) }
 			VaultSheetFooter {
 				HStack(spacing: 6) {
@@ -72,7 +134,7 @@ struct VaultRawTextReviewSheet: View {
 			} actions: {
 				VaultBarButton(title: "Back to editor", disabled: isWorking, height: 28) { dismiss() }
 					.keyboardShortcut(.cancelAction)
-				VaultBarButton(title: applyTitle, filled: true, disabled: isWorking || applied.count == 0 || failure == .changed, height: 28,
+				VaultBarButton(title: applyTitle, filled: true, disabled: isWorking || applied.count == 0 || failure == .changed || gateBlockingMessage != nil, height: 28,
 					action: apply)
 					.keyboardShortcut(.defaultAction)
 			}

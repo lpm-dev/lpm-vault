@@ -1135,6 +1135,8 @@ enum AddSecretError: LocalizedError, Sendable, Equatable {
   case invalidName
   case duplicate
   case caseInsensitiveCollision(existingKey: String)
+  case schemaChanged
+  case validationFailed(String)
   case persistence(String)
 
   var errorDescription: String? {
@@ -1151,6 +1153,10 @@ enum AddSecretError: LocalizedError, Sendable, Equatable {
       "A secret with this key already exists."
     case .caseInsensitiveCollision(let existingKey):
       "A key named \(existingKey) already exists. Rename one key for Windows compatibility."
+    case .schemaChanged:
+      "lpm.json or an imported env schema changed before saving. Review the latest rules and try again."
+    case .validationFailed(let message):
+      message
     case .persistence(let message):
       "Could not save the secret. \(message)"
     }
@@ -3604,16 +3610,21 @@ final class VaultStore {
     guard project.environments[review.environment] == nil else {
       return .failure(.environmentExists(review.environment))
     }
-    let secrets = skippingKeys.isEmpty
-      ? review.imported.secrets : review.imported.secrets.filter { !skippingKeys.contains($0.key) }
+    let secrets = review.imported.secrets.filter { key, _ in
+      !skippingKeys.contains(key) && !review.brokeredKeys.contains(key)
+    }
     let source = VaultHistorySource(.createEnvironment, detail: review.source.historyDetail)
-    return await insertEnvironment(review.environment, secrets: secrets, into: project, source: source)
+    return await insertEnvironment(
+      review.environment, secrets: secrets, into: project, source: source,
+      expectedSchemaSnapshot: review.schemaSnapshot
+    )
   }
 
   /// Persists `name`, a new environment holding `secrets`, in `project`, then
   /// shows it. A review of that environment ends here, whatever the outcome.
   private func insertEnvironment(
-    _ name: String, secrets: [String: String], into project: VaultProject, source: VaultHistorySource
+    _ name: String, secrets: [String: String], into project: VaultProject, source: VaultHistorySource,
+    expectedSchemaSnapshot: VaultSchemaWriteGate.Snapshot? = nil
   ) async -> Result<Void, EnvFileImportError> {
     let write = writes.begin()
     defer { writes.end(write) }
@@ -3640,7 +3651,8 @@ final class VaultStore {
         secrets: secrets,
         requestId: requestId,
         authority: localEnvImportAuthority,
-        source: source
+        source: source,
+        expectedSchemaSnapshot: expectedSchemaSnapshot
       )
     } onCancel: { [localEnvImportAuthority] in
       localEnvImportAuthority.cancel(target, requestId: requestId)
@@ -3650,6 +3662,8 @@ final class VaultStore {
     case .success(let commit): persisted = commit
     case .failure(let persistenceError): return .failure(.persistence(persistenceError.description))
     case .targetUnavailable, .reviewChanged: return .failure(.targetUnavailable)
+    case .schemaChanged: return .failure(.schemaChanged)
+    case .validationFailed(let message): return .failure(.validationFailed(message))
     case .environmentExists: return .failure(.environmentExists(name))
     case .caseInsensitiveCollision: return .failure(.caseInsensitiveCollisionWithExisting)
     case .cancelled: return .failure(.cancelled)
@@ -3813,10 +3827,36 @@ final class VaultStore {
       guard current.name == project.name, current.path == project.path else {
         return .failure(.targetUnavailable)
       }
+      let allBrokeredKeys: [String: Set<String>]
+      switch await persistence.brokerBindings(vaultId: projectId) {
+      case .success(let bindings):
+        allBrokeredKeys = VaultSchemaWriteGate.brokeredKeysByEnvironment(from: bindings)
+      case .failure(let failure):
+        return .failure(.persistence(failure.description))
+      }
+      guard isWanted() else { return .failure(.cancelled) }
+      let loadedSchema: ProjectEnvSchemaFile.Loaded? = if current.path.isEmpty {
+        nil
+      } else {
+        await Task.detached(priority: .userInitiated) {
+          ProjectEnvSchemaFile.load(inFolder: current.path, vaultID: projectId)
+        }.value
+      }
+      guard isWanted() else { return .failure(.cancelled) }
+      let schemaSnapshot = loadedSchema.flatMap(VaultSchemaWriteGate.Snapshot.from)
+      let schemaStateError: String? = if case .unreadable(let problem)? = loadedSchema?.schema {
+        problem.reason
+      } else {
+        nil
+      }
       do {
         var review = try await Task.detached(priority: .userInitiated) {
-          try EnvFileImportReview(id: reviewID, project: current, environment: environment, creating: creating,
-            source: source, sessionGeneration: session, imported: imported)
+          try EnvFileImportReview(
+            id: reviewID, project: current, environment: environment, creating: creating,
+            source: source, sessionGeneration: session, imported: imported,
+            schemaSnapshot: schemaSnapshot, schemaStateError: schemaStateError,
+            allBrokeredKeys: allBrokeredKeys
+          )
         }.value
         review.characters = await characterChecker.inspect(values: imported.secrets) ?? [:]
         guard isWanted() else { return .failure(.cancelled) }
@@ -3828,8 +3868,8 @@ final class VaultStore {
     }
   }
 
-  /// Whether `review` still holds: a new environment's while its name is
-  /// free, and an import's while the environment it goes into is shown.
+  /// Whether `review` still holds: its target, live values, and schema snapshot
+  /// still match what the review compared.
   func isCurrentEnvFileImportReview(_ review: EnvFileImportReview) -> Bool {
     let target = LocalEnvImportTarget(projectId: review.projectId, environment: review.environment)
     guard isUnlocked, !isShowingAccountPage,
@@ -3838,9 +3878,21 @@ final class VaultStore {
       selectedProjectId == review.projectId,
       let project = projects.first(where: { $0.id == review.projectId })
     else { return false }
-    return review.createsEnvironment
-      ? project.environments[review.environment] == nil
-      : selectedEnvironment == review.environment && project.environments[review.environment] != nil
+    if let liveDescriptions = keyDescriptions[review.projectId] {
+      if case .unreadable? = liveDescriptions.schema, review.schemaStateError == nil {
+        return false
+      }
+      if let liveSnapshot = VaultSchemaWriteGate.Snapshot.from(liveDescriptions),
+        let capturedSnapshot = review.schemaSnapshot,
+        liveSnapshot != capturedSnapshot
+      {
+        return false
+      }
+    }
+    if review.createsEnvironment {
+      return project.environments[review.environment] == nil
+    }
+    return selectedEnvironment == review.environment && project.environments[review.environment] != nil
   }
 
   /// Imports what `review` compared, keeping existing values except
@@ -3893,18 +3945,22 @@ final class VaultStore {
 
     invalidateProjectLoad()
     let source = VaultHistorySource(.import, detail: review.source.historyDetail)
+    let filteredSecrets = review.imported.secrets.filter { key, _ in
+      !skippingKeys.contains(key) && !review.brokeredKeys.contains(key)
+    }
     let commit = await withTaskCancellationHandler {
       await persistence.importSecrets(
         projectId: projectId,
         projectName: review.projectName,
         projectPath: review.projectPath,
         environment: environment,
-        secrets: skippingKeys.isEmpty ? review.imported.secrets : review.imported.secrets.filter { !skippingKeys.contains($0.key) },
+        secrets: filteredSecrets,
         expectedSecrets: review.baseline,
         replacingKeys: replacingKeys,
         requestId: requestId,
         authority: localEnvImportAuthority,
-        source: source
+        source: source,
+        expectedSchemaSnapshot: review.schemaSnapshot
       )
     } onCancel: { [localEnvImportAuthority] in
       localEnvImportAuthority.cancel(target, requestId: requestId)
@@ -3938,6 +3994,10 @@ final class VaultStore {
       return .failure(.targetUnavailable)
     case .reviewChanged:
       return .failure(.reviewChanged)
+    case .schemaChanged:
+      return .failure(.schemaChanged)
+    case .validationFailed(let message):
+      return .failure(.validationFailed(message))
     case .caseInsensitiveCollision:
       return .failure(.caseInsensitiveCollisionWithExisting)
     case .cancelled:
@@ -4295,6 +4355,10 @@ final class VaultStore {
       return .success
     case .targetUnavailable:
       return .failure(.targetUnavailable)
+    case .schemaChanged:
+      return .failure(.schemaChanged)
+    case .validationFailed(let message):
+      return .failure(.validationFailed(message))
     case .failure(let persistenceError):
 		if case .transactionOutcomeIndeterminate = persistenceError,
         sessionGeneration == vaultSessionGeneration, isUnlocked
@@ -9497,6 +9561,13 @@ final class VaultStore {
           error = "The target env project changed before the update was saved."
         }
         afterCompletion(.unavailable)
+      case .schemaChanged:
+        let message = "lpm.json or an imported env schema changed before saving. Review the latest rules and retry."
+        if reportsFailures { error = message }
+        afterCompletion(.failed(message))
+      case .validationFailed(let message):
+        if reportsFailures { error = message }
+        afterCompletion(.failed(message))
       case .failure(let persistenceError):
         if reportsFailures { error = persistenceError.description }
         if case .transactionOutcomeIndeterminate = persistenceError {

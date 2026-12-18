@@ -5,6 +5,31 @@ struct EnvFileImportReview: Identifiable, Sendable {
 		case added = "New"
 		case changed = "Different value"
 		case unchanged = "Unchanged"
+		case blocked = "Blocked"
+	}
+
+	struct ValidationSummary: Equatable, Sendable {
+		let blockingByKey: [String: [RustSchemaEngine.WritePreviewProblem]]
+		let generalBlocking: [RustSchemaEngine.WritePreviewProblem]
+		let shadowedBrokered: Set<String>
+		let fallbackDroppedKeys: [String]
+		let schemaError: String?
+
+		static let empty = ValidationSummary(
+			blockingByKey: [:],
+			generalBlocking: [],
+			shadowedBrokered: [],
+			fallbackDroppedKeys: [],
+			schemaError: nil
+		)
+
+		var isBlocked: Bool {
+			schemaError != nil || !blockingByKey.isEmpty || !generalBlocking.isEmpty
+		}
+
+		var blockingCount: Int {
+			blockingByKey.count + generalBlocking.count + shadowedBrokered.count
+		}
 	}
 
 	struct Row: Identifiable, Sendable {
@@ -25,11 +50,17 @@ struct EnvFileImportReview: Identifiable, Sendable {
 	let sessionGeneration: Int
 	let imported: ImportedEnvFile
 	let baseline: [String: String]
+	let allEnvironments: [String: [String: String]]
+	let schemaSnapshot: VaultSchemaWriteGate.Snapshot?
+	let schemaStateError: String?
+	let brokeredKeys: Set<String>
+	let allBrokeredKeys: [String: Set<String>]
 	let rows: [Row]
 	/// The rows for each kind of change, sorted by key.
 	let added: [Row]
 	let changed: [Row]
 	let unchanged: [Row]
+	let blockedBrokered: [Row]
 	let addedKeys: Set<String>
 	let changedKeys: Set<String>
 	/// What each imported value holds that's hard to see, by key; values
@@ -42,7 +73,10 @@ struct EnvFileImportReview: Identifiable, Sendable {
 	/// mustn't have yet.
 	init(
 		id: UUID, project: VaultProject, environment: String, creating: Bool = false, source: EnvImportSource,
-		sessionGeneration: Int, imported: ImportedEnvFile
+		sessionGeneration: Int, imported: ImportedEnvFile,
+		schemaSnapshot: VaultSchemaWriteGate.Snapshot? = nil,
+		schemaStateError: String? = nil,
+		allBrokeredKeys: [String: Set<String>] = [:]
 	) throws {
 		let baseline: [String: String]
 		switch (creating, project.environments[environment]) {
@@ -51,6 +85,7 @@ struct EnvFileImportReview: Identifiable, Sendable {
 		case (true, nil): baseline = [:]
 		case (true, _?): throw EnvFileImportError.environmentExists(environment)
 		}
+		let envBrokered = allBrokeredKeys[environment] ?? []
 		let foldedKeys = Set(baseline.keys.map { $0.lowercased() })
 		for key in imported.secrets.keys where baseline[key] == nil {
 			guard !foldedKeys.contains(key.lowercased()) else {
@@ -67,17 +102,111 @@ struct EnvFileImportReview: Identifiable, Sendable {
 		self.sessionGeneration = sessionGeneration
 		self.imported = imported
 		self.baseline = baseline
+		self.allEnvironments = project.environments
+		self.schemaSnapshot = schemaSnapshot
+		self.schemaStateError = schemaStateError
+		self.brokeredKeys = envBrokered
+		self.allBrokeredKeys = allBrokeredKeys
 		self.rows = imported.secrets.keys.sorted().map { key in
+			let isBrokered = envBrokered.contains(key)
+				|| envBrokered.contains(where: { $0.caseInsensitiveCompare(key) == .orderedSame })
 			let change: Change =
-				baseline[key] == nil ? .added
+				isBrokered ? .blocked
+					: baseline[key] == nil ? .added
 					: baseline[key].map(ExactText.init) == imported.secrets[key].map(ExactText.init) ? .unchanged : .changed
 			return Row(key: key, change: change)
 		}
 		self.added = rows.filter { $0.change == .added }
 		self.changed = rows.filter { $0.change == .changed }
 		self.unchanged = rows.filter { $0.change == .unchanged }
+		self.blockedBrokered = rows.filter { $0.change == .blocked }
 		self.addedKeys = Set(added.lazy.map(\.key))
 		self.changedKeys = Set(changed.lazy.map(\.key))
+	}
+
+	/// Evaluates the currently selected writes against the captured schema
+	/// snapshot and brokered bindings without mutating stored values.
+	func validation(replacing: Set<String> = [], skipping: Set<String> = []) -> ValidationSummary {
+		let shadowed = Set(blockedBrokered.map(\.key))
+		if let schemaStateError {
+			return ValidationSummary(
+				blockingByKey: [:],
+				generalBlocking: [],
+				shadowedBrokered: shadowed,
+				fallbackDroppedKeys: [],
+				schemaError: schemaStateError
+			)
+		}
+		let keysToWrite = writtenKeys(replacing: replacing, skipping: skipping).sorted()
+		if keysToWrite.isEmpty {
+			return ValidationSummary(
+				blockingByKey: [:],
+				generalBlocking: [],
+				shadowedBrokered: shadowed,
+				fallbackDroppedKeys: [],
+				schemaError: nil
+			)
+		}
+		let edits = keysToWrite.compactMap { key -> RustSchemaEngine.WriteEdit? in
+			guard let value = imported.secrets[key] else { return nil }
+			return .set(key, value)
+		}
+		let verdict = VaultSchemaWriteGate.evaluate(
+			effectiveSchema: schemaSnapshot?.effectiveSchema,
+			beforeEnvironments: allEnvironments,
+			editsByEnvironment: [environment: edits],
+			brokeredKeys: allBrokeredKeys
+		)
+		switch verdict {
+		case .allowed(let fallbackDroppedByEnv):
+			return ValidationSummary(
+				blockingByKey: [:],
+				generalBlocking: [],
+				shadowedBrokered: shadowed,
+				fallbackDroppedKeys: fallbackDroppedByEnv[environment] ?? [],
+				schemaError: nil
+			)
+		case .schemaChanged:
+			return ValidationSummary(
+				blockingByKey: [:],
+				generalBlocking: [],
+				shadowedBrokered: shadowed,
+				fallbackDroppedKeys: [],
+				schemaError: EnvFileImportError.schemaChanged.localizedDescription
+			)
+		case .invalidSchema(let reason):
+			return ValidationSummary(
+				blockingByKey: [:],
+				generalBlocking: [],
+				shadowedBrokered: shadowed,
+				fallbackDroppedKeys: [],
+				schemaError: reason
+			)
+		case .blocked(let problems, let extraShadowed):
+			let rowKeySet = Set(rows.map(\.key))
+			var byKey: [String: [RustSchemaEngine.WritePreviewProblem]] = [:]
+			var general: [RustSchemaEngine.WritePreviewProblem] = []
+			for problem in problems {
+				if rowKeySet.contains(problem.key) {
+					byKey[problem.key, default: []].append(problem)
+				} else {
+					general.append(problem)
+				}
+			}
+			let fallback = RustSchemaEngine.fallbackDroppedKeys(
+				environment: environment,
+				environments: allEnvironments,
+				edits: edits,
+				brokeredKeys: brokeredKeys
+			)
+			return ValidationSummary(
+				blockingByKey: byKey,
+				generalBlocking: general,
+				shadowedBrokered: shadowed.union(extraShadowed),
+				fallbackDroppedKeys: fallback,
+				schemaError: nil
+			)
+		}
 	}
 
 	/// What an import replacing `replacing` and leaving out `skipping` does to each key.
@@ -87,11 +216,25 @@ struct EnvFileImportReview: Identifiable, Sendable {
 		let kept: Int
 		/// Unchanged keys, and new keys left out.
 		let skipped: Int
+		let blocked: Int
+
+		init(added: Int, replaced: Int, kept: Int, skipped: Int, blocked: Int = 0) {
+			self.added = added
+			self.replaced = replaced
+			self.kept = kept
+			self.skipped = skipped
+			self.blocked = blocked
+		}
 
 		/// The keys whose values the import writes.
 		var changes: Int { added + replaced }
 
-		var summary: String { "\(added) added · \(replaced) replaced · \(kept) kept · \(skipped) skipped" }
+		var summary: String {
+			if blocked > 0 {
+				return "\(added) added · \(replaced) replaced · \(kept) kept · \(skipped) skipped · \(blocked) blocked"
+			}
+			return "\(added) added · \(replaced) replaced · \(kept) kept · \(skipped) skipped"
+		}
 	}
 
 	/// The keys an import replacing `replacing` and leaving out `skipping` writes.
@@ -103,7 +246,12 @@ struct EnvFileImportReview: Identifiable, Sendable {
 		let replaced = changedKeys.intersection(replacing).count
 		let leftOut = addedKeys.intersection(skipping).count
 		return Outcome(
-			added: addedCount - leftOut, replaced: replaced, kept: changedKeys.count - replaced, skipped: unchangedCount + leftOut)
+			added: addedCount - leftOut,
+			replaced: replaced,
+			kept: changedKeys.count - replaced,
+			skipped: unchangedCount + leftOut,
+			blocked: blockedBrokered.count
+		)
 	}
 }
 
