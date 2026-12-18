@@ -244,15 +244,20 @@ struct ValueCheckStoreTests {
         #expect(store.valueChecks[project.id] == nil)
     }
 
-	@Test("the store checks the selected project's values, rechecks after an edit, and drops the check when lpm.json breaks or the vault locks")
+	@Test("the store checks persisted values, rejects invalid writes, rechecks after a valid edit, and drops the check when lpm.json breaks or the vault locks")
 	func storeKeepsChecksCurrent() async throws {
 		let folder = FileManager.default.temporaryDirectory.appending(path: "value-check-store-\(UUID().uuidString)").path
 		try FileManager.default.createDirectory(atPath: folder, withIntermediateDirectories: true)
 		defer { try? FileManager.default.removeItem(atPath: folder) }
-		try #"{"envSchema":{"vars":{"PORT":{"format":"port"},"WORKERS":{"format":"integer"}}}}"#
+		try #"{"envSchema":{"vars":{"PORT":{"format":"port"},"WORKERS":{"format":"integer"},"EXTRA":{"format":"integer"}}}}"#
 			.write(toFile: folder + "/lpm.json", atomically: true, encoding: .utf8)
 		let keychain = MockKeychainService()
-		let project = VaultProject(id: "checked", name: "api", path: folder, environments: ["default": ["PORT": "not-a-port"]])
+		let project = VaultProject(
+			id: "checked",
+			name: "api",
+			path: folder,
+			environments: ["default": ["PORT": "not-a-port", "WORKERS": "many"]]
+		)
 		keychain.envStorage[project.id] = (name: project.name, path: folder, environments: project.environments)
 		let store = VaultStore(keychainService: keychain, biometricService: MockBiometricService(),
 			apiService: MockAPIService(), authTokenProvider: { _, _ in nil })
@@ -263,10 +268,25 @@ struct ValueCheckStoreTests {
 		store.reloadKeyDescriptions()
 
 		typealias Problem = ProjectEnvValueCheck.Problem
-		#expect(try await waitUntil { store.valueChecks[project.id]?.problems(of: "PORT", in: "default") == [Problem(key: "PORT", kind: .format("port"))] })
+		#expect(try await waitUntil {
+			store.valueChecks[project.id]?.problems(of: "PORT", in: "default") == [Problem(key: "PORT", kind: .format("port"))]
+				&& store.valueChecks[project.id]?.problems(of: "WORKERS", in: "default") == [Problem(key: "WORKERS", kind: .format("integer"))]
+		})
 
-		#expect(await store.addSecret(to: project.id, environment: "default", key: "WORKERS", value: "many") == .success)
-		#expect(try await waitUntil { store.valueChecks[project.id]?.problems(of: "WORKERS", in: "default") == [Problem(key: "WORKERS", kind: .format("integer"))] })
+		let rejected = await store.addSecret(to: project.id, environment: "default", key: "EXTRA", value: "many")
+		if case .failure(.validationFailed) = rejected {
+			// expected
+		} else {
+			Issue.record("Expected invalid write to fail validation, got \(rejected)")
+		}
+		#expect(store.projects.first(where: { $0.id == project.id })?.environments["default"]?["EXTRA"] == nil)
+
+		#expect(await store.addSecret(to: project.id, environment: "default", key: "EXTRA", value: "4") == .success)
+		#expect(try await waitUntil {
+			guard let check = store.valueChecks[project.id] else { return false }
+			return check.problems(of: "EXTRA", in: "default").isEmpty
+				&& check.problems(of: "WORKERS", in: "default") == [Problem(key: "WORKERS", kind: .format("integer"))]
+		})
 
 		try "{not json".write(toFile: folder + "/lpm.json", atomically: true, encoding: .utf8)
 		store.reloadKeyDescriptions()

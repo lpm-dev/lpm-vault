@@ -5,7 +5,7 @@
     "LPMEnv.xcframework/macos-arm64_x86_64/Headers/WORDLIST_NOTICE.md": "99286986f3affcfc5dc0b06d7b4265657d54fb2d7df8500f9caace4ce36bad44",
     "LPMEnv.xcframework/macos-arm64_x86_64/Headers/lpm_env.h": "2794398e36cb5d1359b98e7c5d9333c682cbb6e0f883a110513bfe1e6bf56fec",
     "LPMEnv.xcframework/macos-arm64_x86_64/Headers/module.modulemap": "17af0dabb7c84e8389670547eb7e75e8de0025d0995933f66eaaa7f7b060ec21",
-    "LPMEnv.xcframework/macos-arm64_x86_64/libLPMEnv.a": "32f6b9119e30faa45300633094b4968f5556ee9519b02c441c3d8883a0d6a22f"
+    "LPMEnv.xcframework/macos-arm64_x86_64/libLPMEnv.a": "c0cf7fc8af9637d511d2db1f956f2d014d8b9b9e3cb8e147493d931572ba66f7"
   },
   "deploymentTargets": {
     "aarch64-apple-darwin": "11.0",
@@ -27,7 +27,7 @@
   "library": "LPMEnv",
   "notices": "1c24ac485fc64fc5ce74e4678254134c97bea0bcfc7a7461dbee666b3d8369fb",
   "repository": "https://github.com/lpm-dev/rust-client",
-  "revision": "5e6e85b06fb2f8bdceb54d0bc80f340b1b5cdf60",
+  "revision": "b27d808b53c376e59c4349a7232802e29813189a",
   "sources": {
     ".cargo/config.toml": "6528d90b6e70123744860e0faf31ded9b51fdce225a22d91d77f09a22036c2ad",
     "Cargo.lock": "e86ecd09ca1033da326e96c796126e08a9f2b1cb87208f22f101aae64479a07c",
@@ -172,7 +172,7 @@
     "crates/lpm-env-source/src/tests.rs": "737ad3d0498c6ea5ccb98ac7011c7d3c0d7118f349d6d82040cc67d19d269af8",
     "crates/lpm-env/Cargo.toml": "6ecc38e1daf22995167d9e5788efb05a3a52728de84af6a00c12931fc433cf3e",
     "crates/lpm-env/src/characters.rs": "34c2c24c0a84685edcead43b034660578760e9261f658333190dc93c3de1308f",
-    "crates/lpm-env/src/constraints.rs": "541370b986ef5cd3749c3916a6b692348d954b045f63e4d70afe679a1e216649",
+    "crates/lpm-env/src/constraints.rs": "8a4edbc32176da320031a1c268f5d56c578598c2831c5658e3cf0ccc431ee56a",
     "crates/lpm-env/src/definition.rs": "9e9f9ba7f2b8ea84f126ad749a516491b15e3d7c361b13941dcacd728e242c5d",
     "crates/lpm-env/src/example.rs": "167cd36fe00730f5f4802975df97001645a19596a531ac64e232ea120982e440",
     "crates/lpm-env/src/inheritance.rs": "6f17aec710710534d19d4b6342aec81520133048608435c4e153755dc8a395ed",
@@ -186,7 +186,7 @@
     "crates/lpm-env/src/scopes.rs": "e4cad21b20fc657f8f80029c728c4f00996df17a925143be971130641c48ad05",
     "crates/lpm-env/src/stored.rs": "5e51fa9a99da5de7fbeedc48c1628dca3d7ef51c504bc5b907abac090d9fe1e6",
     "crates/lpm-env/src/unknown_fields.rs": "fda49838a3804d7e10ccd0f40f06d7c755e3976a0e15bfefaaec4760ea1e3f39",
-    "crates/lpm-env/src/validate.rs": "c70271e6c6b9af910934c5067ec3f89429071344e4c6c8e4e4b46e5e7fac8e59",
+    "crates/lpm-env/src/validate.rs": "ebd7c497635e51b5a93e223f57155870d856daef1edf41be00701b1235b55e80",
     "crates/lpm-env/tests/forgotten_values_are_wiped.rs": "406a4a730b203009f593c1cc5a752a1de475262bb507e0c25447d8580aea8fbf",
     "crates/lpm-env/tests/override_origins_allocation.rs": "0a354028f304a973008343787189e8d466d99f45c7df12776ca75723c255ee20",
     "crates/lpm-semver/Cargo.toml": "689b6c88b15e4f18eac8f004cae0cd2369359ddaa94615c80c488dd8da201f93",
@@ -214,7 +214,7 @@
     "crates/lpm-workspace/src/protocols.rs": "797ab22891ead1611ff2734c78c651c2af2cb8bcb4dd00a376f7a23073c786ab",
     "crates/lpm-workspace/src/trust.rs": "4e8087db2f2be30a3a7edc1fc17d8a5a28f15b2fd842218b37d1318c0b158dd0",
     "rust-toolchain.toml": "c979a7d4d66b770a4d59d6d56e3c078aeab1993af658480bfd1f89f90220457d",
-    "scripts/export-env-engine.py": "bf326bad68772269edf819b01de12fc91c5c94b7474b60a0cda8c15af7bbd4fc",
+    "scripts/export-env-engine.py": "aa0877b26cf963aab39d3cf6ab1f111ff507f946d2d44979b115fe3271c46d46",
     "vendor/cap-primitives/COPYRIGHT": "a8799c2a07dabcb8d52481f885c5ab7000acb8a4d3cd9503fbcb97c84d350e65",
     "vendor/cap-primitives/Cargo.lock": "58ab0afa6355a4d3bbef9b2f07e941e6b3cc49ac5b6802df46d6e2c2c1e5dce1",
     "vendor/cap-primitives/Cargo.toml": "c8ef594e213cd93ae9bdfde6381a663ba345f6c2da08f6a0e8f08398a18a4dea",
