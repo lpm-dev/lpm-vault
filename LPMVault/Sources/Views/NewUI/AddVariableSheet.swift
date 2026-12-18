@@ -345,7 +345,7 @@ struct AddVariableSheet: View {
 			.vaultInputField(focused: isValueFocused, invalid: !valueProblems.isEmpty)
 			if !valueProblems.isEmpty {
 				Label {
-					Text(valueProblems.joined(separator: "; ") + " — you can still add it; the LPM CLI will flag it.")
+					Text(valueProblems.joined(separator: "; "))
 						.fixedSize(horizontal: false, vertical: true)
 				} icon: {
 					Image(systemName: "exclamationmark.triangle")
@@ -491,7 +491,7 @@ struct AddVariableSheet: View {
 				let envReasons: [String] = switch verdict {
 				case .allowed: []
 				case .blocked(let problems, let shadowed):
-					shadowed.map { "\($0) is managed Through LPM and cannot be overwritten." } + problems.map(\.message)
+					shadowed.map { "\($0) is managed Through LPM and cannot be overwritten." } + problems.map(\.inlineReason)
 				case .invalidSchema(let reason): [reason]
 				case .schemaChanged: ["lpm.json changed before saving."]
 				}

@@ -260,6 +260,45 @@ enum RustSchemaEngine {
 		let group: String?
 		let mode: String?
 		let personalOverride: Bool
+
+		/// Short, key-free phrasing for inline field diagnostics matching `VaultValueCheckPresentation`.
+		var inlineReason: String {
+			switch code {
+			case "env.required":
+				"Required"
+			case "env.empty":
+				"Empty values aren’t allowed"
+			case "env.unusable_value":
+				"Contains a character a process can’t receive"
+			case "env.invalid_format":
+				switch format {
+				case "url": "Not a valid URL"
+				case "port": "Not a valid port"
+				case "email": "Not a valid email address"
+				case "hostname": "Not a valid hostname"
+				case "ip": "Not a valid IP address"
+				case "boolean": "Not true or false"
+				case "integer": "Not a whole number"
+				case let other?: "Not a valid \(other)"
+				case nil: "Doesn’t match its format"
+				}
+			case "env.constraint":
+				switch constraint {
+				case "min": "Below the minimum"
+				case "max": "Above the maximum"
+				case "minLength": "Too short"
+				case "maxLength": "Too long"
+				case "protocols": "Uses a protocol the rule doesn’t allow"
+				default: "Outside the rule’s bounds"
+				}
+			case "env.pattern_mismatch":
+				"Doesn’t match the pattern"
+			case "env.invalid_enum":
+				"Not one of the allowed values"
+			default:
+				message
+			}
+		}
 	}
 
 	struct WritePreviewResult: Equatable, Sendable {

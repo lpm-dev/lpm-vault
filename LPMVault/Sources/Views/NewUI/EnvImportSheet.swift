@@ -395,7 +395,7 @@ struct EnvImportSheet: View {
 				review.validation()
 			}
 			guard !Task.isCancelled else { return }
-			if reviewsFirst || validation.isBlocked || !validation.shadowedBrokered.isEmpty || !validation.fallbackDroppedKeys.isEmpty {
+			if reviewsFirst || validation.isBlocked || !validation.shadowedBrokered.isEmpty {
 				return show(.reviewing(review))
 			}
 			if creating {

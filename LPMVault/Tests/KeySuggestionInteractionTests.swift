@@ -89,7 +89,7 @@ extension SheetInteractionTests {
 			#expect(try await host.text().contains("SMTP_USER"))
 		}
 
-		@Test("a declared key's value is checked as it is typed, a failing value can still be added, and only a length rule shows a counter")
+		@Test("a declared key's value is checked as it is typed, a failing value blocks adding, and only a length rule shows a counter")
 		func liveValueCheck() async throws {
 			let (store, folder) = try await makeStore(lpmJSON: #"{"envSchema":{"vars":{"DATABASE_URL":{"format":"url"},"API_TOKEN":{"secret":true,"minLength":12}}}}"#)
 			defer { store.lock(); try? FileManager.default.removeItem(atPath: folder) }
@@ -101,13 +101,15 @@ extension SheetInteractionTests {
 			try host.enterValue("not a url")
 			#expect(try await host.waitForText("Not a valid URL"))
 			var text = try await host.text()
-			#expect(text.contains("Add anyway"))
+			#expect(!text.contains("Add anyway"))
+			#expect(button("Add to .env", in: host.window)?.isEnabled == false)
 			#expect(!text.contains("chars"), "A key without a length rule shows no counter")
 
 			try host.enterValue("https://db.example.com")
 			#expect(try await host.waitForTextToDisappear("Not a valid URL"))
 			text = try await host.text()
 			#expect(text.contains("Add to .env"))
+			#expect(button("Add to .env", in: host.window)?.isEnabled == true)
 			#expect(!text.contains("Add anyway"))
 
 			let token = SheetTestHost(AddVariableSheet(store: store, projectId: "suggestions", environment: "default", initialKey: "API_TOKEN"), size: NSSize(width: 560, height: 560))
@@ -127,7 +129,14 @@ extension SheetInteractionTests {
 			defer { host.window.close() }
 
 			#expect(try await host.waitForText("Empty values aren’t allowed"))
-			#expect(try await host.text().contains("Add anyway"))
+			#expect(try await !host.text().contains("Add anyway"))
+			#expect(button("Add to .env", in: host.window)?.isEnabled == false)
+		}
+
+		private func button(_ label: String, in window: NSWindow) -> AccessibilityTree.Element? {
+			guard let content = window.contentView else { return nil }
+			content.layoutSubtreeIfNeeded()
+			return AccessibilityTree.visibleElements(in: window, of: content).first { $0.isInteractive && $0.says(label, as: .leading) }
 		}
 
 		@Test("changing lpm.json rechecks an unchanged value in the open sheet")
