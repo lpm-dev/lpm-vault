@@ -141,6 +141,7 @@ private struct VaultKeyEditor: View {
 	/// The environment whose value the generator is making, from its field's More menu.
 	@State private var generatingEnvironment: String?
 	@State private var personalOverrides: [String: PersonalOverrideKeyPresence] = [:]
+	@State private var brokerSuggestion: BrokerConversionSuggestion?
 	/// The environment whose value's More menu is showing.
 	@State private var moreMenuEnvironment: String?
 	/// Whether the menu of environments to delete the key from is showing.
@@ -198,6 +199,7 @@ private struct VaultKeyEditor: View {
 					valuesSection(draft, cards: cards, checks: checks)
 					VaultHairline()
 					storedOnThisMacSection(checks)
+					suggestedConversionSection()
 					VaultHairline()
 					rulesSection(checks)
 					descriptionSection(draft, descriptions: descriptions)
@@ -216,6 +218,17 @@ private struct VaultKeyEditor: View {
 		.task(id: checkInput) { await checkEdits(checkInput) }
 		.task(id: project.id) {
 			personalOverrides = await store.loadPersonalOverridePresence(for: project.id)
+		}
+		.task(id: "\(project.id):\(checkedKey):\(project.path)") {
+			let folder = project.path
+			let currentKey = checkedKey
+			let rule: ProjectEnvSchemaOverview.Rule? = {
+				guard case .loaded(let savedOverview, _)? = store.keyDescriptions[project.id]?.schema else { return nil }
+				return (currentPreview?.rules ?? savedOverview).rule(for: currentKey)
+			}()
+			brokerSuggestion = await Task.detached(priority: .utility) {
+				BrokerSuggestions.resolve(key: currentKey, inFolder: folder, schemaRule: rule)
+			}.value
 		}
 		.task(id: secrecyInput) {
 			let input = secrecyInput
@@ -1062,6 +1075,52 @@ private struct VaultKeyEditor: View {
 		case .hidden: VaultPalette.textSecondary
 		case .public: Color.green
 		case .missing: Color.orange
+		}
+	}
+
+	/// Displays a preset-ID-only Through LPM conversion suggestion clearly
+	/// distinct from an active Through LPM binding, without auto-applying.
+	@ViewBuilder
+	private func suggestedConversionSection() -> some View {
+		let activeEnv = singleEnvironment ?? store.selectedEnvironment
+		let hasActiveBinding = store.binding(for: checkedKey, in: activeEnv, projectId: project.id) != nil
+		if !hasActiveBinding, let suggestion = brokerSuggestion {
+			VStack(alignment: .leading, spacing: 6) {
+				HStack(spacing: 6) {
+					Text("SUGGESTED CONVERSION (\(suggestion.source.rawValue.uppercased()))")
+						.vaultSectionLabel()
+					Spacer(minLength: 4)
+					Text("Not active")
+						.font(.system(size: 10.5, weight: .semibold))
+						.foregroundStyle(VaultPalette.textTertiary)
+				}
+				Text("\(suggestion.displayName) built-in preset (\(suggestion.presetId))")
+					.font(.system(size: 12, weight: .medium))
+					.foregroundStyle(VaultPalette.textPrimary)
+				if !suggestion.catalogHosts.isEmpty {
+					Text("Catalog host: \(suggestion.catalogHosts.joined(separator: ", ")) · \(suggestion.placementsSummary)")
+						.font(.system(size: 11))
+						.foregroundStyle(VaultPalette.textSecondary)
+				}
+				if let reason = suggestion.reason {
+					Text(reason)
+						.font(.system(size: 11))
+						.foregroundStyle(VaultPalette.textSecondary)
+				}
+				Text("Requires secret hiding, refuses cloud-synced projects, removes the raw value, and scrubs local history and personal overrides.")
+					.font(.system(size: 10.5))
+					.foregroundStyle(VaultPalette.textTertiary)
+				if let onSendThroughLPM, project.value(for: checkedKey, in: activeEnv) != nil {
+					Button("Review conversion…") {
+						onSendThroughLPM(checkedKey, activeEnv)
+					}
+					.buttonStyle(.link)
+					.font(.system(size: 11.5, weight: .medium))
+				}
+			}
+			.padding(.horizontal, 16)
+			.padding(.vertical, 10)
+			VaultHairline()
 		}
 	}
 

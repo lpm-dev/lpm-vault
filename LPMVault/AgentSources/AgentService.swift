@@ -379,6 +379,9 @@ final class AgentService: @unchecked Sendable {
 		case "session_log":
 			let reply = handleSessionLog(root)
 			sendReply(to: message, on: peer, json: reply)
+		case "inspect_bindings":
+			let reply = handleInspectBindings(root)
+			sendReply(to: message, on: peer, json: reply)
 		default:
 			sendReply(to: message, on: peer, json: Self.makeErrorResponse(type: requestType, code: "helper_incompatible", message: "Unsupported broker request type: \(requestType)"))
 		}
@@ -1543,6 +1546,188 @@ final class AgentService: @unchecked Sendable {
 	}
 
 	// MARK: - Level-3 Sessions
+
+	/// Read-only metadata-only projection of `ProjectBindingsRecord` for one
+	/// environment. Never opens a credential session, never reads raw secret
+	/// credentials, computes canonical environment/class Agent-side, sanitizes
+	/// free-text fields, and returns only the allowlisted safe fields.
+	func handleInspectBindings(_ root: [String: Any]) -> [String: Any] {
+		guard let homeObj = root["home"] as? [String: Any],
+			let homeDigest = homeObj["homeDigest"] as? String,
+			homeDigest.count == 64,
+			let vaultId = root["vaultId"] as? String,
+			!vaultId.isEmpty,
+			let environment = root["environment"] as? String,
+			!environment.isEmpty
+		else {
+			return Self.makeErrorResponse(type: "inspect_bindings", code: "scope_denied", message: "Malformed InspectBindingsRequest.")
+		}
+		let filterKey = root["key"] as? String
+		let credentialScope = homeObj["credentialScope"] as? String
+		let sharedService = AgentKeychainGroup.sharedService(credentialScope: credentialScope)
+		let brokerService = AgentKeychainGroup.brokerService(credentialScope: credentialScope)
+		let projectMeta = loadProjectMetadata(brokerService: brokerService, sharedService: sharedService, vaultId: vaultId)
+		let envClass = AgentBlobProjector.classifyEnvironment(environment, sensitiveEnvironments: projectMeta.sensitiveEnvironments)
+		let rawBindings = (projectMeta.bindingsDocument?["bindings"] as? [[String: Any]]) ?? []
+		let recordGeneration = (projectMeta.bindingsDocument?["generation"] as? NSNumber)?.uint64Value ?? 0
+
+		var projected: [[String: Any]] = []
+		for binding in rawBindings {
+			guard let bindingEnv = binding["environment"] as? String,
+				bindingEnv == environment,
+				let key = binding["key"] as? String
+			else { continue }
+			if let filterKey, key != filterKey { continue }
+			projected.append(Self.projectBindingMetadata(binding, fallbackGeneration: recordGeneration))
+		}
+
+		return [
+			"type": "inspect_bindings",
+			"ok": true,
+			"environment": environment,
+			"environmentClass": envClass,
+			"bindings": projected,
+		]
+	}
+
+	private static func projectBindingMetadata(
+		_ binding: [String: Any],
+		fallbackGeneration: UInt64
+	) -> [String: Any] {
+		let bindingId = sanitizeFreeText((binding["bindingId"] as? String) ?? (binding["id"] as? String) ?? "")
+		let generation = (binding["generation"] as? NSNumber)?.uint64Value ?? fallbackGeneration
+		let environment = (binding["environment"] as? String) ?? ""
+		let key = (binding["key"] as? String) ?? ""
+		let label = sanitizeFreeText((binding["label"] as? String) ?? "")
+		let hiddenForm = sanitizeFreeText((binding["hiddenForm"] as? String) ?? "")
+		let placeholderShape = sanitizeFreeText((binding["placeholderShape"] as? String) ?? "")
+
+		let (stateName, heldReason): (String, String?) = {
+			if let stateStr = binding["state"] as? String {
+				return (sanitizeFreeText(stateStr), nil)
+			}
+			if let stateDict = binding["state"] as? [String: Any] {
+				if let held = stateDict["held"] as? [String: Any] {
+					let reason = (held["reason"] as? String).map(sanitizeFreeText)
+					return ("held", reason)
+				}
+				if let type = stateDict["type"] as? String {
+					let reason = (stateDict["reason"] as? String).map(sanitizeFreeText)
+					return (sanitizeFreeText(type), reason)
+				}
+			}
+			return ("active", nil)
+		}()
+
+		var kind = "unknown"
+		var presetId: String?
+		var hosts: [String] = []
+		var placementsSummary: [String] = []
+		var pathPolicySummary = "default"
+		var isAdminClass = false
+
+		if let spec = binding["spec"] as? [String: Any] {
+			if let http = (spec["http"] as? [String: Any]) ?? ((spec["kind"] as? String) == "http" ? spec : nil) {
+				kind = "http"
+				presetId = (http["presetId"] as? String).map(sanitizeFreeText)
+				hosts = ((http["hosts"] as? [String]) ?? []).map(sanitizeFreeText)
+				isAdminClass = (http["isAdminClass"] as? Bool) ?? false
+				if let placements = http["placements"] as? [[String: Any]] {
+					placementsSummary = placements.map(Self.summarizePlacement)
+				}
+				if let policy = http["pathPolicy"] as? [String: Any] {
+					pathPolicySummary = Self.summarizePathPolicy(policy)
+				}
+			} else if let pg = (spec["postgresql"] as? [String: Any]) ?? ((spec["kind"] as? String) == "postgresql" ? spec : nil) {
+				kind = "postgresql"
+				presetId = "postgresql"
+				if let host = pg["host"] as? String {
+					hosts = [sanitizeFreeText(host)]
+				}
+				placementsSummary = ["PostgreSQL wire protocol"]
+				pathPolicySummary = "PostgreSQL proxy"
+			}
+		}
+
+		var out: [String: Any] = [
+			"bindingId": bindingId,
+			"generation": generation,
+			"environment": environment,
+			"key": key,
+			"kind": kind,
+			"label": label,
+			"hiddenForm": hiddenForm,
+			"placeholderShape": placeholderShape,
+			"state": stateName,
+			"hosts": hosts,
+			"placementsSummary": placementsSummary,
+			"pathPolicySummary": pathPolicySummary,
+			"isAdminClass": isAdminClass,
+		]
+		if let presetId, !presetId.isEmpty { out["presetId"] = presetId }
+		if let heldReason, !heldReason.isEmpty { out["heldReason"] = heldReason }
+		return out
+	}
+
+	private static func summarizePlacement(_ placement: [String: Any]) -> String {
+		if let kind = placement["kind"] as? String {
+			switch kind {
+			case "authorization_bearer": return "Authorization: Bearer"
+			case "basic_username": return "HTTP Basic (username)"
+			case "basic_password": return "HTTP Basic (password)"
+			case "header":
+				let name = sanitizeFreeText((placement["name"] as? String) ?? "")
+				return name.isEmpty ? "Header" : "Header: \(name)"
+			case "query_param":
+				let name = sanitizeFreeText((placement["name"] as? String) ?? "")
+				return name.isEmpty ? "Query parameter" : "Query: \(name)"
+			default:
+				return sanitizeFreeText(kind)
+			}
+		}
+		if placement["authorizationBearer"] != nil { return "Authorization: Bearer" }
+		if placement["basicUsername"] != nil { return "HTTP Basic (username)" }
+		if placement["basicPassword"] != nil { return "HTTP Basic (password)" }
+		if let header = placement["header"] as? [String: Any], let name = header["name"] as? String {
+			return "Header: \(sanitizeFreeText(name))"
+		}
+		if let query = placement["queryParam"] as? [String: Any], let name = query["name"] as? String {
+			return "Query: \(sanitizeFreeText(name))"
+		}
+		return "Custom placement"
+	}
+
+	private static func summarizePathPolicy(_ policy: [String: Any]) -> String {
+		if let allowed = (policy["allowed"] as? [[String: Any]]) ?? ((policy["allowList"] as? [String: Any])?["allowed"] as? [[String: Any]]) {
+			let rules = allowed.map { rule -> String in
+				let methods = ((rule["methods"] as? [String]) ?? []).map(sanitizeFreeText)
+				let prefix = sanitizeFreeText((rule["pathPrefix"] as? String) ?? "/")
+				if methods.isEmpty { return prefix }
+				return "\(methods.joined(separator: ",")) \(prefix)"
+			}
+			return rules.isEmpty ? "allow (empty)" : "allow " + rules.joined(separator: "; ")
+		}
+		if let denied = (policy["denied"] as? [[String: Any]]) ?? ((policy["denyList"] as? [String: Any])?["denied"] as? [[String: Any]]) {
+			if denied.isEmpty { return "preset default (no extra denied paths)" }
+			let prefixes = denied.compactMap { ($0["pathPrefix"] as? String).map(sanitizeFreeText) }
+			return "deny " + prefixes.joined(separator: "; ")
+		}
+		return "preset default"
+	}
+
+	private static func sanitizeFreeText(_ text: String) -> String {
+		String(text.unicodeScalars.filter { scalar in
+			let v = scalar.value
+			if v < 0x20 || v == 0x7F || (v >= 0x80 && v <= 0x9F) { return false }
+			if v == 0x00AD || v == 0x061C || (v >= 0x200B && v <= 0x200F)
+				|| (v >= 0x2028 && v <= 0x202E) || (v >= 0x2060 && v <= 0x2069)
+				|| v == 0xFEFF || (v >= 0xE0000 && v <= 0xE007F)
+			{
+				return false
+			}
+			return true
+		})
+	}
 
 	private func handleOpenSession(
 		_ root: [String: Any],
@@ -3327,6 +3512,8 @@ final class AgentService: @unchecked Sendable {
 			dict["cancelledConnections"] = 0
 		case "session_log":
 			dict["entries"] = []
+		case "inspect_bindings":
+			dict["bindings"] = []
 		default:
 			break
 		}

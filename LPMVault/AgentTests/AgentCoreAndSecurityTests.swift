@@ -1691,4 +1691,146 @@ struct AgentCoreAndSecurityTests {
 			return
 		}
 	}
+
+	@Test("inspect_bindings returns sanitized allowlisted metadata, classifies environment Agent-side, and omits unread policy fields")
+	func inspectBindingsReturnsAllowlistedSanitizedMetadataWithoutOpeningSession() throws {
+		final class InspectFakeKeychain: AgentKeychainAccessing, @unchecked Sendable {
+			private var items: [String: Data] = [:]
+			func put(group: String, service: String, account: String, data: Data) {
+				items["\(group)|\(service)|\(account)"] = data
+			}
+			func readItem(
+				group: String,
+				service: String,
+				account: String,
+				authContext: LAContext?,
+				nonInteractive: Bool
+			) throws(AgentKeychainError) -> (data: AgentSecretBytes, access: AgentKeychainAccessClass, mdat: String)? {
+				guard let data = items["\(group)|\(service)|\(account)"] else { return nil }
+				return (AgentSecretBytes(copying: data), .automatic, "2026-12-18T00:00:00.000Z")
+			}
+			func readAttributes(
+				group: String,
+				service: String,
+				account: String,
+				authContext: LAContext?
+			) throws(AgentKeychainError) -> AgentKeychainAttributes? {
+				guard items["\(group)|\(service)|\(account)"] != nil else { return nil }
+				return AgentKeychainAttributes(access: .automatic, mdatFingerprint: "2026-12-18T00:00:00.000Z")
+			}
+			func listAccounts(
+				group: String,
+				service: String,
+				matchingAccounts: Set<String>?,
+				authContext: LAContext?
+			) throws(AgentKeychainError) -> [(String, AgentKeychainAccessClass)] { [] }
+			func writeItem(
+				group: String,
+				service: String,
+				account: String,
+				secret: AgentSecretBytes,
+				accessIntent: AgentWriteAccessIntent,
+				authContext: LAContext?,
+				addOnly: Bool,
+				updateOnly: Bool,
+				defaultRequireApproval: Bool
+			) throws(AgentKeychainError) -> Bool { false }
+			func deleteItem(
+				group: String,
+				service: String,
+				account: String,
+				authContext: LAContext?
+			) throws(AgentKeychainError) -> Bool { false }
+		}
+
+		let fakeKeychain = InspectFakeKeychain()
+		let service = try AgentService(agentVersion: "1.3.1", keychain: fakeKeychain)
+		let homeDigest = String(repeating: "a", count: 64)
+		let vaultId = "proj_cf_inspect_1"
+		let brokerService = AgentKeychainGroup.brokerService(credentialScope: nil)
+		let bindingsAccount = AgentKeychainGroup.bindingsAccount(vaultId: vaultId)
+
+		let bindingsDoc: [String: Any] = [
+			"version": 1,
+			"vaultId": vaultId,
+			"generation": 4,
+			"bindings": [
+				[
+					"bindingId": "bind_cf_1",
+					"generation": 4,
+					"environment": "live",
+					"key": "CLOUDFLARE_API_TOKEN",
+					"label": "api.cloudflare.com\u{202E}spoof",
+					"hiddenForm": "lpm_cf_••••",
+					"placeholderShape": "alnum40",
+					"state": "active",
+					"spec": [
+						"http": [
+							"presetId": "cloudflare",
+							"hosts": ["api.cloudflare.com"],
+							"placements": [["authorizationBearer": [:]]],
+							"pathPolicy": [
+								"allowList": [
+									"allowed": [
+										["methods": ["GET"], "pathPrefix": "/client/v4/zones/zone_demo_01/dns_records"]
+									]
+								]
+							],
+							"isAdminClass": false,
+						]
+					],
+					// Unread policy fields that MUST be omitted from the projection.
+					"policy": [
+						"scripts": ["deploy"],
+						"tools": ["curl"],
+						"exec": true,
+						"allowTunnel": false,
+						"revokeOnScreenLock": true,
+					],
+				],
+				[
+					"bindingId": "bind_dev_1",
+					"generation": 4,
+					"environment": "development",
+					"key": "DEV_TOKEN",
+					"label": "api.stripe.com",
+					"hiddenForm": "sk_test_••••",
+					"placeholderShape": "alnum32",
+					"state": "active",
+					"spec": [
+						"http": [
+							"presetId": "stripe",
+							"hosts": ["api.stripe.com"],
+							"placements": [["authorizationBearer": [:]]],
+							"pathPolicy": ["denyList": ["denied": []]],
+							"isAdminClass": false,
+						]
+					],
+				],
+			],
+		]
+		let encoded = try JSONSerialization.data(withJSONObject: bindingsDoc)
+		fakeKeychain.put(group: AgentKeychainGroup.broker, service: brokerService, account: bindingsAccount, data: encoded)
+
+		let resp = service.handleInspectBindings([
+			"type": "inspect_bindings",
+			"home": ["homeDigest": homeDigest],
+			"vaultId": vaultId,
+			"environment": "live",
+		])
+		#expect(resp["ok"] as? Bool == true)
+		#expect(resp["environment"] as? String == "live")
+		#expect(resp["environmentClass"] as? String == "production")
+		let bindings = try #require(resp["bindings"] as? [[String: Any]])
+		#expect(bindings.count == 1)
+		let cf = try #require(bindings.first)
+		#expect(cf["bindingId"] as? String == "bind_cf_1")
+		#expect(cf["presetId"] as? String == "cloudflare")
+		#expect(cf["label"] as? String == "api.cloudflare.comspoof")
+		#expect((cf["hosts"] as? [String]) == ["api.cloudflare.com"])
+		#expect((cf["pathPolicySummary"] as? String) == "allow GET /client/v4/zones/zone_demo_01/dns_records")
+		#expect(cf["policy"] == nil)
+		#expect(cf["scripts"] == nil)
+		#expect(cf["allowTunnel"] == nil)
+	}
 }

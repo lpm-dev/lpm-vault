@@ -53,6 +53,29 @@ struct BrokerConversionSheet: View {
 	@State private var headerName: String = "x-api-key"
 	@State private var basicUsername: String = ""
 	@State private var queryParam: String = "apikey"
+	enum HttpMethodScope: String, CaseIterable, Identifiable, Equatable {
+		case allMethods = "All methods"
+		case getOnly = "GET only (read-only)"
+		case getAndHead = "GET & HEAD"
+
+		var id: String { rawValue }
+
+		var methods: [String] {
+			switch self {
+			case .allMethods: []
+			case .getOnly: ["GET"]
+			case .getAndHead: ["GET", "HEAD"]
+			}
+		}
+
+		static func from(methods: [String]) -> HttpMethodScope {
+			let normalized = Set(methods.map { $0.uppercased() })
+			if normalized == ["GET"] { return .getOnly }
+			if normalized == ["GET", "HEAD"] { return .getAndHead }
+			return .allMethods
+		}
+	}
+
 	struct FormBaseline: Equatable {
 		var trustPreset: String = "system"
 		var customCaPem: String = ""
@@ -61,11 +84,13 @@ struct BrokerConversionSheet: View {
 		var basicUsername: String = ""
 		var queryParam: String = "apikey"
 		var pathPrefix: String = ""
+		var httpMethodScope: HttpMethodScope = .allMethods
 	}
 
 	nonisolated static let defaultCustomPlaceholderPrefix = "lpm_"
 
 	@State private var pathPrefix: String = ""
+	@State private var httpMethodScope: HttpMethodScope = .allMethods
 	@State private var formBaseline = FormBaseline()
 	@State private var customPlaceholderPrefix: String = BrokerConversionSheet.defaultCustomPlaceholderPrefix
 	@State private var previousAppliedPresetId: String?
@@ -136,7 +161,7 @@ struct BrokerConversionSheet: View {
 	}
 
 	private var pathPolicyEdited: Bool {
-		pathPrefix != formBaseline.pathPrefix
+		pathPrefix != formBaseline.pathPrefix || httpMethodScope != formBaseline.httpMethodScope
 	}
 
 	static func isUnsupportedPreset(
@@ -553,6 +578,22 @@ struct BrokerConversionSheet: View {
 				.padding(.horizontal, 10)
 				.frame(height: 30)
 				.vaultInputBox()
+
+				if !pathPrefix.trimmingCharacters(in: .whitespaces).isEmpty {
+					HStack {
+						Text("Allowed HTTP methods")
+							.font(.system(size: 11.5))
+							.foregroundStyle(VaultPalette.textSecondary)
+						Spacer()
+						Picker("", selection: $httpMethodScope) {
+							ForEach(HttpMethodScope.allCases) { scope in
+								Text(scope.rawValue).tag(scope)
+							}
+						}
+						.labelsHidden()
+						.frame(width: 190)
+					}
+				}
 			}
 		}
 	}
@@ -698,7 +739,8 @@ struct BrokerConversionSheet: View {
 			headerName: headerName,
 			basicUsername: basicUsername,
 			queryParam: queryParam,
-			pathPrefix: pathPrefix
+			pathPrefix: pathPrefix,
+			httpMethodScope: httpMethodScope
 		)
 	}
 
@@ -751,6 +793,9 @@ struct BrokerConversionSheet: View {
 				}
 				if case .allowList(let rules) = http.pathPolicy, let firstRule = rules.first {
 					pathPrefix = firstRule.pathPrefix
+					httpMethodScope = HttpMethodScope.from(methods: firstRule.methods)
+				} else {
+					httpMethodScope = .allMethods
 				}
 				if case .prefixed(let prefix, _, _) = http.placeholder {
 					customPlaceholderPrefix = prefix
@@ -1051,7 +1096,7 @@ struct BrokerConversionSheet: View {
 		}
 		let trimmed = pathPrefix.trimmingCharacters(in: .whitespaces)
 		if !trimmed.isEmpty {
-			return .allowList(allowed: [.init(pathPrefix: trimmed)])
+			return .allowList(allowed: [.init(methods: httpMethodScope.methods, pathPrefix: trimmed)])
 		}
 		if let preset = activePreset {
 			return preset.defaultPathPolicy
