@@ -1828,7 +1828,12 @@ struct AgentCoreAndSecurityTests {
 					"spec": [
 						"kind": "postgresql",
 						"host": "db.internal",
-						"discreteKeys": ["password": "PGPASSWORD"],
+						"discreteKeys": [
+							"hostKey": "PGHOST",
+							"portKey": "PGPORT",
+							"userKey": "PGUSER",
+							"databaseKey": "PGDATABASE",
+						],
 					],
 				],
 				[
@@ -1891,15 +1896,55 @@ struct AgentCoreAndSecurityTests {
 		let disabled = try #require(bindings.first { ($0["key"] as? String) == "DISABLED_PG" })
 		#expect(disabled["state"] as? String == "disabled")
 
-		// Filtering by PostgreSQL discrete key matches the parent binding.
-		let pgResp = service.handleInspectBindings([
+		// Filtering by each real PostgreSQL discrete key matches the parent binding.
+		for companionKey in ["PGHOST", "PGPORT", "PGUSER", "PGDATABASE"] {
+			let pgResp = service.handleInspectBindings([
+				"type": "inspect_bindings",
+				"home": ["homeDigest": homeDigest],
+				"vaultId": vaultId,
+				"environment": "live",
+				"key": companionKey,
+			])
+			#expect((pgResp["bindings"] as? [[String: Any]])?.count == 1, "Expected match for \(companionKey)")
+		}
+
+		// Uppercase and leading-underscore environment names (e.g. QA, _preview) are valid per Rust contract.
+		for validEnv in ["QA", "_preview"] {
+			let envResp = service.handleInspectBindings([
+				"type": "inspect_bindings",
+				"home": ["homeDigest": homeDigest],
+				"vaultId": vaultId,
+				"environment": validEnv,
+			])
+			#expect(envResp["ok"] as? Bool == true, "Expected \(validEnv) to be accepted")
+		}
+
+		// Reserved `__` prefix and `.` vault/env names are rejected.
+		let reservedVault = service.handleInspectBindings([
+			"type": "inspect_bindings",
+			"home": ["homeDigest": homeDigest],
+			"vaultId": "__reserved",
+			"environment": "live",
+		])
+		#expect(reservedVault["ok"] as? Bool == false)
+
+		// Malformed stored bindings record (wrong vaultId or non-array bindings) fails closed with a valid wire error code.
+		let badVaultDoc = try JSONSerialization.data(withJSONObject: [
+			"version": 1,
+			"vaultId": "different-vault",
+			"generation": 1,
+			"bindings": [],
+		])
+		fakeKeychain.put(group: AgentKeychainGroup.broker, service: brokerService, account: bindingsAccount, data: badVaultDoc)
+		let badRecordResp = service.handleInspectBindings([
 			"type": "inspect_bindings",
 			"home": ["homeDigest": homeDigest],
 			"vaultId": vaultId,
 			"environment": "live",
-			"key": "PGPASSWORD",
 		])
-		#expect((pgResp["bindings"] as? [[String: Any]])?.count == 1)
+		#expect(badRecordResp["ok"] as? Bool == false)
+		#expect((badRecordResp["error"] as? [String: Any])?["code"] as? String == "session_refused")
+		fakeKeychain.put(group: AgentKeychainGroup.broker, service: brokerService, account: bindingsAccount, data: encoded)
 
 		// Malformed requests (non-hex digest, mismatched credentialScope, non-string key, bad env) are rejected.
 		let badDigest = service.handleInspectBindings([

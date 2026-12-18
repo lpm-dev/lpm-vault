@@ -282,7 +282,6 @@ final class AgentService: @unchecked Sendable {
 		"session_status",
 		"cancel_session_queries",
 		"session_log",
-		"inspect_bindings",
 		"notice",
 	]
 
@@ -1559,9 +1558,10 @@ final class AgentService: @unchecked Sendable {
 		"homeDigest",
 		"credentialScope",
 	]
-	private static let maxInspectBindingsReturned = 128
+	private static let maxInspectBindingsReturned = 256
 	private static let maxInspectHostsPerBinding = 64
 	private static let maxInspectPlacementsPerBinding = 32
+	private static let maxInspectPathRulesPerBinding = 64
 	private static let maxInspectFieldLength = 512
 	private static let maxInspectReplyBytes = 256 * 1024
 
@@ -1570,22 +1570,31 @@ final class AgentService: @unchecked Sendable {
 	}
 
 	private static func isValidInspectVaultId(_ value: String) -> Bool {
-		guard !value.isEmpty, value.count <= 128, !value.contains("..") else { return false }
-		return value.utf8.allSatisfy { b in
-			(b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57)
-				|| b == 45 || b == 95 || b == 46
+		guard !value.isEmpty,
+			value.count <= 128,
+			value != ".",
+			value != "..",
+			!value.hasPrefix("__"),
+			!value.contains("..")
+		else { return false }
+		return value.unicodeScalars.allSatisfy { scalar in
+			let v = scalar.value
+			guard v >= 0x20, v != 0x7F, !(v >= 0x80 && v <= 0x9F) else { return false }
+			return scalar != "/" && scalar != "\\" && scalar != ":"
 		}
 	}
 
 	private static func isValidInspectEnvironmentName(_ value: String) -> Bool {
-		guard !value.isEmpty, value.count <= 64, !value.contains("..") else { return false }
-		guard let first = value.utf8.first,
-			(first >= 97 && first <= 122) || (first >= 48 && first <= 57)
-		else {
-			return false
-		}
+		guard !value.isEmpty,
+			value.count <= 64,
+			value != ".",
+			value != "..",
+			!value.hasPrefix("__"),
+			!value.contains("..")
+		else { return false }
 		return value.utf8.allSatisfy { b in
-			(b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 45 || b == 95 || b == 46
+			(b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57)
+				|| b == 45 || b == 95 || b == 46
 		}
 	}
 
@@ -1648,13 +1657,16 @@ final class AgentService: @unchecked Sendable {
 		let brokerService = AgentKeychainGroup.brokerService(credentialScope: credentialScope)
 		let cacheKey = Self.projectCacheKey(sharedService: sharedService, vaultId: vaultId)
 		let projectMeta: ProjectMetadata
-		if let cached = stateLock.withLock({ cachedProjects[cacheKey]?.metadata }) {
-			projectMeta = cached
-		} else {
-			switch loadProjectMetadataForInspect(brokerService: brokerService, sharedService: sharedService, vaultId: vaultId) {
-			case .success(let loaded):
-				projectMeta = loaded
-			case .failure(let loadErr):
+		switch loadProjectMetadataForInspect(brokerService: brokerService, sharedService: sharedService, vaultId: vaultId) {
+		case .success(let loaded):
+			projectMeta = loaded
+		case .failure(let loadErr):
+			if loadErr.code == "mac_locked",
+				let cached = stateLock.withLock({ cachedProjects[cacheKey]?.metadata }),
+				cached.bindingsDocument != nil
+			{
+				projectMeta = cached
+			} else {
 				return Self.makeErrorResponse(
 					type: "inspect_bindings",
 					code: loadErr.code,
@@ -1692,7 +1704,7 @@ final class AgentService: @unchecked Sendable {
 		{
 			return Self.makeErrorResponse(
 				type: "inspect_bindings",
-				code: "storage_error",
+				code: "session_refused",
 				message: "Binding metadata response exceeds wire size limit."
 			)
 		}
@@ -1709,7 +1721,7 @@ final class AgentService: @unchecked Sendable {
 			let pg = (spec["postgresql"] as? [String: Any])
 				?? ((spec["kind"] as? String) == "postgresql" ? spec : nil)
 			if let discrete = pg?["discreteKeys"] as? [String: Any] {
-				for field in ["host", "port", "database", "user", "password"] {
+				for field in ["hostKey", "portKey", "userKey", "databaseKey"] {
 					if let discreteKey = discrete[field] as? String, discreteKey == filterKey {
 						return true
 					}
@@ -1788,45 +1800,22 @@ final class AgentService: @unchecked Sendable {
 	}
 
 	private static func decodeBindingState(_ raw: Any?) -> (String, String?) {
-		if let stateDict = raw as? [String: Any] {
-			if let status = stateDict["status"] as? String {
-				switch status {
-				case "active":
-					return ("active", nil)
-				case "disabled":
-					return ("disabled", nil)
-				case "held":
-					let reason = (stateDict["reason"] as? String).map { clampText(sanitizeFreeText($0)) }
-					return ("held", reason)
-				default:
-					return ("unknown", nil)
-				}
-			}
-			if let held = stateDict["held"] as? [String: Any] {
-				let reason = (held["reason"] as? String).map { clampText(sanitizeFreeText($0)) }
-				return ("held", reason)
-			}
-			if let type = stateDict["type"] as? String {
-				switch type {
-				case "active": return ("active", nil)
-				case "disabled": return ("disabled", nil)
-				case "held":
-					let reason = (stateDict["reason"] as? String).map { clampText(sanitizeFreeText($0)) }
-					return ("held", reason)
-				default: return ("unknown", nil)
-				}
-			}
+		guard let stateDict = raw as? [String: Any],
+			let status = stateDict["status"] as? String
+		else {
 			return ("unknown", nil)
 		}
-		if let stateStr = raw as? String {
-			switch stateStr {
-			case "active", "disabled", "held":
-				return (stateStr, nil)
-			default:
-				return ("unknown", nil)
-			}
+		switch status {
+		case "active":
+			return ("active", nil)
+		case "disabled":
+			return ("disabled", nil)
+		case "held":
+			let reason = (stateDict["reason"] as? String).map { clampText(sanitizeFreeText($0)) }
+			return ("held", reason)
+		default:
+			return ("unknown", nil)
 		}
-		return ("unknown", nil)
 	}
 
 	private static func summarizePlacement(_ placement: [String: Any]) -> String {
@@ -1884,23 +1873,30 @@ final class AgentService: @unchecked Sendable {
 			let allowed = (policy["allowed"] as? [[String: Any]])
 				?? ((policy["allowList"] as? [String: Any])?["allowed"] as? [[String: Any]])
 				?? []
-			let rules = allowed.prefix(32).map(Self.formatPathRule)
-			return rules.isEmpty ? "allow (empty)" : "allow " + rules.joined(separator: "; ")
+			let shown = allowed.prefix(Self.maxInspectPathRulesPerBinding).map(Self.formatPathRule)
+			guard !shown.isEmpty else { return "allow (empty)" }
+			let extra = allowed.count - shown.count
+			let suffix = extra > 0 ? " (+\(extra) more)" : ""
+			return "allow " + shown.joined(separator: "; ") + suffix
 		}
 		if mode == "deny-list" || mode == "denyList" || (mode == nil && (policy["denied"] != nil || policy["denyList"] != nil)) {
 			let denied = (policy["denied"] as? [[String: Any]])
 				?? ((policy["denyList"] as? [String: Any])?["denied"] as? [[String: Any]])
 				?? []
 			if denied.isEmpty { return "preset default (no extra denied paths)" }
-			let rules = denied.prefix(32).map(Self.formatPathRule)
-			return "deny " + rules.joined(separator: "; ")
+			let shown = denied.prefix(Self.maxInspectPathRulesPerBinding).map(Self.formatPathRule)
+			let extra = denied.count - shown.count
+			let suffix = extra > 0 ? " (+\(extra) more)" : ""
+			return "deny " + shown.joined(separator: "; ") + suffix
 		}
 		return "unknown policy"
 	}
 
 	private static func clampText(_ text: String) -> String {
 		guard text.count > Self.maxInspectFieldLength else { return text }
-		return String(text.prefix(Self.maxInspectFieldLength))
+		let suffix = "… (truncated)"
+		let keep = max(0, Self.maxInspectFieldLength - suffix.count)
+		return String(text.prefix(keep)) + suffix
 	}
 
 	private static func sanitizeFreeText(_ text: String) -> String {
@@ -2993,7 +2989,7 @@ final class AgentService: @unchecked Sendable {
 				))
 			} catch {
 				return .failure(InspectMetadataLoadError(
-					code: "storage_error",
+					code: "session_refused",
 					message: "Could not read project metadata from Keychain."
 				))
 			}
@@ -3029,8 +3025,14 @@ final class AgentService: @unchecked Sendable {
 		if let protData {
 			guard let obj = (try? JSONSerialization.jsonObject(with: protData)) as? [String: Any] else {
 				return .failure(InspectMetadataLoadError(
-					code: "storage_error",
+					code: "session_refused",
 					message: "Stored protection metadata is unreadable."
+				))
+			}
+			if let recordVaultId = obj["vaultId"] as? String, recordVaultId != vaultId {
+				return .failure(InspectMetadataLoadError(
+					code: "session_refused",
+					message: "Stored protection metadata belongs to a different project."
 				))
 			}
 			isProtected = true
@@ -3059,9 +3061,14 @@ final class AgentService: @unchecked Sendable {
 		var bindingsGen: UInt64 = 0
 		var projectLabel = vaultId
 		if let bindingsData {
-			guard let parsed = (try? JSONSerialization.jsonObject(with: bindingsData)) as? [String: Any] else {
+			guard let parsed = (try? JSONSerialization.jsonObject(with: bindingsData)) as? [String: Any],
+				let recordVaultId = parsed["vaultId"] as? String,
+				recordVaultId == vaultId,
+				Self.jsonUInt64(parsed["version"]) == 1,
+				parsed["bindings"] is [[String: Any]]
+			else {
 				return .failure(InspectMetadataLoadError(
-					code: "storage_error",
+					code: "session_refused",
 					message: "Stored broker bindings metadata is unreadable."
 				))
 			}

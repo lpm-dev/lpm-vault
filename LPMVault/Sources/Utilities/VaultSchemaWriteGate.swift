@@ -180,6 +180,20 @@ enum VaultSchemaWriteGate {
 		return result
 	}
 
+	/// Runs a blocking evaluation off the main actor while propagating
+	/// cooperative cancellation from the caller's structured task.
+	static func runCancellableDetached<T: Sendable>(
+		priority: TaskPriority = .userInitiated,
+		_ operation: @escaping @Sendable () -> T
+	) async -> T {
+		let detached = Task.detached(priority: priority, operation: operation)
+		return await withTaskCancellationHandler {
+			await detached.value
+		} onCancel: {
+			detached.cancel()
+		}
+	}
+
 	/// Builds per-environment `WriteEdit` diffs between `before` and `after`.
 	static func editsDiff(
 		before: [String: [String: String]],

@@ -290,51 +290,97 @@ enum RustSchemaEngine {
 		guard EnvEngineABI.matches, !schema.isEmpty else { return nil }
 		// Only serialize `environment` and `"default"` (when present); lpm_env_preview_write
 		// never reads other environments, so avoid copying unrelated secrets across FFI.
-		var envMembers: [LPMConfigJSON.Member] = []
 		var relevantEnvs = [environment]
 		if environment != "default" {
 			relevantEnvs.append("default")
 		}
-		for envName in relevantEnvs.sorted() {
-			guard let values = environments[envName] else { continue }
-			let pairs = values.sorted(by: { $0.key < $1.key }).map { LPMConfigJSON.Member(key: $0.key, value: .string($0.value)) }
-			envMembers.append(.init(key: envName, value: .object(pairs)))
-		}
-		let editValues: [LPMConfigJSON] = edits.map { edit in
-			if let value = edit.value {
-				return .object([
-					.init(key: "key", value: .string(edit.key)),
-					.init(key: "op", value: .string("set")),
-					.init(key: "value", value: .string(value)),
-				])
-			} else {
-				return .object([
-					.init(key: "key", value: .string(edit.key)),
-					.init(key: "op", value: .string("remove")),
-				])
-			}
-		}
-		let envBrokered = (brokeredKeys[environment] ?? []).sorted().map(LPMConfigJSON.string)
-		let defaultBrokered = (brokeredKeys["default"] ?? []).sorted().map(LPMConfigJSON.string)
-		var requestMembers: [LPMConfigJSON.Member] = [
-			.init(key: "environment", value: .string(environment)),
-			.init(key: "environments", value: .object(envMembers)),
-			.init(key: "edits", value: .array(editValues)),
-			.init(key: "brokeredKeys", value: .array(envBrokered)),
-			.init(key: "defaultBrokeredKeys", value: .array(defaultBrokered)),
-			.init(key: "stage", value: .string(stage)),
-		]
-		if let service {
-			requestMembers.append(.init(key: "service", value: .string(service)))
-		}
-		guard var requestData = try? LPMConfigJSON.object(requestMembers).compactData(maximumBytes: inputLimit) else {
-			return nil
-		}
+		var requestData = Data()
 		defer {
 			if !requestData.isEmpty {
 				requestData.resetBytes(in: 0..<requestData.count)
 			}
 		}
+		func appendBytes(_ s: StaticString) {
+			s.withUTF8Buffer { requestData.append($0) }
+		}
+		func appendJSONString(_ value: String) {
+			requestData.append(0x22)
+			for byte in value.utf8 {
+				switch byte {
+				case 0x22: requestData.append(contentsOf: [0x5C, 0x22])
+				case 0x5C: requestData.append(contentsOf: [0x5C, 0x5C])
+				case 0x08: requestData.append(contentsOf: [0x5C, 0x62])
+				case 0x0C: requestData.append(contentsOf: [0x5C, 0x66])
+				case 0x0A: requestData.append(contentsOf: [0x5C, 0x6E])
+				case 0x0D: requestData.append(contentsOf: [0x5C, 0x72])
+				case 0x09: requestData.append(contentsOf: [0x5C, 0x74])
+				case 0x00...0x1F:
+					let hex: [UInt8] = [48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 97, 98, 99, 100, 101, 102]
+					requestData.append(contentsOf: [0x5C, 0x75, 0x30, 0x30, hex[Int(byte >> 4)], hex[Int(byte & 0x0F)]])
+				default:
+					requestData.append(byte)
+				}
+			}
+			requestData.append(0x22)
+		}
+
+		// Encode directly into a single wipeable UTF-8 buffer without building
+		// an intermediate unwiped String copy of project secrets.
+		appendBytes("{\"environment\":")
+		appendJSONString(environment)
+		appendBytes(",\"environments\":{")
+		var firstEnv = true
+		for envName in relevantEnvs.sorted() {
+			guard let values = environments[envName] else { continue }
+			if !firstEnv { requestData.append(0x2C) }
+			firstEnv = false
+			appendJSONString(envName)
+			appendBytes(":{")
+			var firstPair = true
+			for (k, v) in values.sorted(by: { $0.key < $1.key }) {
+				if !firstPair { requestData.append(0x2C) }
+				firstPair = false
+				appendJSONString(k)
+				requestData.append(0x3A)
+				appendJSONString(v)
+				if requestData.count > inputLimit { return nil }
+			}
+			requestData.append(0x7D)
+		}
+		appendBytes("},\"edits\":[")
+		var firstEdit = true
+		for edit in edits {
+			if !firstEdit { requestData.append(0x2C) }
+			firstEdit = false
+			appendBytes("{\"key\":")
+			appendJSONString(edit.key)
+			if let value = edit.value {
+				appendBytes(",\"op\":\"set\",\"value\":")
+				appendJSONString(value)
+			} else {
+				appendBytes(",\"op\":\"remove\"")
+			}
+			requestData.append(0x7D)
+			if requestData.count > inputLimit { return nil }
+		}
+		appendBytes("],\"brokeredKeys\":[")
+		for (idx, k) in (brokeredKeys[environment] ?? []).sorted().enumerated() {
+			if idx > 0 { requestData.append(0x2C) }
+			appendJSONString(k)
+		}
+		appendBytes("],\"defaultBrokeredKeys\":[")
+		for (idx, k) in (brokeredKeys["default"] ?? []).sorted().enumerated() {
+			if idx > 0 { requestData.append(0x2C) }
+			appendJSONString(k)
+		}
+		appendBytes("],\"stage\":")
+		appendJSONString(stage)
+		if let service {
+			appendBytes(",\"service\":")
+			appendJSONString(service)
+		}
+		requestData.append(0x7D)
+		guard requestData.count <= inputLimit else { return nil }
 		let owned = schema.withUnsafeBytes { schemaBytes in
 			requestData.withUnsafeBytes { requestBytes in
 				OwnedResult(lpm_env_preview_write(

@@ -43,6 +43,7 @@ struct EnvFileImportReviewSheet: View {
 	@State private var replacingKeys: Set<String> = []
 	@State private var skippingKeys: Set<String> = []
 	@State private var cachedValidation: EnvFileImportReview.ValidationSummary
+	@State private var validatedInput: ValidationInput?
 	@State private var task: Task<Void, Never>?
 	@State private var failure: String?
 	@State private var completion: Completion?
@@ -52,7 +53,9 @@ struct EnvFileImportReviewSheet: View {
 		_store = Bindable(wrappedValue: store)
 		_review = State(initialValue: review)
 		importedWithoutReview = receipt != nil
-		_cachedValidation = State(initialValue: review.schemaSnapshot?.effectiveSchema == nil ? review.validation() : .empty)
+		let initialNoSchema = review.schemaSnapshot?.effectiveSchema == nil
+		_cachedValidation = State(initialValue: initialNoSchema ? review.validation() : .empty)
+		_validatedInput = State(initialValue: initialNoSchema ? ValidationInput(reviewID: review.id, replacingKeys: [], skippingKeys: []) : nil)
 		_completion = State(initialValue: receipt.map {
 			Completion(receipt: $0, outcome: review.outcome(), written: review.writtenKeys(), undo: $0.changed ? .available : .expired)
 		})
@@ -88,18 +91,19 @@ struct EnvFileImportReviewSheet: View {
 				? "\(review.source.name) into \(VaultProject.displayName(for: review.environment))" : nil)
 		.task(id: validationInput) {
 			guard completion == nil else { return }
+			let input = validationInput
 			let currentReview = review
-			let replacing = replacingKeys
-			let skipping = skippingKeys
 			if currentReview.schemaSnapshot?.effectiveSchema == nil {
-				cachedValidation = currentReview.validation(replacing: replacing, skipping: skipping)
+				cachedValidation = currentReview.validation(replacing: input.replacingKeys, skipping: input.skippingKeys)
+				validatedInput = input
 				return
 			}
-			let summary = await Task.detached(priority: .userInitiated) {
-				currentReview.validation(replacing: replacing, skipping: skipping)
-			}.value
+			let summary = await VaultSchemaWriteGate.runCancellableDetached {
+				currentReview.validation(replacing: input.replacingKeys, skipping: input.skippingKeys)
+			}
 			guard !Task.isCancelled else { return }
 			cachedValidation = summary
+			validatedInput = input
 		}
 		.task(id: completion?.undo == .available) {
 			guard completion?.undo == .available else { return }
@@ -613,9 +617,10 @@ struct EnvFileImportReviewSheet: View {
 					VaultBarButton(title: isWorking ? "Reviewing…" : "Review again", filled: true, disabled: isWorking, height: 30, action: reload)
 						.keyboardShortcut(.defaultAction)
 				} else {
+					let isValidationPending = review.schemaSnapshot?.effectiveSchema != nil && validatedInput != validationInput
 					VaultBarButton(
 						title: importTitle, shortcut: "⏎", filled: true,
-						disabled: isWorking || outcome.changes == 0 || validation.isBlocked,
+						disabled: isWorking || isValidationPending || outcome.changes == 0 || validation.isBlocked,
 						height: 30, action: apply
 					)
 					.keyboardShortcut(.defaultAction)

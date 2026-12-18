@@ -24,10 +24,13 @@ struct MultiEnvImportReviewSheet: View {
 	@State private var activeTask: Task<Void, Never>?
 	@State private var failure: String?
 	@State private var completedReceipt: EnvironmentChangeReceipt?
+	@State private var completedEnvironmentCount: Int?
 	@State private var undoStatus: String?
 	@State private var undoExpired = false
 	@State private var cachedValidation: MultiEnvImportReview.ValidationSummary?
 	@State private var isValidating = true
+
+	private var isCompleted: Bool { completedEnvironmentCount != nil }
 
 	init(store: VaultStore, review: MultiEnvImportReview) {
 		_store = Bindable(wrappedValue: store)
@@ -50,7 +53,7 @@ struct MultiEnvImportReviewSheet: View {
 		!isApplying
 			&& !isValidating
 			&& cachedValidation != nil
-			&& completedReceipt == nil
+			&& !isCompleted
 			&& !validation.isBlocked
 			&& validation.totalOutcome.changes > 0
 			&& (!review.requiresProductionConfirmation || confirmedProduction)
@@ -68,15 +71,15 @@ struct MultiEnvImportReviewSheet: View {
 					if let failure {
 						VaultInlineWarning(text: failure)
 					}
-					if let receipt = completedReceipt {
-						completionBanner(receipt)
+					if let envCount = completedEnvironmentCount {
+						completionBanner(environmentCount: envCount, receipt: completedReceipt)
 					}
 					ForEach(review.environments, id: \.self) { env in
 						if let envReview = review.perEnvironment[env] {
 							environmentSection(env, envReview: envReview)
 						}
 					}
-					if review.requiresProductionConfirmation && completedReceipt == nil {
+					if review.requiresProductionConfirmation && !isCompleted {
 						productionConfirmationBox
 					}
 				}
@@ -92,16 +95,16 @@ struct MultiEnvImportReviewSheet: View {
 			projectID: review.projectId,
 			projectName: review.projectName,
 			title: "Multi-environment import review",
-			detail: completedReceipt == nil ? review.source.name : nil
+			detail: !isCompleted ? review.source.name : nil
 		)
 		.task(id: validationInput) {
 			isValidating = true
 			let currentReview = review
 			let replacing = replacingByEnv
 			let skipping = skippingByEnv
-			let summary = await Task.detached(priority: .userInitiated) {
+			let summary = await VaultSchemaWriteGate.runCancellableDetached {
 				currentReview.validation(replacingByEnv: replacing, skippingByEnv: skipping)
-			}.value
+			}
 			guard !Task.isCancelled else { return }
 			cachedValidation = summary
 			isValidating = false
@@ -111,6 +114,7 @@ struct MultiEnvImportReviewSheet: View {
 			do { try await undoTimer.wait() } catch { return }
 			if completedReceipt != nil && undoStatus == nil {
 				undoExpired = true
+				completedReceipt = nil
 			}
 		}
 		.onChange(of: store.valueAccess.hideGeneration) { _, _ in hideValues() }
@@ -159,7 +163,7 @@ struct MultiEnvImportReviewSheet: View {
 				if revealed {
 					hideValues()
 				} else {
-					guard !isObscured, !isApplying, completedReceipt == nil else { return }
+					guard !isObscured, !isApplying, !isCompleted else { return }
 					revealGeneration += 1
 					let expectedRevealGen = revealGeneration
 					let expectedHideGen = store.valueAccess.hideGeneration
@@ -168,7 +172,7 @@ struct MultiEnvImportReviewSheet: View {
 							store.valueAccess.hideGeneration == expectedHideGen,
 							!isObscured,
 							!isApplying,
-							completedReceipt == nil,
+							!isCompleted,
 							store.isUnlocked
 						else { return }
 						revealed = true
@@ -177,7 +181,7 @@ struct MultiEnvImportReviewSheet: View {
 			}
 			.buttonStyle(.link)
 			.font(.system(size: 11.5))
-			.disabled(isObscured || isApplying || completedReceipt != nil)
+			.disabled(isObscured || isApplying || isCompleted)
 			VaultSheetCloseButton { close() }
 		}
 		.padding(.horizontal, 20)
@@ -192,7 +196,7 @@ struct MultiEnvImportReviewSheet: View {
 		let outcome = envReview.outcome(replacing: replacing, skipping: skipping)
 		let isProd = MultiEnvImportReview.isProductionClassEnvironment(env, sensitiveEnvironments: review.sensitiveEnvironments)
 
-		VStack(alignment: .leading, spacing: 8) {
+		LazyVStack(alignment: .leading, spacing: 8) {
 			HStack {
 				Text(VaultProject.displayName(for: env))
 					.font(.system(size: 13, weight: .semibold))
@@ -269,7 +273,7 @@ struct MultiEnvImportReviewSheet: View {
 						.font(VaultTypography.tabular(11))
 						.foregroundStyle(VaultPalette.textFaint)
 				}
-				if completedReceipt == nil {
+				if !isCompleted {
 					if row.change == .changed {
 						Toggle("Replace", isOn: Binding(
 							get: { isReplacing },
@@ -321,13 +325,13 @@ struct MultiEnvImportReviewSheet: View {
 		.overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Color.orange.opacity(0.4), lineWidth: 1))
 	}
 
-	private func completionBanner(_ receipt: EnvironmentChangeReceipt) -> some View {
+	private func completionBanner(environmentCount: Int, receipt: EnvironmentChangeReceipt?) -> some View {
 		HStack {
-			Text(undoStatus ?? "Imported atomically into \(receipt.environments.count) environments.")
+			Text(undoStatus ?? "Imported atomically into \(environmentCount) environments.")
 				.font(.system(size: 12, weight: .medium))
 				.foregroundStyle(VaultPalette.textPrimary)
 			Spacer()
-			if undoStatus == nil && receipt.changed && !undoExpired {
+			if let receipt, undoStatus == nil && receipt.changed && !undoExpired {
 				Button("Undo all") {
 					guard activeTask == nil else { return }
 					isApplying = true
@@ -344,6 +348,7 @@ struct MultiEnvImportReviewSheet: View {
 						case .unavailable: undoStatus = "Could not undo right now."
 						case .failed(let msg): undoStatus = msg
 						}
+						completedReceipt = nil
 					}
 				}
 				.buttonStyle(.link)
@@ -360,9 +365,9 @@ struct MultiEnvImportReviewSheet: View {
 				.font(.system(size: 11))
 				.foregroundStyle(VaultPalette.textTertiary)
 		} actions: {
-			VaultBarButton(title: completedReceipt == nil ? "Cancel" : "Done", height: 30) { close() }
+			VaultBarButton(title: !isCompleted ? "Cancel" : "Done", height: 30) { close() }
 				.keyboardShortcut(.cancelAction)
-			if completedReceipt == nil {
+			if !isCompleted {
 				VaultBarButton(
 					title: isApplying ? "Applying…" : "Apply to \(review.environments.count) environments",
 					shortcut: "⏎",
@@ -396,7 +401,8 @@ struct MultiEnvImportReviewSheet: View {
 			guard !Task.isCancelled else { return }
 			switch result {
 			case .success(let receipt):
-				completedReceipt = receipt
+				completedEnvironmentCount = receipt.environments.count
+				completedReceipt = receipt.changed ? receipt : nil
 			case .failure(let error):
 				failure = error.description(for: review.source)
 			}

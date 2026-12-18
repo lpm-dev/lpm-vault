@@ -56,6 +56,7 @@ extension VaultStore {
 	func brokeredKeys(in environment: String, projectId: String) -> Set<String> {
 		var keys = Set<String>()
 		for binding in brokerBindings(for: projectId) where binding.environment == environment {
+			if case .disabled = binding.state { continue }
 			keys.insert(binding.key)
 			if case .postgresql(let pg) = binding.spec, let discrete = pg.discreteKeys {
 				keys.formUnion(discrete.allKeys)

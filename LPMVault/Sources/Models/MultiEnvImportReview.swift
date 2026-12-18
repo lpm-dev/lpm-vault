@@ -167,6 +167,7 @@ struct MultiEnvImportReview: Identifiable, Sendable {
 		var totalBlocked = 0
 
 		for env in environments {
+			if Task.isCancelled { break }
 			guard let review = perEnvironment[env] else { continue }
 			let replacing = replacingByEnv[env] ?? []
 			let skipping = skippingByEnv[env] ?? []

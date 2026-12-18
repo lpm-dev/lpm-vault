@@ -391,9 +391,9 @@ struct EnvImportSheet: View {
 			case .success(let prepared): review = prepared
 			case .failure(let error): return fail(error, from: origin)
 			}
-			let validation = await Task.detached(priority: .userInitiated) {
+			let validation = await VaultSchemaWriteGate.runCancellableDetached {
 				review.validation()
-			}.value
+			}
 			guard !Task.isCancelled else { return }
 			if reviewsFirst || validation.isBlocked || !validation.shadowedBrokered.isEmpty || !validation.fallbackDroppedKeys.isEmpty {
 				return show(.reviewing(review))

@@ -281,11 +281,14 @@ struct DeepLinkAndInspectorTests {
 
 		let t0 = Date(timeIntervalSince1970: 2_000_000)
 		let url = try #require(URL(string: "lpm-vault://open?vault=proj-unloaded&env=live&key=API_KEY"))
+		let deadlineBefore = store.autoLockDeadline
 		#expect(store.handleIncomingURL(url, now: t0) == true)
 		let target = store.consumePendingDeepLink(hasBlockingUI: false, now: t0.addingTimeInterval(1))
 		#expect(target == VaultDeepLink.Target(vaultId: "proj-unloaded", environment: "live", key: "API_KEY"))
 		#expect(store.selectedProjectId == "proj-unloaded")
 		#expect(store.activeDeepLinkTarget == target)
+		// Deep link navigation must NOT reset the idle auto-lock deadline.
+		#expect(store.autoLockDeadline == deadlineBefore)
 
 		// Queue another pending link, then lock: both pending and active deep links must clear.
 		#expect(store.handleIncomingURL(url, now: t0.addingTimeInterval(2)) == true)

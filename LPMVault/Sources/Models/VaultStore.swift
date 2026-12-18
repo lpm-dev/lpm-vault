@@ -1475,7 +1475,7 @@ final class VaultStore {
       hasBlockingUI: hasBlockingUI,
       now: now
     ) else { return nil }
-    openProject(id: project.id, environment: target.environment)
+    openProject(id: project.id, environment: target.environment, isUserInitiated: false)
     guard selectedProjectId == project.id else {
       activeDeepLinkTarget = nil
       activeDeepLinkReceivedAt = nil
@@ -1510,25 +1510,37 @@ final class VaultStore {
 
   func ensurePersonalOverridePresenceLoaded(for projectId: String) async {
     guard isUnlocked else { return }
-    if case .loaded = personalOverridePresenceByProject[projectId] { return }
+    switch personalOverridePresenceByProject[projectId] {
+    case .loaded?, .loading?: return
+    case .unavailable?, nil: break
+    }
     await refreshPersonalOverridePresence(for: projectId)
   }
 
   func refreshPersonalOverridePresence(for projectId: String) async {
     guard isUnlocked else { return }
     let session = vaultSessionGeneration
+    let generation = (personalOverrideLoadGenerations[projectId] ?? 0) &+ 1
+    personalOverrideLoadGenerations[projectId] = generation
     if personalOverridePresenceByProject[projectId] == nil {
       personalOverridePresenceByProject[projectId] = .loading
     }
     switch await persistence.personalOverridePresence(vaultId: projectId) {
     case .success(let presence):
-      guard session == vaultSessionGeneration, isUnlocked else { return }
+      guard session == vaultSessionGeneration,
+        isUnlocked,
+        personalOverrideLoadGenerations[projectId] == generation
+      else { return }
       personalOverridePresenceByProject[projectId] = .loaded(presence)
     case .failure:
-      guard session == vaultSessionGeneration, isUnlocked else { return }
+      guard session == vaultSessionGeneration,
+        isUnlocked,
+        personalOverrideLoadGenerations[projectId] == generation
+      else { return }
       personalOverridePresenceByProject[projectId] = .unavailable
     }
   }
+  @ObservationIgnored var personalOverrideLoadGenerations: [String: UInt64] = [:]
   @ObservationIgnored var protectionLoadTask: Task<Void, Never>?
   @ObservationIgnored var protectionLoadGenerations: [String: UInt64] = [:]
   @ObservationIgnored var agentVaultInvalidationGenerations: [String: UInt64] = [:]
@@ -1789,7 +1801,7 @@ final class VaultStore {
   /// When a schema edit is made, for undoing typing in one field together.
   private let schemaEditNow: @Sendable () -> ContinuousClock.Instant
   private var autoLockTask: Task<Void, Never>?
-  private var autoLockDeadline: TimeInterval?
+  private(set) var autoLockDeadline: TimeInterval?
   private var autoLockTaskGeneration = 0
   private var projectLoadTask: Task<Void, Never>?
   private var projectLoadGeneration = 0
@@ -1938,11 +1950,15 @@ final class VaultStore {
 
   /// Opens `environment` of a project. One its listing doesn't name yet,
   /// such as one the CLI just added, opens once the project's values are read.
-  func openProject(id projectId: String, environment: String) {
-    openProject(id: projectId)
+  func openProject(id projectId: String, environment: String, isUserInitiated: Bool = true) {
+    openProject(id: projectId, isUserInitiated: isUserInitiated)
     guard let selectedProject, selectedProject.id == projectId else { return }
     if selectedProject.hasLoadedEnvironments || selectedProject.environmentNames.contains(environment) {
-      selectEnvironment(environment)
+      if isUserInitiated {
+        selectEnvironment(environment)
+      } else {
+        selectedEnvironment = environment
+      }
     } else {
       requestedEnvironment = (projectId, environment)
     }
@@ -1950,14 +1966,15 @@ final class VaultStore {
 
   /// Selects a project after switching to its owning account, and always
   /// leaves the Settings or Platforms page.
-  func openProject(id projectId: String) {
+  func openProject(id projectId: String, isUserInitiated: Bool = true) {
     guard projects.contains(where: { $0.id == projectId }) else {
-      reconcileNavigationState()
+      if isUserInitiated { reconcileNavigationState() }
       return
     }
     let account: SelectedAccount
     if let orgSlug = vaultOrgAssociations[projectId] {
       guard userOrgs.contains(where: { $0.slug == orgSlug }) else {
+        guard isUserInitiated else { return }
         selectedProjectId = nil
         selectedAccount = .personal
         accountPage = nil
@@ -1968,15 +1985,18 @@ final class VaultStore {
     } else {
       account = .personal
     }
-    if selectedAccount != account || selectedProjectId != projectId { cancelExports() }
+    if isUserInitiated, selectedAccount != account || selectedProjectId != projectId { cancelExports() }
     if selectedAccount != account {
       selectedProjectId = nil
       selectedAccount = account
     }
+    if selectedProjectId != projectId {
+      personalOverridePresenceByProject.removeValue(forKey: projectId)
+    }
     accountPage = nil
     selectedProjectId = projectId
     normalizeSelectedEnvironment()
-    resetAutoLock()
+    if isUserInitiated { resetAutoLock() }
   }
 
   /// Closes the selected project for the start page, which lists what can
@@ -3703,6 +3723,9 @@ final class VaultStore {
       let project = projects.first(where: { $0.id == review.projectId }),
       project.name == review.projectName, project.path == review.projectPath
     else { return .failure(.targetUnavailable) }
+    guard projectFolder(for: project) == review.schemaFolder else {
+      return .failure(.schemaChanged)
+    }
     guard project.environments[review.environment] == nil else {
       return .failure(.environmentExists(review.environment))
     }
@@ -3980,6 +4003,7 @@ final class VaultStore {
       selectedProjectId == review.projectId,
       let project = projects.first(where: { $0.id == review.projectId })
     else { return false }
+    guard projectFolder(for: project) == review.schemaFolder else { return false }
     if let liveDescriptions = keyDescriptions[review.projectId] {
       if case .unreadable? = liveDescriptions.schema, review.schemaStateError == nil {
         return false
@@ -4029,8 +4053,11 @@ final class VaultStore {
     let projectId = review.projectId
     let environment = review.environment
     guard selectedProjectId == projectId, selectedEnvironment == environment,
-      projects.contains(where: { $0.id == projectId && $0.environments[environment] != nil })
+      let project = projects.first(where: { $0.id == projectId && $0.environments[environment] != nil })
     else { return .failure(.targetUnavailable) }
+    guard projectFolder(for: project) == review.schemaFolder else {
+      return .failure(.schemaChanged)
+    }
     guard !Task.isCancelled else { return .failure(.cancelled) }
 
     let target = LocalEnvImportTarget(projectId: projectId, environment: environment)
@@ -4246,6 +4273,9 @@ final class VaultStore {
       let project = projects.first(where: { $0.id == review.projectId }),
       canEditValues(of: project.id)
     else { return .failure(.cancelled) }
+    guard projectFolder(for: project) == review.schemaFolder else {
+      return .failure(.schemaChanged)
+    }
     if review.requiresProductionConfirmation && !confirmedProduction {
       return .failure(.validationFailed("Confirm Production-class target environments before applying."))
     }
@@ -7527,6 +7557,8 @@ final class VaultStore {
 
   private func invalidateProjectLoad() {
     invalidateLocalStateRefresh()
+    personalOverridePresenceByProject.removeAll()
+    personalOverrideLoadGenerations.removeAll()
     projectLoadGeneration &+= 1
     projectLoadTask?.cancel()
     projectLoadTask = nil

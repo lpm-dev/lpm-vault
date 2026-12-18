@@ -78,7 +78,7 @@ enum BrokerSuggestions {
 	static func loadFromFolder(_ folder: String) -> [String: BrokerConversionSuggestion] {
 		guard !folder.isEmpty else { return [:] }
 		let path = (folder as NSString).appendingPathComponent("lpm.json")
-		let fd = Darwin.open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+		let fd = Darwin.open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
 		guard fd >= 0 else { return [:] }
 		defer { Darwin.close(fd) }
 
@@ -107,7 +107,10 @@ enum BrokerSuggestions {
 		var buffer = [UInt8](repeating: 0, count: 16384)
 		while true {
 			let n = Darwin.read(fd, &buffer, buffer.count)
-			if n < 0 { return [:] }
+			if n < 0 {
+				if errno == EINTR { continue }
+				return [:]
+			}
 			if n == 0 { break }
 			if data.count + n > maxConfigFileBytes { return [:] }
 			data.append(buffer, count: n)

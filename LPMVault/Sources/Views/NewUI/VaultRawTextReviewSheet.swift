@@ -26,6 +26,7 @@ struct VaultRawTextReviewSheet: View {
 
 	@State private var characters: [String: ValueCharacterChecker.Inspection] = [:]
 	@State private var writeGateVerdict: VaultSchemaWriteGate.Verdict?
+	@State private var validatedGateInput: GateInput?
 
 	init(store: VaultStore, review: VaultRawTextReview, onApplied: @escaping (EnvironmentChangeReceipt, String) -> Void) {
 		_store = Bindable(wrappedValue: store)
@@ -126,7 +127,8 @@ struct VaultRawTextReviewSheet: View {
 			} actions: {
 				VaultBarButton(title: "Back to editor", disabled: isWorking, height: 28) { dismiss() }
 					.keyboardShortcut(.cancelAction)
-				VaultBarButton(title: applyTitle, filled: true, disabled: isWorking || applied.count == 0 || failure == .changed || gateBlockingMessage != nil, height: 28,
+				let isSchemaValidationPending = gateInput.schemaState?.overview?.effectiveSchema != nil && validatedGateInput != gateInput
+				VaultBarButton(title: applyTitle, filled: true, disabled: isWorking || isSchemaValidationPending || applied.count == 0 || failure == .changed || gateBlockingMessage != nil, height: 28,
 					action: apply)
 					.keyboardShortcut(.defaultAction)
 			}
@@ -371,10 +373,12 @@ struct VaultRawTextReviewSheet: View {
 	private func evaluateWriteGate(_ input: GateInput) async {
 		guard let project = store.projects.first(where: { $0.id == review.target.projectId }) else {
 			writeGateVerdict = .allowed(fallbackDroppedByEnv: [:])
+			validatedGateInput = input
 			return
 		}
 		if case .unreadable(let problem)? = input.schemaState {
 			writeGateVerdict = .invalidSchema(problem.reason)
+			validatedGateInput = input
 			return
 		}
 		let currentReview = review
@@ -388,8 +392,10 @@ struct VaultRawTextReviewSheet: View {
 			"default": input.defaultBrokered,
 		]
 		brokeredByEnv[targetEnv] = input.envBrokered
+		let snapshotBeforeEnvs = beforeEnvs
+		let snapshotBrokeredByEnv = brokeredByEnv
 		let effectiveSchema = input.schemaState?.overview?.effectiveSchema
-		let verdict = await Task.detached(priority: .userInitiated) {
+		let evaluate: @Sendable () -> VaultSchemaWriteGate.Verdict = {
 			let candidate = currentReview.values(skipping: skippingKeys)
 			let edits = VaultSchemaWriteGate.editsDiff(
 				before: [targetEnv: currentReview.current],
@@ -399,13 +405,19 @@ struct VaultRawTextReviewSheet: View {
 			guard !edits.isEmpty else { return VaultSchemaWriteGate.Verdict.allowed(fallbackDroppedByEnv: [:]) }
 			return VaultSchemaWriteGate.evaluate(
 				effectiveSchema: effectiveSchema,
-				beforeEnvironments: beforeEnvs,
+				beforeEnvironments: snapshotBeforeEnvs,
 				editsByEnvironment: edits,
-				brokeredKeys: brokeredByEnv
+				brokeredKeys: snapshotBrokeredByEnv
 			)
-		}.value
+		}
+		let verdict: VaultSchemaWriteGate.Verdict = if effectiveSchema == nil {
+			evaluate()
+		} else {
+			await VaultSchemaWriteGate.runCancellableDetached(evaluate)
+		}
 		guard !Task.isCancelled else { return }
 		writeGateVerdict = verdict
+		validatedGateInput = input
 	}
 
 	/// Checks the edit's new and changed values, the ones applying writes.

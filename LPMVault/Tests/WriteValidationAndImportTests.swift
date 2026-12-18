@@ -560,4 +560,76 @@ struct WriteValidationAndImportTests {
 		#expect(try service.getProjectResult(vaultId: vaultId).get()?.environments["default"]?["RAW_ZERO"] == "0")
 		#expect(try service.getProjectResult(vaultId: vaultId).get()?.environments["default"]?["TARGET_MIN_ONE"] == nil)
 	}
+
+	@Test("Changing project folder invalidates single and multi-env import reviews and disabled bindings are excluded from live brokeredKeys")
+	@MainActor
+	func folderChangeInvalidatesReviewsAndDisabledBindingsExcludedFromLiveBrokeredKeys() async throws {
+		let vaultId = "proj-folder-change-1"
+		let folderA = try makeProjectFolder(vaultId: vaultId, schemaJSON: #"{ "vars": { "PORT": {} } }"#)
+		let folderB = try makeProjectFolder(vaultId: vaultId, schemaJSON: #"{ "vars": { "PORT": { "format": "port" } } }"#)
+		defer {
+			try? FileManager.default.removeItem(at: folderA)
+			try? FileManager.default.removeItem(at: folderB)
+		}
+
+		let service = KeychainService(
+			testingService: "dev.lpm.vault.folder-change.\(UUID().uuidString)",
+			backend: InMemoryKeychainBackend(),
+			brokerBackend: TestBrokerKeychainBackend()
+		)
+		let project = VaultProject(
+			id: vaultId,
+			name: "Folder Switch App",
+			path: folderA.path,
+			environments: ["default": ["A": "1"], "dev": ["B": "2"]]
+		)
+		_ = service.applyVaultTransaction(
+			project: .create(project, source: VaultHistorySource(.createEnvironment)),
+			data: []
+		)
+		let store = try makeStore(project: project, service: service)
+
+		let imported = ImportedEnvFile(secrets: ["PORT": "not-a-port"], byteCount: 32)
+		let singleReview = try await store.prepareEnvImport(
+			imported, from: .pastedText, to: vaultId, environment: "default", creating: false
+		).get()
+		let multiReview = try await store.prepareMultiEnvImport(
+			imported, from: .pastedText, to: vaultId, environments: ["default", "dev"]
+		).get()
+
+		// Switch linked folder to restrictive folderB while both reviews are open.
+		store.chooseProjectFolder(folderB.path, for: vaultId)
+		#expect(store.isCurrentEnvFileImportReview(singleReview) == false)
+		let singleCommit = await store.applyEnvFileImport(singleReview, replacingKeys: [])
+		#expect(singleCommit == .failure(.schemaChanged))
+		let multiCommit = await store.applyMultiEnvImport(multiReview, confirmedProduction: true)
+		#expect(multiCommit == .failure(.schemaChanged))
+
+		// Disabled bindings must be excluded from live `store.brokeredKeys(in:projectId:)`.
+		let disabledBinding = ProjectBindingsRecord.BindingRecord(
+			id: "b-disabled-live",
+			generation: 1,
+			environment: "default",
+			key: "DISABLED_KEY",
+			label: "Disabled",
+			hiddenForm: "x",
+			placeholderShape: "x",
+			credentialGroup: nil,
+			state: .disabled,
+			policy: .init(),
+			spec: .http(.init(
+				hosts: ["api.stripe.com"],
+				placements: [.authorizationBearer],
+				presetId: "stripe",
+				placeholder: .prefixed(prefix: "sk_", charset: .alphanumeric, length: 32)
+			))
+		)
+		store.brokerBindingsByProject[vaultId] = ProjectBindingsRecord(
+			vaultId: vaultId,
+			generation: 1,
+			projectLabel: project.name,
+			bindings: [disabledBinding]
+		)
+		#expect(!store.brokeredKeys(in: "default", projectId: vaultId).contains("DISABLED_KEY"))
+	}
 }

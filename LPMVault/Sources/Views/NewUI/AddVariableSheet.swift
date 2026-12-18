@@ -473,18 +473,20 @@ struct AddVariableSheet: View {
 			brokeredByEnv[env] = store.brokeredKeys(in: env, projectId: project.id)
 		}
 		brokeredByEnv["default"] = store.brokeredKeys(in: "default", projectId: project.id)
+		let snapshotBrokeredByEnv = brokeredByEnv
 		let beforeEnvs = project.environments
 		let effectiveSchema = input.effectiveSchema
 		let editKey = input.key
 		let editValue = input.value.text
-		let reasons: [(text: String, environments: [String])] = await Task.detached(priority: .userInitiated) {
+		let reasons: [(text: String, environments: [String])] = await VaultSchemaWriteGate.runCancellableDetached {
 			var collected: [(text: String, environments: [String])] = []
 			for environment in ordered {
+				if Task.isCancelled { break }
 				let verdict = VaultSchemaWriteGate.evaluate(
 					effectiveSchema: effectiveSchema,
 					beforeEnvironments: beforeEnvs,
 					editsByEnvironment: [environment: [.set(editKey, editValue)]],
-					brokeredKeys: brokeredByEnv
+					brokeredKeys: snapshotBrokeredByEnv
 				)
 				let envReasons: [String] = switch verdict {
 				case .allowed: []
@@ -502,7 +504,7 @@ struct AddVariableSheet: View {
 				}
 			}
 			return collected
-		}.value
+		}
 		guard !Task.isCancelled, valueCheckInput == input else { return }
 		valueCheck = (input, reasons.map { reason in
 			reason.environments.count == ordered.count

@@ -593,6 +593,14 @@ struct BrokerConversionSheet: View {
 				.padding(.horizontal, 10)
 				.frame(height: 30)
 				.vaultInputBox()
+				.disabled(existingMultiRuleAllowListCount > 1)
+
+				if existingMultiRuleAllowListCount > 1 {
+					Text("This binding has \(existingMultiRuleAllowListCount) path rules. Path and method rules are preserved as configured and cannot be edited from this single-rule form.")
+						.font(.system(size: 11))
+						.foregroundStyle(VaultPalette.textSecondary)
+						.fixedSize(horizontal: false, vertical: true)
+				}
 
 				if !pathPrefix.trimmingCharacters(in: .whitespaces).isEmpty {
 					HStack {
@@ -613,10 +621,21 @@ struct BrokerConversionSheet: View {
 						}
 						.labelsHidden()
 						.frame(width: 190)
+						.disabled(existingMultiRuleAllowListCount > 1)
 					}
 				}
 			}
 		}
+	}
+
+	private var existingMultiRuleAllowListCount: Int {
+		guard case .http(let http)? = existingBinding?.spec,
+			case .allowList(let rules) = http.pathPolicy,
+			rules.count > 1
+		else {
+			return 0
+		}
+		return rules.count
 	}
 
 	// MARK: - Disk Cleanup
@@ -1122,7 +1141,10 @@ struct BrokerConversionSheet: View {
 		let trimmed = pathPrefix.trimmingCharacters(in: .whitespaces)
 		if !trimmed.isEmpty {
 			let preserveExact: Bool = {
-				if case .allowList(let existingRules) = existing, let first = existingRules.first {
+				if case .allowList(let existingRules) = existing,
+					let first = existingRules.first,
+					first.pathPrefix == trimmed
+				{
 					return first.exact
 				}
 				return false

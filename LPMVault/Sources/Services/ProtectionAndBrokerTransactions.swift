@@ -2440,7 +2440,12 @@ extension SharedKeychainStore {
 		_ = try gateUnlocked(vaultId)
 		let overridesAccount = try engine { try CompanionEngine.recordAccount(kind: "overrides", vaultId: vaultId) }
 		let marker = try markerUnlocked(vaultId)
-		let record = try readUnlocked(account: overridesAccount)
+		var record = try readUnlocked(account: overridesAccount)
+		defer {
+			if record != nil, !record!.isEmpty {
+				record!.resetBytes(in: 0..<record!.count)
+			}
+		}
 		// Pass `record: nil` with `marker` so OverridesEngine detects a missing
 		// override record when the marker still declares overrides.
 		let read = try OverridesEngine.read(

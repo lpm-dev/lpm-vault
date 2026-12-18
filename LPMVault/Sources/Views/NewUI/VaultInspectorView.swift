@@ -242,9 +242,11 @@ private struct VaultKeyEditor: View {
 				guard case .loaded(let savedOverview, _)? = store.keyDescriptions[project.id]?.schema else { return nil }
 				return (currentPreview?.rules ?? savedOverview).rule(for: currentKey)
 			}()
-			brokerSuggestion = await Task.detached(priority: .utility) {
+			let resolved = await VaultSchemaWriteGate.runCancellableDetached(priority: .utility) {
 				BrokerSuggestions.resolve(key: currentKey, inFolder: folder, schemaRule: rule)
-			}.value
+			}
+			guard !Task.isCancelled else { return }
+			brokerSuggestion = resolved
 		}
 		.task(id: secrecyInput) {
 			let input = secrecyInput
@@ -1298,18 +1300,10 @@ private struct VaultKeyEditor: View {
 
 	private func writeGateInput(_ draft: VaultKeyDraft?, descriptions: ProjectKeyDescriptions?) -> GateInput? {
 		guard let draft, draft.unsavedChangeCount > 0 else { return nil }
-		guard case .success(let candidateEnvs) = draft.keyEdit().applied(to: project.environments) else {
-			return nil
-		}
-		let touchedEnvs = Array(Set(project.environments.keys).union(candidateEnvs.keys)).sorted()
-		let editsByEnv = VaultSchemaWriteGate.editsDiff(
-			before: project.environments,
-			after: candidateEnvs,
-			environments: touchedEnvs
-		)
-		guard !editsByEnv.isEmpty else { return nil }
+		let hasValueOrNameChanges = draft.isRenamed || draft.values.values.contains { $0.draft != $0.baseline }
+		guard hasValueOrNameChanges else { return nil }
 		var brokeredByEnv: [String: Set<String>] = [:]
-		for env in touchedEnvs {
+		for env in project.environments.keys {
 			brokeredByEnv[env] = store.brokeredKeys(in: env, projectId: project.id)
 		}
 		brokeredByEnv["default"] = store.brokeredKeys(in: "default", projectId: project.id)
@@ -1343,19 +1337,19 @@ private struct VaultKeyEditor: View {
 		}
 		do { try await Task.sleep(for: .milliseconds(120)) } catch { return }
 		guard !Task.isCancelled else { return }
-		guard let draft = store.keyDrafts.draft(id),
-			case .success(let candidateEnvs) = draft.keyEdit().applied(to: project.environments)
-		else {
+		guard let draft = store.keyDrafts.draft(id) else {
 			gateEvaluation = nil
 			return
 		}
+		let keyEdit = draft.keyEdit()
 		let beforeEnvs = project.environments
 		let sourceKey = key
 		let newKey = input.newKey
 		let brokeredByEnv = input.brokeredByEnv
 		let savedOverview = input.schemaState?.overview
 		let ownsSourceRule = input.ownsSourceRule
-		let verdict: VaultSchemaWriteGate.Verdict? = await Task.detached(priority: .userInitiated) {
+		let verdict: VaultSchemaWriteGate.Verdict? = await VaultSchemaWriteGate.runCancellableDetached {
+			guard case .success(let candidateEnvs) = keyEdit.applied(to: beforeEnvs) else { return nil }
 			let touchedEnvs = Array(Set(beforeEnvs.keys).union(candidateEnvs.keys)).sorted()
 			let editsByEnv = VaultSchemaWriteGate.editsDiff(
 				before: beforeEnvs,
@@ -1384,7 +1378,7 @@ private struct VaultKeyEditor: View {
 				editsByEnvironment: editsByEnv,
 				brokeredKeys: brokeredByEnv
 			)
-		}.value
+		}
 		guard !Task.isCancelled else { return }
 		gateEvaluation = (input, verdict)
 	}
