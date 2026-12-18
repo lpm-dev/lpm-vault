@@ -2063,6 +2063,22 @@ struct AgentCoreAndSecurityTests {
 		])
 		#expect(warmLockedOk["ok"] as? Bool == true)
 
+		// `project_changed` MUST evict the warmed cache entry so subsequent locked inspection returns `mac_locked`.
+		service.processNoticeForTesting([
+			"type": "notice",
+			"notice": "project_changed",
+			"home": ["homeDigest": homeDigest],
+			"vaultId": vaultId,
+		], identity: identity)
+		let evictedLockedResp = service.handleInspectBindings([
+			"type": "inspect_bindings",
+			"home": ["homeDigest": homeDigest],
+			"vaultId": vaultId,
+			"environment": "live",
+		])
+		#expect(evictedLockedResp["ok"] as? Bool == false)
+		#expect((evictedLockedResp["error"] as? [String: Any])?["code"] as? String == "mac_locked")
+
 		// Now store a foreign bindings document, re-warm via `project_in_use`, and verify locked read refuses it.
 		fakeKeychain.failReadsWith = nil
 		let foreignDoc = try JSONSerialization.data(withJSONObject: [
@@ -2128,5 +2144,34 @@ struct AgentCoreAndSecurityTests {
 		])
 		#expect(unicodeMismatchResp["ok"] as? Bool == false)
 		#expect((unicodeMismatchResp["error"] as? [String: Any])?["code"] as? String == "session_refused")
+
+		// Independent NFC vs NFD cache warming and `project_changed` eviction.
+		let nfcProt = try JSONSerialization.data(withJSONObject: [
+			"schemaVersion": 1, "vaultId": nfcVaultId, "generation": 1, "public": [:], "destinations": [],
+		])
+		let nfdProt = try JSONSerialization.data(withJSONObject: [
+			"schemaVersion": 1, "vaultId": nfdVaultId, "generation": 1, "public": [:], "destinations": [],
+		])
+		let nfcBindings = try JSONSerialization.data(withJSONObject: [
+			"schemaVersion": 1, "vaultId": nfcVaultId, "generation": 1, "projectLabel": "nfc", "bindings": [],
+		])
+		let nfdBindings = try JSONSerialization.data(withJSONObject: [
+			"schemaVersion": 1, "vaultId": nfdVaultId, "generation": 1, "projectLabel": "nfd", "bindings": [],
+		])
+		fakeKeychain.put(group: AgentKeychainGroup.shared, service: sharedService, account: nfcVaultId, data: validValues)
+		fakeKeychain.put(group: AgentKeychainGroup.shared, service: sharedService, account: nfdVaultId, data: validValues)
+		fakeKeychain.put(group: AgentKeychainGroup.broker, service: brokerService, account: AgentKeychainGroup.protectionAccount(vaultId: nfcVaultId), data: nfcProt)
+		fakeKeychain.put(group: AgentKeychainGroup.broker, service: brokerService, account: AgentKeychainGroup.protectionAccount(vaultId: nfdVaultId), data: nfdProt)
+		fakeKeychain.put(group: AgentKeychainGroup.broker, service: brokerService, account: nfcAccount, data: nfcBindings)
+		fakeKeychain.put(group: AgentKeychainGroup.broker, service: brokerService, account: AgentKeychainGroup.bindingsAccount(vaultId: nfdVaultId), data: nfdBindings)
+		service.processNoticeForTesting(["type": "notice", "notice": "project_in_use", "home": ["homeDigest": homeDigest], "vaultId": nfcVaultId], identity: identity)
+		service.processNoticeForTesting(["type": "notice", "notice": "project_in_use", "home": ["homeDigest": homeDigest], "vaultId": nfdVaultId], identity: identity)
+		fakeKeychain.failReadsWith = .macLocked
+		// Evicting NFC must NOT evict NFD.
+		service.processNoticeForTesting(["type": "notice", "notice": "project_changed", "home": ["homeDigest": homeDigest], "vaultId": nfcVaultId], identity: identity)
+		let nfcAfterEvict = service.handleInspectBindings(["type": "inspect_bindings", "home": ["homeDigest": homeDigest], "vaultId": nfcVaultId, "environment": "live"])
+		let nfdStillWarm = service.handleInspectBindings(["type": "inspect_bindings", "home": ["homeDigest": homeDigest], "vaultId": nfdVaultId, "environment": "live"])
+		#expect(nfcAfterEvict["ok"] as? Bool == false)
+		#expect(nfdStillWarm["ok"] as? Bool == true)
 	}
 }

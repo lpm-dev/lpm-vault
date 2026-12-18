@@ -3737,9 +3737,6 @@ final class VaultStore {
       let project = projects.first(where: { $0.id == review.projectId }),
       project.name == review.projectName, project.path == review.projectPath
     else { return .failure(.targetUnavailable) }
-    guard projectFolder(for: project) == review.schemaFolder else {
-      return .failure(.schemaChanged)
-    }
     guard project.environments[review.environment] == nil else {
       return .failure(.environmentExists(review.environment))
     }

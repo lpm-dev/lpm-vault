@@ -2826,20 +2826,26 @@ final class AgentService: @unchecked Sendable {
 		return value == 0 ? 1 : value
 	}
 
+	private static func encodedVaultIdKey(_ vaultId: String) -> String {
+		Data(vaultId.utf8).base64EncodedString()
+	}
+
 	private static func projectCacheKey(sharedService: String, vaultId: String) -> String {
 		// Base64-encode raw UTF-8 bytes so canonically equivalent Unicode forms
 		// (e.g. NFC vs NFD) never share a cache entry across distinct Keychain accounts.
-		"\(Data(sharedService.utf8).base64EncodedString()):\(Data(vaultId.utf8).base64EncodedString())"
+		"\(Data(sharedService.utf8).base64EncodedString()):\(Self.encodedVaultIdKey(vaultId))"
 	}
 
 	private func currentCacheEpoch(vaultId: String) -> CacheEpochToken {
-		stateLock.withLock {
-			CacheEpochToken(global: globalCacheEpoch, vault: cacheEpochByVault[vaultId] ?? 0)
+		let epochKey = Self.encodedVaultIdKey(vaultId)
+		return stateLock.withLock {
+			CacheEpochToken(global: globalCacheEpoch, vault: cacheEpochByVault[epochKey] ?? 0)
 		}
 	}
 
 	private func epochMatchesUnlocked(vaultId: String, expected: CacheEpochToken) -> Bool {
-		globalCacheEpoch == expected.global && (cacheEpochByVault[vaultId] ?? 0) == expected.vault
+		let epochKey = Self.encodedVaultIdKey(vaultId)
+		return globalCacheEpoch == expected.global && (cacheEpochByVault[epochKey] ?? 0) == expected.vault
 	}
 
 	private func putLockedCacheIfEpochMatches(
@@ -2975,16 +2981,17 @@ final class AgentService: @unchecked Sendable {
 	}
 
 	private func bumpVaultCacheEpochUnlocked(_ vaultId: String) {
-		if cacheEpochByVault[vaultId] == nil && cacheEpochByVault.count >= Self.maxTrackedVaultEpochs {
+		let epochKey = Self.encodedVaultIdKey(vaultId)
+		if cacheEpochByVault[epochKey] == nil && cacheEpochByVault.count >= Self.maxTrackedVaultEpochs {
 			globalCacheEpoch &+= 1
 			cacheEpochByVault.removeAll(keepingCapacity: true)
 		} else {
-			cacheEpochByVault[vaultId, default: 0] &+= 1
+			cacheEpochByVault[epochKey, default: 0] &+= 1
 		}
 	}
 
 	private func invalidateCachedProject(vaultId: String) {
-		let suffix = "\0\(vaultId)"
+		let suffix = ":\(Self.encodedVaultIdKey(vaultId))"
 		stateLock.withLock {
 			bumpVaultCacheEpochUnlocked(vaultId)
 			cachedProjects = cachedProjects.filter { !$0.key.hasSuffix(suffix) }
