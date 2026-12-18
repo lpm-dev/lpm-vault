@@ -1569,13 +1569,26 @@ final class AgentService: @unchecked Sendable {
 		!value.isEmpty && value.utf8.allSatisfy { ($0 >= 48 && $0 <= 57) || ($0 >= 97 && $0 <= 102) }
 	}
 
+	private static func containsAsciiDoubleDot(_ value: String) -> Bool {
+		var sawDot = false
+		for byte in value.utf8 {
+			if byte == 0x2E {
+				if sawDot { return true }
+				sawDot = true
+			} else {
+				sawDot = false
+			}
+		}
+		return false
+	}
+
 	private static func isValidInspectVaultId(_ value: String) -> Bool {
 		guard !value.isEmpty,
 			value.utf8.count <= 128,
 			value != ".",
-			!value.hasPrefix("__"),
-			!value.hasPrefix("~"),
-			!value.contains("..")
+			!value.utf8.starts(with: "__".utf8),
+			!value.utf8.starts(with: "~".utf8),
+			!containsAsciiDoubleDot(value)
 		else { return false }
 		return value.unicodeScalars.allSatisfy { scalar in
 			guard scalar.properties.generalCategory != .control else { return false }
@@ -1588,7 +1601,8 @@ final class AgentService: @unchecked Sendable {
 			value.utf8.count <= 64,
 			value != ".",
 			value != "..",
-			value != "__index__"
+			value != "__index__",
+			!containsAsciiDoubleDot(value)
 		else { return false }
 		return value.utf8.allSatisfy { b in
 			(b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57)
@@ -1598,7 +1612,7 @@ final class AgentService: @unchecked Sendable {
 
 	private static func validateProtectionDocument(_ obj: [String: Any], expectedVaultId: String) -> Bool {
 		guard let recordVaultId = obj["vaultId"] as? String,
-			recordVaultId == expectedVaultId,
+			recordVaultId.utf8.elementsEqual(expectedVaultId.utf8),
 			Self.strictJSONUInt64(obj["schemaVersion"]) == 1
 		else {
 			return false
@@ -1608,7 +1622,7 @@ final class AgentService: @unchecked Sendable {
 
 	private static func validateBindingsDocument(_ parsed: [String: Any], expectedVaultId: String) -> Bool {
 		guard let recordVaultId = parsed["vaultId"] as? String,
-			recordVaultId == expectedVaultId,
+			recordVaultId.utf8.elementsEqual(expectedVaultId.utf8),
 			Self.strictJSONUInt64(parsed["schemaVersion"]) == 1,
 			parsed["bindings"] is [[String: Any]]
 		else {
@@ -1713,28 +1727,21 @@ final class AgentService: @unchecked Sendable {
 			projected.append(Self.projectBindingMetadata(binding, fallbackGeneration: recordGeneration))
 		}
 
-		func makeResponse(_ list: [[String: Any]]) -> [String: Any] {
-			[
-				"type": "inspect_bindings",
-				"ok": true,
-				"environment": environment,
-				"environmentClass": envClass,
-				"bindings": list,
-			]
-		}
-		var response = makeResponse(projected)
-		while let encoded = try? JSONSerialization.data(withJSONObject: response),
+		let response: [String: Any] = [
+			"type": "inspect_bindings",
+			"ok": true,
+			"environment": environment,
+			"environmentClass": envClass,
+			"bindings": projected,
+		]
+		if let encoded = try? JSONSerialization.data(withJSONObject: response),
 			encoded.count > Self.maxInspectReplyBytes
 		{
-			if projected.isEmpty {
-				return Self.makeErrorResponse(
-					type: "inspect_bindings",
-					code: "session_refused",
-					message: "Binding metadata response exceeds wire size limit."
-				)
-			}
-			projected.removeLast()
-			response = makeResponse(projected)
+			return Self.makeErrorResponse(
+				type: "inspect_bindings",
+				code: "session_refused",
+				message: "Binding metadata response exceeds wire size limit."
+			)
 		}
 		return response
 	}
@@ -2820,7 +2827,9 @@ final class AgentService: @unchecked Sendable {
 	}
 
 	private static func projectCacheKey(sharedService: String, vaultId: String) -> String {
-		"\(sharedService)\0\(vaultId)"
+		// Base64-encode raw UTF-8 bytes so canonically equivalent Unicode forms
+		// (e.g. NFC vs NFD) never share a cache entry across distinct Keychain accounts.
+		"\(Data(sharedService.utf8).base64EncodedString()):\(Data(vaultId.utf8).base64EncodedString())"
 	}
 
 	private func currentCacheEpoch(vaultId: String) -> CacheEpochToken {
@@ -3143,19 +3152,18 @@ final class AgentService: @unchecked Sendable {
 		var publicByEnv: [String: Set<String>] = [:]
 		var protectionDoc: [String: Any]?
 		if let data = protRead?.data.copiedData(),
-			let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+			let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+			Self.validateProtectionDocument(obj, expectedVaultId: vaultId)
 		{
 			isProtected = true
-			protGen = Self.jsonUInt64(obj["generation"]) ?? 0
+			protGen = Self.strictJSONUInt64(obj["generation"]) ?? 0
 			sensitive = Set((obj["sensitiveEnvironments"] as? [String]) ?? [])
 			if let pubMap = obj["public"] as? [String: [String]] {
 				for (env, keys) in pubMap {
 					publicByEnv[env] = Set(keys)
 				}
 			}
-			if Self.validateProtectionDocument(obj, expectedVaultId: vaultId) {
-				protectionDoc = obj
-			}
+			protectionDoc = obj
 		}
 
 		var bindingsDoc: [String: Any]?

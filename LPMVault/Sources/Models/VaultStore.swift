@@ -2686,9 +2686,9 @@ final class VaultStore {
         selectedProjectLoadFailure = .companion(refusal)
       }
       reloadKeyDescriptions()
-      if let projectID {
+      if let activeProjectId = selectedProjectId {
         Task { @MainActor [weak self] in
-          await self?.refreshPersonalOverridePresence(for: projectID)
+          await self?.refreshPersonalOverridePresence(for: activeProjectId)
         }
       }
       return
@@ -3723,6 +3723,11 @@ final class VaultStore {
     from review: EnvFileImportReview, skippingKeys: Set<String> = []
   ) async -> Result<Void, EnvFileImportError> {
     guard isUnlocked else { return .failure(.vaultLocked) }
+    if let project = projects.first(where: { $0.id == review.projectId }),
+      projectFolder(for: project) != review.schemaFolder
+    {
+      return .failure(.schemaChanged)
+    }
     let target = LocalEnvImportTarget(projectId: review.projectId, environment: review.environment)
     guard review.createsEnvironment, review.sessionGeneration == vaultSessionGeneration,
       localEnvReviewIDs[target] == review.id,
@@ -7574,6 +7579,9 @@ final class VaultStore {
     invalidateLocalStateRefresh()
     for key in personalOverrideLoadGenerations.keys {
       personalOverrideLoadGenerations[key] = (personalOverrideLoadGenerations[key] ?? 0) &+ 1
+    }
+    for (key, state) in personalOverridePresenceByProject where state == .loading {
+      personalOverridePresenceByProject.removeValue(forKey: key)
     }
     projectLoadGeneration &+= 1
     projectLoadTask?.cancel()

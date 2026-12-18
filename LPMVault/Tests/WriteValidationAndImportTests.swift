@@ -593,15 +593,23 @@ struct WriteValidationAndImportTests {
 		let singleReview = try await store.prepareEnvImport(
 			imported, from: .pastedText, to: vaultId, environment: "default", creating: false
 		).get()
+		let createReview = try await store.prepareEnvImport(
+			imported, from: .pastedText, to: vaultId, environment: "qa", creating: true
+		).get()
 		let multiReview = try await store.prepareMultiEnvImport(
 			imported, from: .pastedText, to: vaultId, environments: ["default", "dev"]
 		).get()
 
-		// Switch linked folder to restrictive folderB while both reviews are open.
+		// Switch linked folder to restrictive folderB while all reviews are open.
 		store.chooseProjectFolder(folderB.path, for: vaultId)
 		#expect(store.isCurrentEnvFileImportReview(singleReview) == false)
 		let singleCommit = await store.applyEnvFileImport(singleReview, replacingKeys: [])
 		#expect(singleCommit == .failure(.schemaChanged))
+		let createCommit = await store.createEnvironment(from: createReview)
+		guard case .failure(.schemaChanged) = createCommit else {
+			Issue.record("Expected createEnvironment to fail with .schemaChanged, got \(createCommit)")
+			return
+		}
 		let multiCommit = await store.applyMultiEnvImport(multiReview, confirmedProduction: true)
 		#expect(multiCommit == .failure(.schemaChanged))
 

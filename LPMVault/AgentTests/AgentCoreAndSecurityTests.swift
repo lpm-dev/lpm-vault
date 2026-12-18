@@ -1742,7 +1742,9 @@ struct AgentCoreAndSecurityTests {
 				service: String,
 				account: String,
 				authContext: LAContext?
-			) throws(AgentKeychainError) -> Bool { false }
+			) throws(AgentKeychainError) -> Bool {
+				items.removeValue(forKey: "\(group)|\(service)|\(account)") != nil
+			}
 		}
 
 		let fakeKeychain = InspectFakeKeychain()
@@ -1920,8 +1922,16 @@ struct AgentCoreAndSecurityTests {
 			#expect(envResp["ok"] as? Bool == true, "Expected \(validEnv) to be accepted")
 		}
 
-		// Reserved `__` vaultId, leading `~`, >128 UTF-8 byte vaultId, and `__index__` env are rejected.
-		for badVaultId in ["__reserved", "~proj", String(repeating: "é", count: 65)] {
+		// Reserved `__` vaultId, leading `~`, combining-mark bypasses, >128 UTF-8 byte vaultId,
+		// and `__index__` / `dev..qa` env names are rejected.
+		for badVaultId in [
+			"__reserved",
+			"__\u{0301}x",
+			"~proj",
+			"~\u{0301}x",
+			"a..\u{0301}b",
+			String(repeating: "é", count: 65),
+		] {
 			let reservedVault = service.handleInspectBindings([
 				"type": "inspect_bindings",
 				"home": ["homeDigest": homeDigest],
@@ -1930,13 +1940,15 @@ struct AgentCoreAndSecurityTests {
 			])
 			#expect(reservedVault["ok"] as? Bool == false, "Expected vaultId \(badVaultId.prefix(12)) rejected")
 		}
-		let reservedEnv = service.handleInspectBindings([
-			"type": "inspect_bindings",
-			"home": ["homeDigest": homeDigest],
-			"vaultId": vaultId,
-			"environment": "__index__",
-		])
-		#expect(reservedEnv["ok"] as? Bool == false)
+		for badEnv in ["__index__", "dev..qa", ".", ".."] {
+			let reservedEnv = service.handleInspectBindings([
+				"type": "inspect_bindings",
+				"home": ["homeDigest": homeDigest],
+				"vaultId": vaultId,
+				"environment": badEnv,
+			])
+			#expect(reservedEnv["ok"] as? Bool == false, "Expected env \(badEnv) rejected")
+		}
 
 		// Malformed stored bindings records (wrong vaultId, legacy `version` without `schemaVersion`,
 		// boolean/fractional `schemaVersion`, or foreign cached record during lock) fail closed with `session_refused`.
@@ -1999,7 +2011,7 @@ struct AgentCoreAndSecurityTests {
 		])
 		#expect(badKeyType["ok"] as? Bool == false)
 
-		// Keychain read errors fail closed instead of returning ok: true with empty bindings.
+		// Keychain read errors fail closed when cache is cold.
 		fakeKeychain.failReadsWith = .macLocked
 		let lockedResp = service.handleInspectBindings([
 			"type": "inspect_bindings",
@@ -2010,7 +2022,48 @@ struct AgentCoreAndSecurityTests {
 		#expect(lockedResp["ok"] as? Bool == false)
 		#expect((lockedResp["error"] as? [String: Any])?["code"] as? String == "mac_locked")
 
-		// Locked-cache fallback MUST NOT serve a foreign bindings document even if warmed earlier.
+		// Warm-cache control: valid metadata warmed via `project_in_use` serves locked reads,
+		// while a foreign bindings record warmed via `project_in_use` is rejected during lock.
+		let identity = AgentPeerIdentity(
+			pid: 1234,
+			auditSessionId: 100001,
+			desktopSessionId: "501-100001",
+			isGraphicalDesktopSession: true,
+			signedClientVersion: "0.91.0",
+			appLabel: "Terminal",
+			agentQualifier: "test"
+		)
+		fakeKeychain.failReadsWith = nil
+		let sharedService = AgentKeychainGroup.sharedService(credentialScope: nil)
+		let validProt = try JSONSerialization.data(withJSONObject: [
+			"schemaVersion": 1,
+			"vaultId": vaultId,
+			"generation": 1,
+			"public": [:],
+			"destinations": [],
+		])
+		let validValues = try JSONSerialization.data(withJSONObject: [
+			"environments": ["live": ["APP_NAME": "demo"]],
+		])
+		fakeKeychain.put(group: AgentKeychainGroup.shared, service: sharedService, account: vaultId, data: validValues)
+		fakeKeychain.put(group: AgentKeychainGroup.broker, service: brokerService, account: protAccount, data: validProt)
+		fakeKeychain.put(group: AgentKeychainGroup.broker, service: brokerService, account: bindingsAccount, data: encoded)
+		service.processNoticeForTesting([
+			"type": "notice",
+			"notice": "project_in_use",
+			"home": ["homeDigest": homeDigest],
+			"vaultId": vaultId,
+		], identity: identity)
+		fakeKeychain.failReadsWith = .macLocked
+		let warmLockedOk = service.handleInspectBindings([
+			"type": "inspect_bindings",
+			"home": ["homeDigest": homeDigest],
+			"vaultId": vaultId,
+			"environment": "live",
+		])
+		#expect(warmLockedOk["ok"] as? Bool == true)
+
+		// Now store a foreign bindings document, re-warm via `project_in_use`, and verify locked read refuses it.
 		fakeKeychain.failReadsWith = nil
 		let foreignDoc = try JSONSerialization.data(withJSONObject: [
 			"schemaVersion": 1,
@@ -2038,12 +2091,12 @@ struct AgentCoreAndSecurityTests {
 			],
 		])
 		fakeKeychain.put(group: AgentKeychainGroup.broker, service: brokerService, account: bindingsAccount, data: foreignDoc)
-		_ = service.handleInspectBindings([
-			"type": "inspect_bindings",
+		service.processNoticeForTesting([
+			"type": "notice",
+			"notice": "project_in_use",
 			"home": ["homeDigest": homeDigest],
 			"vaultId": vaultId,
-			"environment": "live",
-		])
+		], identity: identity)
 		fakeKeychain.failReadsWith = .macLocked
 		let lockedForeignResp = service.handleInspectBindings([
 			"type": "inspect_bindings",
@@ -2053,5 +2106,27 @@ struct AgentCoreAndSecurityTests {
 		])
 		#expect(lockedForeignResp["ok"] as? Bool == false)
 		#expect((lockedForeignResp["error"] as? [String: Any])?["code"] as? String == "mac_locked")
+
+		// Canonically equivalent Unicode vault IDs (NFC `é` vs NFD `e\u{0301}`) MUST NOT match ownership.
+		fakeKeychain.failReadsWith = nil
+		let nfcVaultId = "proj-caf\u{00E9}"
+		let nfdVaultId = "proj-cafe\u{0301}"
+		let nfcAccount = AgentKeychainGroup.bindingsAccount(vaultId: nfcVaultId)
+		let nfdDoc = try JSONSerialization.data(withJSONObject: [
+			"schemaVersion": 1,
+			"vaultId": nfdVaultId,
+			"generation": 1,
+			"projectLabel": "nfd",
+			"bindings": [],
+		])
+		fakeKeychain.put(group: AgentKeychainGroup.broker, service: brokerService, account: nfcAccount, data: nfdDoc)
+		let unicodeMismatchResp = service.handleInspectBindings([
+			"type": "inspect_bindings",
+			"home": ["homeDigest": homeDigest],
+			"vaultId": nfcVaultId,
+			"environment": "live",
+		])
+		#expect(unicodeMismatchResp["ok"] as? Bool == false)
+		#expect((unicodeMismatchResp["error"] as? [String: Any])?["code"] as? String == "session_refused")
 	}
 }

@@ -337,9 +337,9 @@ enum RustSchemaEngine {
 			if editIdx > 0 { totalBytes += 1 }
 			totalBytes += 7 + jsonStringByteLength(edit.key) // {"key":
 			if let value = edit.value {
-				totalBytes += 21 + jsonStringByteLength(value) // ,"op":"set","value":
+				totalBytes += 20 + jsonStringByteLength(value) // ,"op":"set","value":
 			} else {
-				totalBytes += 15 // ,"op":"remove"
+				totalBytes += 14 // ,"op":"remove"
 			}
 			totalBytes += 1 // }
 			if totalBytes > inputLimit { return nil }
@@ -439,6 +439,7 @@ enum RustSchemaEngine {
 			appendJSONString(service)
 		}
 		requestData.append(0x7D)
+		assert(requestData.count == totalBytes, "previewWrite byte-count pre-pass mismatch")
 		guard requestData.count <= inputLimit else { return nil }
 		let owned = schema.withUnsafeBytes { schemaBytes in
 			requestData.withUnsafeBytes { requestBytes in
