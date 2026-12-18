@@ -34,6 +34,68 @@ settings:
       CODE_SIGN_INJECT_BASE_ENTITLEMENTS: NO
 
 targets:
+  LPMVaultRelay:
+    type: xpc-service
+    platform: macOS
+    info:
+      path: RelayInfo.plist
+      properties:
+        CFBundleName: "LPM Vault Relay"
+        CFBundleDisplayName: "LPM Vault Relay"
+        CFBundlePackageType: "XPC!"
+        LSMinimumSystemVersion: "14.0"
+        XPCService:
+          ServiceType: Application
+          JoinExistingSession: true
+    sources:
+      - path: RelaySources
+    dependencies:
+      - framework: Vendor/RelayCore/LPMRelayCore.xcframework
+        embed: false
+    settings:
+      base:
+        PRODUCT_NAME: "LPM Vault Relay"
+        PRODUCT_BUNDLE_IDENTIFIER: dev.lpm.vault.relay
+        PRODUCT_MODULE_NAME: LPMVaultRelay
+        CODE_SIGN_ENTITLEMENTS: LPMVaultRelay.entitlements
+        ENABLE_APP_SANDBOX: YES
+        ENABLE_HARDENED_RUNTIME: YES
+        INFOPLIST_KEY_CFBundleDisplayName: "LPM Vault Relay"
+        SKIP_INSTALL: YES
+
+  LPMVaultAgent:
+    type: application
+    platform: macOS
+    info:
+      path: AgentInfo.plist
+      properties:
+        CFBundleName: "LPM Vault Agent"
+        CFBundleDisplayName: "LPM Vault Agent"
+        LSUIElement: true
+        LSMinimumSystemVersion: "14.0"
+    sources:
+      - path: AgentSources
+    dependencies:
+      - framework: Vendor/AgentCore/LPMAgentCore.xcframework
+        embed: false
+      - target: LPMVaultRelay
+        embed: true
+        copy:
+          destination: wrapper
+          subpath: Contents/XPCServices
+    settings:
+      base:
+        PRODUCT_NAME: "LPM Vault Agent"
+        PRODUCT_BUNDLE_IDENTIFIER: dev.lpm.vault.agent
+        PRODUCT_MODULE_NAME: LPMVaultAgent
+        CODE_SIGN_ENTITLEMENTS: LPMVaultAgent.entitlements
+        ENABLE_APP_SANDBOX: NO
+        ENABLE_HARDENED_RUNTIME: YES
+        INFOPLIST_KEY_CFBundleDisplayName: "LPM Vault Agent"
+        INFOPLIST_KEY_LSUIElement: YES
+        INFOPLIST_KEY_NSSupportsAutomaticTermination: NO
+        SKIP_INSTALL: YES
+
   LPMVault:
     type: application
     platform: macOS
@@ -56,10 +118,20 @@ targets:
         buildPhase: resources
       - path: Credits.html
         buildPhase: resources
+      - path: LaunchAgents/dev.lpm.vault.agent.plist
+        buildPhase:
+          copyFiles:
+            destination: wrapper
+            subpath: Contents/Library/LaunchAgents
     dependencies:
       - package: Sparkle
       - framework: Vendor/EnvEngine/LPMEnv.xcframework
         embed: false
+      - target: LPMVaultAgent
+        embed: true
+        copy:
+          destination: wrapper
+          subpath: Contents/Library/LoginItems
     settings:
       base:
         CODE_SIGN_ENTITLEMENTS: LPMVault.entitlements

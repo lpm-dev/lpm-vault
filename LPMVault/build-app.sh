@@ -15,8 +15,11 @@ APP_NAME="LPM Vault"
 TEAM_ID="${LPM_TEAM_ID:-823S8YKMRW}"
 SIGNING_IDENTITY="${LPM_SIGNING_IDENTITY:-Developer ID Application: Tolga Ergin (823S8YKMRW)}"
 PROVISIONING_PROFILE="${LPM_VAULT_PROVISIONING_PROFILE:-}"
+AGENT_PROVISIONING_PROFILE="${LPM_VAULT_AGENT_PROVISIONING_PROFILE:-}"
 EXPECTED_ACCESS_GROUP="$TEAM_ID.dev.lpm.vault.shared"
+EXPECTED_BROKER_ACCESS_GROUP="$TEAM_ID.dev.lpm.vault.broker"
 EXPECTED_APPLICATION_ID="$TEAM_ID.dev.lpm.vault"
+EXPECTED_AGENT_APPLICATION_ID="$TEAM_ID.dev.lpm.vault.agent"
 EXPECTED_PROFILE_ACCESS_GROUP="$TEAM_ID.*"
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
@@ -52,6 +55,10 @@ if [ -z "$PROVISIONING_PROFILE" ] || [ ! -f "$PROVISIONING_PROFILE" ]; then
 	echo "✗ Set LPM_VAULT_PROVISIONING_PROFILE to the Developer ID profile for dev.lpm.vault" >&2
 	exit 1
 fi
+if [ -z "$AGENT_PROVISIONING_PROFILE" ] || [ ! -f "$AGENT_PROVISIONING_PROFILE" ]; then
+	echo "✗ Set LPM_VAULT_AGENT_PROVISIONING_PROFILE to the Developer ID profile for dev.lpm.vault.agent" >&2
+	exit 1
+fi
 security cms -D -i "$PROVISIONING_PROFILE" >"$PROFILE_PLIST"
 PROFILE_TEAM_ID=$(/usr/libexec/PlistBuddy -c 'Print :TeamIdentifier:0' "$PROFILE_PLIST")
 PROFILE_APPLICATION_ID=$(
@@ -64,8 +71,32 @@ if [ "$PROFILE_TEAM_ID" != "$TEAM_ID" ] || \
 	! printf '%s\n' "$PROFILE_ACCESS_GROUPS" | awk \
 		-v exact="$EXPECTED_ACCESS_GROUP" \
 		-v wildcard="$EXPECTED_PROFILE_ACCESS_GROUP" \
+		'{ value = $0; gsub(/^[[:space:]]+|[[:space:]]+$/, "", value); if (value == exact || value == wildcard) found = 1 } END { exit(found ? 0 : 1) }' || \
+	! printf '%s\n' "$PROFILE_ACCESS_GROUPS" | awk \
+		-v exact="$EXPECTED_BROKER_ACCESS_GROUP" \
+		-v wildcard="$EXPECTED_PROFILE_ACCESS_GROUP" \
 		'{ value = $0; gsub(/^[[:space:]]+|[[:space:]]+$/, "", value); if (value == exact || value == wildcard) found = 1 } END { exit(found ? 0 : 1) }'; then
-	echo "✗ Provisioning profile does not authorize the LPM Vault shared Keychain contract" >&2
+	echo "✗ Provisioning profile does not authorize the LPM Vault Keychain contract" >&2
+	exit 1
+fi
+security cms -D -i "$AGENT_PROVISIONING_PROFILE" >"$PROFILE_PLIST"
+PROFILE_TEAM_ID=$(/usr/libexec/PlistBuddy -c 'Print :TeamIdentifier:0' "$PROFILE_PLIST")
+PROFILE_APPLICATION_ID=$(
+	/usr/libexec/PlistBuddy -c 'Print :Entitlements:com.apple.application-identifier' "$PROFILE_PLIST" 2>/dev/null ||
+		/usr/libexec/PlistBuddy -c 'Print :Entitlements:application-identifier' "$PROFILE_PLIST"
+)
+PROFILE_ACCESS_GROUPS=$(/usr/libexec/PlistBuddy -c 'Print :Entitlements:keychain-access-groups' "$PROFILE_PLIST")
+if [ "$PROFILE_TEAM_ID" != "$TEAM_ID" ] || \
+	[ "$PROFILE_APPLICATION_ID" != "$EXPECTED_AGENT_APPLICATION_ID" ] || \
+	! printf '%s\n' "$PROFILE_ACCESS_GROUPS" | awk \
+		-v exact="$EXPECTED_ACCESS_GROUP" \
+		-v wildcard="$EXPECTED_PROFILE_ACCESS_GROUP" \
+		'{ value = $0; gsub(/^[[:space:]]+|[[:space:]]+$/, "", value); if (value == exact || value == wildcard) found = 1 } END { exit(found ? 0 : 1) }' || \
+	! printf '%s\n' "$PROFILE_ACCESS_GROUPS" | awk \
+		-v exact="$EXPECTED_BROKER_ACCESS_GROUP" \
+		-v wildcard="$EXPECTED_PROFILE_ACCESS_GROUP" \
+		'{ value = $0; gsub(/^[[:space:]]+|[[:space:]]+$/, "", value); if (value == exact || value == wildcard) found = 1 } END { exit(found ? 0 : 1) }'; then
+	echo "✗ Agent provisioning profile does not authorize the LPM Vault Agent Keychain contract" >&2
 	exit 1
 fi
 if ! xcodebuild \
@@ -94,6 +125,7 @@ fi
 rm -rf "$BUILD_DIR/$APP_NAME.app"
 cp -R "$DERIVED_APP" "$BUILD_DIR/$APP_NAME.app"
 cp "$PROVISIONING_PROFILE" "$BUILD_DIR/$APP_NAME.app/Contents/embedded.provisionprofile"
+bash "$SCRIPT_DIR/Scripts/sign-helpers.sh" "$BUILD_DIR/$APP_NAME.app" "$SIGNING_IDENTITY" --timestamp=none "$AGENT_PROVISIONING_PROFILE"
 bash "$SCRIPT_DIR/Scripts/sign-sparkle.sh" "$BUILD_DIR/$APP_NAME.app" "$SIGNING_IDENTITY" --timestamp=none
 DEBUG_DYLIB="$BUILD_DIR/$APP_NAME.app/Contents/MacOS/$APP_NAME.debug.dylib"
 if [ -f "$DEBUG_DYLIB" ]; then

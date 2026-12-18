@@ -218,7 +218,9 @@ class ReleaseSecurity(unittest.TestCase):
             environment = dict(RUNNER_TEMP=directory, GH_TOKEN='publisher-token',
                                IMMUTABLE_RELEASES_READ_TOKEN='settings-read-token',
                                APPLE_DEVELOPER_ID_P12_BASE64=encoded, APPLE_DEVELOPER_ID_P12_PASSWORD='test-password',
-                               APPLE_VAULT_PROVISIONING_PROFILE_BASE64=encoded, APPLE_NOTARY_KEY_BASE64=encoded,
+                               APPLE_VAULT_PROVISIONING_PROFILE_BASE64=encoded,
+                               APPLE_VAULT_AGENT_PROVISIONING_PROFILE_BASE64=encoded,
+                               APPLE_NOTARY_KEY_BASE64=encoded,
                                APPLE_NOTARY_KEY_ID='test-key', APPLE_NOTARY_ISSUER_ID='test-issuer',
                                SPARKLE_PRIVATE_KEY='test-sparkle-key')
             with mock.patch.dict(os.environ, environment), \

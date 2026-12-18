@@ -1484,6 +1484,9 @@ final class VaultStore {
     let broker = BrokerGroupKeychain(authentication: auth)
     return LPMHomeMove(shared: shared, app: AppGroupKeychain(), broker: broker)
   }
+  @ObservationIgnored var revokeBrokerSessionsBeforeHomeMove: @Sendable () throws -> Void = {
+    try AgentManageClient.shared.revokeAllWindowsAndSessionsForHomeMove()
+  }
   /// Where an LPM home keeps its login credentials, including those an older
   /// LPM version kept in the login keychain, which a move upgrades first.
   @ObservationIgnored var lpmHomeCredentials: @Sendable (LPMHome) -> any AuthCredentialBackend = { home in
@@ -6654,6 +6657,7 @@ final class VaultStore {
 
   private func move(from source: LPMHome, to target: LPMHome, preferences: ThreadSafeDefaults) async throws {
     let move = lpmHomeMove(biometricService.keychainAuthenticationContext)
+    let revokeSessions = revokeBrokerSessionsBeforeHomeMove
     let logins = AuthSessionCoordinator(
       home: source, credentialBackend: lpmHomeCredentials(source),
       refreshOperation: { _, _, _ in throw AuthSessionRefreshError.invalidResponse })
@@ -6663,7 +6667,12 @@ final class VaultStore {
       leftovers = try await AuthSessionCoordinator.withLoginLocks(of: source) {
         try await AuthSessionCoordinator.withLoginLocks(of: target) {
           try await BlockingWork.run {
-            try move.move(from: source, to: target, prepareSource: { try logins.upgradeLegacyCredentialsHoldingLocks() }) {
+            try move.move(
+              from: source,
+              to: target,
+              prepareSource: { try logins.upgradeLegacyCredentialsHoldingLocks() },
+              revokeActiveSessions: { try revokeSessions() }
+            ) {
               LPMHome.choose(target, in: preferences.defaults)
               VaultKeychainTransactionLock.retire(source)
             }

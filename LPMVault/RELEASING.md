@@ -77,6 +77,7 @@ The release and verification workflows read these secrets from the `release` env
 | `APPLE_DEVELOPER_ID_P12_BASE64` | Base64 Developer ID Application export, including its private key |
 | `APPLE_DEVELOPER_ID_P12_PASSWORD` | Export password |
 | `APPLE_VAULT_PROVISIONING_PROFILE_BASE64` | Base64 Vault Developer ID profile |
+| `APPLE_VAULT_AGENT_PROVISIONING_PROFILE_BASE64` | Base64 Vault Agent Developer ID profile (with shared + broker Keychain groups) |
 | `APPLE_NOTARY_KEY_BASE64` | Base64 Apple API private key |
 | `APPLE_NOTARY_KEY_ID` | Apple API key identifier |
 | `APPLE_NOTARY_ISSUER_ID` | App Store Connect issuer UUID |
@@ -245,6 +246,7 @@ For local release artifacts, configure notarization and run:
 xcrun notarytool store-credentials lpm-vault-notary \
   --key /path/to/AuthKey.p8 --key-id YOUR_KEY_ID --issuer YOUR_ISSUER_UUID
 export LPM_VAULT_PROVISIONING_PROFILE=/path/to/Vault.provisionprofile
+export LPM_VAULT_AGENT_PROVISIONING_PROFILE=/path/to/VaultAgent.provisionprofile
 export NOTARYTOOL_PROFILE=lpm-vault-notary
 bash LPMVault/release-app.sh --version 1.0.0 --build 1
 bash LPMVault/Scripts/fetch-sparkle-tools.sh /tmp/vault-sparkle-tools
