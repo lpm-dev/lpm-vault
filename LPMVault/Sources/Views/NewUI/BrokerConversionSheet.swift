@@ -1022,6 +1022,10 @@ struct BrokerConversionSheet: View {
 			}
 			.buttonStyle(.plain)
 			.vaultPointingHand()
+			.onKeyPress(.return, phases: .down) { _ in
+				showAdvanced.toggle()
+				return .handled
+			}
 			.accessibilityIdentifier("broker-advanced-toggle")
 			.accessibilityLabel("Advanced")
 			.accessibilityValue(showAdvanced ? "Expanded" : "Collapsed")
