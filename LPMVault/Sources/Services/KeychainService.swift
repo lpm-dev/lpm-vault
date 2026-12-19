@@ -583,6 +583,13 @@ protocol KeychainServiceProtocol: Sendable {
 	func hasBrokeredBindingsResult(vaultId: String) -> Result<Bool, KeychainError>
 	func convertToBrokeredResult(_ request: VaultBrokerConversionRequest) -> Result<VaultBrokerConversionResult, KeychainError>
 	func updateBrokeredBindingResult(vaultId: String, binding: ProjectBindingsRecord.BindingRecord) -> Result<ProjectBindingsRecord, KeychainError>
+	func replaceBrokeredCredentialResult(
+		vaultId: String,
+		bindingId: String,
+		newSecret: SecretBytes,
+		updatedBinding: ProjectBindingsRecord.BindingRecord?
+	) -> Result<ProjectBindingsRecord, KeychainError>
+	func revealBrokeredCredentialResult(vaultId: String, bindingId: String) -> Result<SecretBytes, KeychainError>
 	func removeBrokeredBindingResult(vaultId: String, bindingId: String) -> Result<Void, KeychainError>
 	func backupBrokerCredentialsResult(vaultIds: [String]) -> Result<[BackupKeys.BrokerCredential], KeychainError>
 	func preflightCreateRestoredProjectResult(_ project: VaultProject) -> VaultRestoreWriteResult?
@@ -667,6 +674,17 @@ extension KeychainServiceProtocol {
 		.failure(.unexpectedStatus(errSecUnimplemented))
 	}
 	func updateBrokeredBindingResult(vaultId: String, binding: ProjectBindingsRecord.BindingRecord) -> Result<ProjectBindingsRecord, KeychainError> {
+		.failure(.unexpectedStatus(errSecUnimplemented))
+	}
+	func replaceBrokeredCredentialResult(
+		vaultId: String,
+		bindingId: String,
+		newSecret: SecretBytes,
+		updatedBinding: ProjectBindingsRecord.BindingRecord?
+	) -> Result<ProjectBindingsRecord, KeychainError> {
+		.failure(.unexpectedStatus(errSecUnimplemented))
+	}
+	func revealBrokeredCredentialResult(vaultId: String, bindingId: String) -> Result<SecretBytes, KeychainError> {
 		.failure(.unexpectedStatus(errSecUnimplemented))
 	}
 	func removeBrokeredBindingResult(vaultId: String, bindingId: String) -> Result<Void, KeychainError> {
@@ -4699,6 +4717,34 @@ final class KeychainService: KeychainServiceProtocol, @unchecked Sendable {
 
 	func updateBrokeredBindingResult(vaultId: String, binding: ProjectBindingsRecord.BindingRecord) -> Result<ProjectBindingsRecord, KeychainError> {
 		do { return .success(try store.updateBrokeredBinding(vaultId: vaultId, binding: binding)) }
+		catch let error as KeychainStoreError { return .failure(keychainError(from: error)) }
+		catch { return .failure(.unexpectedStatus(errSecInternalComponent)) }
+	}
+
+	func replaceBrokeredCredentialResult(
+		vaultId: String,
+		bindingId: String,
+		newSecret: SecretBytes,
+		updatedBinding: ProjectBindingsRecord.BindingRecord? = nil
+	) -> Result<ProjectBindingsRecord, KeychainError> {
+		do {
+			return .success(
+				try store.replaceBrokeredCredential(
+					vaultId: vaultId,
+					bindingId: bindingId,
+					newSecret: newSecret,
+					updatedBinding: updatedBinding
+				)
+			)
+		} catch let error as KeychainStoreError {
+			return .failure(keychainError(from: error))
+		} catch {
+			return .failure(.unexpectedStatus(errSecInternalComponent))
+		}
+	}
+
+	func revealBrokeredCredentialResult(vaultId: String, bindingId: String) -> Result<SecretBytes, KeychainError> {
+		do { return .success(try store.revealBrokeredCredential(vaultId: vaultId, bindingId: bindingId)) }
 		catch let error as KeychainStoreError { return .failure(keychainError(from: error)) }
 		catch { return .failure(.unexpectedStatus(errSecInternalComponent)) }
 	}

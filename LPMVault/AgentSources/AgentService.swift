@@ -1810,7 +1810,15 @@ final class AgentService: @unchecked Sendable {
 					hosts = [clampText(sanitizeFreeText(host))]
 				}
 				placementsSummary = ["PostgreSQL wire protocol"]
-				pathPolicySummary = "PostgreSQL proxy"
+				let db = (pg["database"] as? String).map(sanitizeFreeText) ?? ""
+				let role = (pg["user"] as? String).map(sanitizeFreeText) ?? ""
+				if !db.isEmpty && !role.isEmpty {
+					pathPolicySummary = clampText("database \(db) as \(role) (PostgreSQL proxy)")
+				} else if !db.isEmpty {
+					pathPolicySummary = clampText("database \(db) (PostgreSQL proxy)")
+				} else {
+					pathPolicySummary = "PostgreSQL proxy"
+				}
 			}
 		}
 
