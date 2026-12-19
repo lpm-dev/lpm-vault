@@ -1348,9 +1348,24 @@ private struct VaultMatrixRow: View {
 	}
 
 	private var valuesActuallyShown: Bool {
-		guard isRevealed else { return false }
+		guard totalConfiguredEnvironments > 0, isRevealed else { return false }
 		if brokeredEnvironments.isEmpty { return true }
 		return brokeredEnvironments.allSatisfy { revealedBrokerValues[$0] != nil }
+	}
+
+	private var matrixRowAccessibilityLabel: String {
+		var parts = ["\(key), set in \(totalConfiguredEnvironments) of \(environments.count) environments"]
+		if isPublic { parts.append("public") }
+		if !brokeredEnvironments.isEmpty { parts.append("through LPM") }
+		if totalConfiguredEnvironments > 0 {
+			parts.append("values \(valuesActuallyShown ? "shown" : "hidden")")
+		} else if !preparedEnvironments.isEmpty {
+			parts.append("prepared")
+		}
+		if checks.invalidKeys.contains(key) { parts.append("fails its rules") }
+		if isEdited { parts.append("unsaved changes") }
+		if !found.isEmpty { parts.append("found by value search") }
+		return parts.joined(separator: ", ")
 	}
 
 	var body: some View {
@@ -1430,11 +1445,13 @@ private struct VaultMatrixRow: View {
 		.contentShape(Rectangle())
 		.onHover { hovering = $0 }
 		.accessibilityElement(children: .ignore)
-		.accessibilityLabel("\(key), set in \(totalConfiguredEnvironments) of \(environments.count) environments\(isPublic ? ", public" : "")\(brokeredEnvironments.isEmpty ? "" : ", through LPM"), values \(valuesActuallyShown ? "shown" : "hidden")\(checks.invalidKeys.contains(key) ? ", fails its rules" : "")\(isEdited ? ", unsaved changes" : "")\(found.isEmpty ? "" : ", found by value search")")
+		.accessibilityLabel(matrixRowAccessibilityLabel)
 		.accessibilityValue(snapshot.hasDrift(for: key) ? "Values differ" : "Values consistent")
 		.accessibilityAddTraits(isSelected ? .isSelected : [])
-		.accessibilityAction(named: isRevealed ? "Hide values" : "Reveal values", onReveal)
 		.accessibilityActions {
+			if totalConfiguredEnvironments > 0 {
+				Button(valuesActuallyShown ? "Hide values" : "Reveal values", action: onReveal)
+			}
 			ForEach(searchable, id: \.self) { environment in
 				Button("Find where the \(VaultProject.displayName(for: environment)) value is used") { onFindValue(environment) }
 			}

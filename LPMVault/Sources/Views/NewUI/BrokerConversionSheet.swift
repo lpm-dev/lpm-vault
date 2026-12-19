@@ -336,6 +336,7 @@ struct BrokerConversionSheet: View {
 					}
 				}
 				.padding(20)
+				.frame(maxWidth: .infinity, alignment: .leading)
 			}
 
 			VaultSheetFooter {
@@ -767,8 +768,10 @@ struct BrokerConversionSheet: View {
 					Text("RDS Global Bundle").tag(ProjectBindingsRecord.PgTrustPreset.rdsGlobalBundle.rawValue)
 					Text("Custom CA").tag("custom-ca")
 				}
-				.pickerStyle(.segmented)
+				.pickerStyle(.menu)
 				.labelsHidden()
+				.frame(maxWidth: .infinity, alignment: .leading)
+				.accessibilityIdentifier("broker-pg-tls-trust-picker")
 
 				if trustPreset == "custom-ca" {
 					TextEditor(text: $customCaPem)
@@ -998,22 +1001,45 @@ struct BrokerConversionSheet: View {
 	// MARK: - Collapsed Advanced Section
 
 	private var advancedDisclosureSection: some View {
-		DisclosureGroup(isExpanded: $showAdvanced) {
-			VStack(alignment: .leading, spacing: 12) {
-				if kind == .database {
-					postgresTlsAdvancedSection
-				} else {
-					httpTechnicalSettingsSection
+		VStack(alignment: .leading, spacing: 0) {
+			Button {
+				showAdvanced.toggle()
+			} label: {
+				HStack(spacing: 6) {
+					Image(systemName: showAdvanced ? "chevron.down" : "chevron.right")
+						.font(.system(size: 10, weight: .semibold))
+						.foregroundStyle(VaultPalette.textTertiary)
+						.frame(width: 12)
+						.accessibilityHidden(true)
+					Text("Advanced")
+						.font(.system(size: 12, weight: .semibold))
+						.foregroundStyle(VaultPalette.textSecondary)
+					Spacer(minLength: 0)
 				}
+				.padding(12)
+				.frame(maxWidth: .infinity, alignment: .leading)
+				.contentShape(Rectangle())
 			}
-			.padding(.top, 10)
-		} label: {
-			Text("Advanced")
-				.font(.system(size: 12, weight: .semibold))
-				.foregroundStyle(VaultPalette.textSecondary)
+			.buttonStyle(.plain)
+			.vaultPointingHand()
+			.accessibilityIdentifier("broker-advanced-toggle")
+			.accessibilityLabel("Advanced")
+			.accessibilityValue(showAdvanced ? "Expanded" : "Collapsed")
+
+			if showAdvanced {
+				VStack(alignment: .leading, spacing: 12) {
+					if kind == .database {
+						postgresTlsAdvancedSection
+					} else {
+						httpTechnicalSettingsSection
+					}
+				}
+				.padding(.horizontal, 12)
+				.padding(.bottom, 12)
+				.frame(maxWidth: .infinity, alignment: .leading)
+			}
 		}
-		.accessibilityIdentifier("broker-advanced-toggle")
-		.padding(12)
+		.frame(maxWidth: .infinity, alignment: .leading)
 		.background(RoundedRectangle(cornerRadius: 8).fill(VaultPalette.card))
 		.overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(VaultPalette.border, lineWidth: 1))
 	}

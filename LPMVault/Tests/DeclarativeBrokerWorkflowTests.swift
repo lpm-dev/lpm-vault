@@ -1085,5 +1085,154 @@ extension SheetInteractionTests {
 			#expect(afterDestinationChange.contains("Superuser role (postgres) requires confirmation before saving."))
 			#expect(!afterDestinationChange.contains("Connect with superuser role (override)"))
 		}
+
+		@Test("Broker binding sheet Advanced row toggles on full header click and PostgreSQL TLS picker stays within sheet width with helper banner")
+		func brokerBindingSheetAdvancedToggleAndPostgresTlsStayWithinBounds() async throws {
+			let project = VaultProject(
+				id: "proj-pg-advanced-bounds",
+				name: "PG Advanced Bounds App",
+				path: "",
+				environments: ["dev": ["APP_NAME": "demo"]]
+			)
+			let (store, _, _) = try await makeIsolatedStore(project: project)
+			let parsedPg = try #require(PostgresCredentialParser.parse("postgresql://reader:pw@db-a.example:5432/app"))
+			let pgBinding = ProjectBindingsRecord.BindingRecord(
+				id: "bind-pg-bounds",
+				generation: 1,
+				environment: "dev",
+				key: "DATABASE_URL",
+				label: parsedPg.targetLabel,
+				hiddenForm: parsedPg.hiddenDisplayForm,
+				placeholderShape: "postgresql-stand-in",
+				credentialGroup: parsedPg.credentialGroupKey,
+				state: .active,
+				policy: .init(),
+				spec: .postgresql(.init(
+					host: parsedPg.host,
+					port: parsedPg.port,
+					database: parsedPg.database,
+					user: parsedPg.username,
+					provider: parsedPg.provider,
+					mode: parsedPg.connectionMode,
+					urlSyntax: .uri,
+					keptParams: parsedPg.keptParameters,
+					upstreamAuth: parsedPg.upstreamAuth,
+					requireChannelBinding: parsedPg.requireChannelBinding,
+					requireAuth: parsedPg.requireAuth,
+					plaintextLoopback: parsedPg.plaintextLoopback,
+					trust: .bundledRoots,
+					routingOptions: parsedPg.routingOptions,
+					discreteKeys: nil
+				))
+			)
+			_ = await store.convertToBrokered(
+				VaultBrokerConversionRequest(
+					vaultId: project.id,
+					projectLabel: project.name,
+					bindings: [pgBinding],
+					secrets: [.init(bindingId: pgBinding.id, secret: secretBytes("pw"))],
+					home: store.lpmHome
+				)
+			)
+			let helperOff = AgentRegistrationService(controller: StubHelperController(initial: .notRegistered))
+
+			let host = SheetTestHost(
+				BrokerConversionSheet(
+					store: store,
+					project: project,
+					target: BrokerConversionTarget(
+						projectId: project.id,
+						environment: "dev",
+						key: "DATABASE_URL",
+						existingBindingId: pgBinding.id
+					),
+					agentRegistration: helperOff
+				),
+				size: NSSize(width: 600, height: 640)
+			)
+			defer { host.window.close() }
+			try await host.settle()
+
+			// Clicking the "Advanced" header button (not just a chevron) must expand TLS Trust.
+			let beforeExpand = try await host.text()
+			#expect(!beforeExpand.contains("TLS TRUST"))
+			try await host.click("Advanced")
+			#expect(try await host.waitForText("TLS TRUST"))
+
+			// Expanding PostgreSQL TLS with the helper banner visible must never widen or clip the left edge.
+			let contentView = try #require(host.window.contentView)
+			contentView.layoutSubtreeIfNeeded()
+			let removeButton = try #require(
+				AccessibilityTree.elements(in: contentView).first { $0.label == "Remove Binding…" }
+			)
+			let removeCenter = AccessibilityTree.center(of: removeButton, in: host.window)
+			#expect(removeCenter.x > 0 && removeCenter.x < contentView.bounds.width)
+			let advancedToggle = try #require(
+				AccessibilityTree.elements(in: contentView).first { $0.label == "Advanced" }
+			)
+			#expect(advancedToggle.value == "Expanded")
+		}
+
+		@Test("Prepared row with zero stored values omits reveal state and action in All Keys after Reveal All")
+		func preparedZeroValueRowOmitsRevealStateAfterRevealAll() async throws {
+			let folder = FileManager.default.temporaryDirectory
+				.appendingPathComponent("lpm-vault-prepared-vo-\(UUID().uuidString)")
+			try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+			defer { try? FileManager.default.removeItem(at: folder) }
+
+			let json = """
+			{
+				"brokerRequests": {
+					"version": 1,
+					"environments": {
+						"dev": {
+							"DATABASE_URL": { "presetId": "postgresql", "action": "connect-read-only" }
+						}
+					}
+				}
+			}
+			"""
+			try json.write(to: folder.appendingPathComponent("lpm.json"), atomically: true, encoding: .utf8)
+
+			let project = VaultProject(
+				id: "proj-prepared-vo",
+				name: "Prepared VO App",
+				path: folder.path,
+				environments: [
+					"dev": ["APP_SECRET": "dev_secret_value"],
+					"live": ["APP_SECRET": "live_secret_value"],
+				]
+			)
+			let (store, _, _) = try await makeIsolatedStore(project: project)
+			let envDefaults = UserDefaults(suiteName: "dev.lpm.vault.prepared-vo-test")!
+			let host = SheetTestHost(
+				VaultWorkspaceView(store: store)
+					.environment(UpdateChecker())
+					.environment(VaultAppearanceSettings(defaults: envDefaults))
+					.environment(VaultQuitSettings(defaults: envDefaults)),
+				size: NSSize(width: 1120, height: 700),
+				keepsRequestedSize: true,
+				usesHostingView: true
+			)
+			defer { host.window.close() }
+			#expect(try await host.waitUntil { store.workspaceSnapshots[project.id] != nil })
+			try await host.settle()
+
+			let revealAll = try await host.waitForElement(saying: "Reveal all values")
+			revealAll.press()
+			try await host.settle()
+
+			let contentView = try #require(host.window.contentView)
+			let dbRow = try #require(
+				AccessibilityTree.elements(in: contentView).first {
+					$0.label?.hasPrefix("DATABASE_URL,") == true
+				}
+			)
+			let label = try #require(dbRow.label)
+			#expect(label.contains("set in 0 of 2 environments"))
+			#expect(label.contains("prepared"))
+			#expect(!label.contains("values shown"))
+			#expect(!label.contains("values hidden"))
+		}
 	}
 }
