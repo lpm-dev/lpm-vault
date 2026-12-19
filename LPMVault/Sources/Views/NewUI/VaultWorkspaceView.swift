@@ -23,6 +23,8 @@ struct VaultWorkspaceView: View {
 	@State private var confirmsSignOut = false
 	@State private var schemaPanelSession = UUID()
 	@State private var revealedKeys: Set<String> = []
+	@State private var revealedBrokerValuesByEnvironment: [String: [String: String]] = [:]
+	@State private var brokerRevealTask: Task<Void, Never>?
 	@State private var showsInspector = false
 	@State private var shownMenu: WorkspaceMenu?
 	@State private var workspaceWidth: CGFloat = 0
@@ -318,13 +320,131 @@ struct VaultWorkspaceView: View {
 			exportID = nil
 			mode = mode.synchronized(to: environment)
 			revealedKeys.removeAll()
+			clearRevealedBrokerValues()
 			shownMenu = nil
 		}
 		.onChange(of: mode) { _, _ in
 			revealedKeys.removeAll()
+			clearRevealedBrokerValues()
 			shownMenu = nil
 		}
-		.onChange(of: store.valueAccess.hideGeneration) { _, _ in revealedKeys.removeAll() }
+		.onChange(of: store.valueAccess.hideGeneration) { _, _ in
+			revealedKeys.removeAll()
+			clearRevealedBrokerValues()
+		}
+		.onChange(of: revealedKeys) { _, _ in
+			syncRevealedBrokerValues()
+		}
+		.onChange(of: project.map { store.brokerBindingsByProject[$0.id]?.generation ?? 0 } ?? 0) { _, _ in
+			clearRevealedBrokerValues()
+			syncRevealedBrokerValues()
+		}
+		.onReceive(NotificationCenter.default.publisher(for: NSApplication.didResignActiveNotification)) { _ in
+			if !revealedBrokerValuesByEnvironment.isEmpty {
+				let revealedBrokerKeys = Set(revealedBrokerValuesByEnvironment.values.flatMap(\.keys))
+				revealedKeys.subtract(revealedBrokerKeys)
+				clearRevealedBrokerValues()
+			}
+		}
+		.onDisappear {
+			clearRevealedBrokerValues()
+		}
+	}
+
+	private func clearRevealedBrokerValues() {
+		brokerRevealTask?.cancel()
+		brokerRevealTask = nil
+		revealedBrokerValuesByEnvironment.removeAll()
+	}
+
+	private func syncRevealedBrokerValues() {
+		guard store.isUnlocked, let project, !revealedKeys.isEmpty else {
+			clearRevealedBrokerValues()
+			return
+		}
+		let allBindings = store.brokerBindings(for: project.id).filter {
+			if case .disabled = $0.state { return false }
+			return true
+		}
+		let activeEnvFilter: String? = if case .environment(let env) = mode { env } else { nil }
+		var neededBindings: [ProjectBindingsRecord.BindingRecord] = []
+		var validKeysByEnv: [String: Set<String>] = [:]
+		for binding in allBindings {
+			if let activeEnvFilter, binding.environment != activeEnvFilter { continue }
+			var matchingKeys: [String] = []
+			if revealedKeys.contains(binding.key) { matchingKeys.append(binding.key) }
+			if case .postgresql(let pg) = binding.spec, let discrete = pg.discreteKeys {
+				for k in discrete.allKeys where revealedKeys.contains(k) {
+					matchingKeys.append(k)
+				}
+			}
+			guard !matchingKeys.isEmpty else { continue }
+			for k in matchingKeys {
+				validKeysByEnv[binding.environment, default: []].insert(k)
+			}
+			let alreadyLoaded = matchingKeys.allSatisfy { revealedBrokerValuesByEnvironment[binding.environment]?[$0] != nil }
+			if !alreadyLoaded {
+				neededBindings.append(binding)
+			}
+		}
+
+		// Prune any previously revealed brokered keys that are no longer revealed.
+		for (env, map) in revealedBrokerValuesByEnvironment {
+			let allowed = validKeysByEnv[env] ?? []
+			let filtered = map.filter { allowed.contains($0.key) }
+			if filtered.isEmpty {
+				revealedBrokerValuesByEnvironment.removeValue(forKey: env)
+			} else {
+				revealedBrokerValuesByEnvironment[env] = filtered
+			}
+		}
+
+		guard !neededBindings.isEmpty else { return }
+		brokerRevealTask?.cancel()
+		let projectId = project.id
+		let expectedHideGen = store.valueAccess.hideGeneration
+		brokerRevealTask = Task {
+			for binding in neededBindings {
+				guard !Task.isCancelled else { return }
+				let result = await store.revealBrokeredCredential(vaultId: projectId, bindingId: binding.id)
+				guard !Task.isCancelled,
+					store.isUnlocked,
+					store.selectedProjectId == projectId,
+					store.valueAccess.hideGeneration == expectedHideGen
+				else {
+					return
+				}
+				guard case .success(let secretBytes) = result else { continue }
+				let rawSecret = secretBytes.withUnsafeBytes { String(decoding: $0, as: UTF8.self) }
+				switch binding.spec {
+				case .http:
+					if revealedKeys.contains(binding.key) {
+						revealedBrokerValuesByEnvironment[binding.environment, default: [:]][binding.key] = rawSecret
+					}
+				case .postgresql(let pg):
+					if revealedKeys.contains(binding.key) {
+						let display = pg.urlSyntax == .discreteVars
+							? rawSecret
+							: "postgresql://\(pg.user):\(rawSecret)@\(pg.host):\(pg.port)/\(pg.database)"
+						revealedBrokerValuesByEnvironment[binding.environment, default: [:]][binding.key] = display
+					}
+					if let discrete = pg.discreteKeys {
+						if let key = discrete.hostKey, revealedKeys.contains(key) {
+							revealedBrokerValuesByEnvironment[binding.environment, default: [:]][key] = pg.host
+						}
+						if let key = discrete.portKey, revealedKeys.contains(key) {
+							revealedBrokerValuesByEnvironment[binding.environment, default: [:]][key] = String(pg.port)
+						}
+						if let key = discrete.userKey, revealedKeys.contains(key) {
+							revealedBrokerValuesByEnvironment[binding.environment, default: [:]][key] = pg.user
+						}
+						if let key = discrete.databaseKey, revealedKeys.contains(key) {
+							revealedBrokerValuesByEnvironment[binding.environment, default: [:]][key] = pg.database
+						}
+					}
+				}
+			}
+		}
 	}
 
 	/// The page with what the app's commands ask of it, and what follows the
@@ -1681,6 +1801,7 @@ struct VaultWorkspaceView: View {
 		schemaReview = nil
 		schemaMark = nil
 		revealedKeys.removeAll()
+		clearRevealedBrokerValues()
 		showsInspector = false
 		shownMenu = nil
 		conflictTarget = nil
@@ -1897,6 +2018,7 @@ struct VaultWorkspaceView: View {
 				}
 				return map
 			}(),
+			revealedBrokerValuesByEnvironment: revealedBrokerValuesByEnvironment,
 			preparedBrokerKeysByEnvironment: {
 				let doc = BrokerRequests.loadFromFolder(store.projectFolder(for: project))
 				guard case .parsed(_, _, let byEnv) = doc else { return [:] }

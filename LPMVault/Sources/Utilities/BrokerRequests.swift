@@ -522,9 +522,9 @@ enum BrokerRequests {
 				rules.count == 1,
 				rules[0].exact,
 				rules[0].methods.map({ $0.uppercased() }) == ["GET"],
-				BrokerTaskCatalog.extractCloudflareZoneId(fromPath: rules[0].pathPrefix) != nil
+				let zoneId = BrokerTaskCatalog.extractCloudflareZoneId(fromPath: rules[0].pathPrefix)
 			{
-				return "Through LPM · \(envLabel) · Read DNS records for this zone."
+				return "Through LPM · \(envLabel) · Read DNS records for zone \(zoneId)."
 			}
 			let hostText = http.hosts.joined(separator: ", ")
 			switch http.pathPolicy {
@@ -558,6 +558,9 @@ enum BrokerRequests {
 			return "Through LPM · \(envLabel) · Connect to PostgreSQL."
 		case .http(let http):
 			if http.presetId == "cloudflare" && http.actionId == BrokerTaskCatalog.cloudflareReadDnsActionId {
+				if let zoneId = http.cloudflareZoneId {
+					return "Through LPM · \(envLabel) · Read DNS records for zone \(zoneId)."
+				}
 				return "Through LPM · \(envLabel) · Read DNS records for this zone."
 			}
 			let hostText = http.hosts.joined(separator: ", ")

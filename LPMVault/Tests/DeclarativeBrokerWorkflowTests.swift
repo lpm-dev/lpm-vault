@@ -183,7 +183,7 @@ struct DeclarativeBrokerRequestsTests {
 			schemaOverview: nil
 		))
 		#expect(cfPrepared.status == .prepared)
-		#expect(cfPrepared.compactSummary.contains("Read DNS records for this zone"))
+		#expect(cfPrepared.compactSummary.contains("Read DNS records for zone \(Self.zoneA)"))
 
 		// Active binding stays `.active` when scope matches (even if reason changes),
 		// and transitions to `.pendingScopeChange` when CLOUDFLARE_ZONE_ID changes.
@@ -224,6 +224,9 @@ struct DeclarativeBrokerRequestsTests {
 			schemaOverview: nil
 		))
 		#expect(cfPending.status == .pendingScopeChange)
+		#expect(cfPending.approvedSummary?.contains(Self.zoneA) == true)
+		#expect(cfPending.proposedSummary?.contains(Self.zoneB) == true)
+		#expect(cfPending.approvedSummary != cfPending.proposedSummary)
 	}
 
 	@Test("brokerRequests rejects unknown envelope version without breaking existing bindings")
@@ -811,12 +814,14 @@ extension SheetInteractionTests {
 			defer { cfHost.window.close() }
 			try await cfHost.settle()
 
-			// Masked by default; stand-in signature not shown in Value row; Pending scope change shown!
+			// Masked by default; stand-in signature not shown in Value row; Pending scope change identifies BOTH differing zones!
 			let initialText = try await cfHost.text()
 			#expect(initialText.contains("Token stored"))
 			#expect(!initialText.contains("cf_canary_secret_v1_alpha"))
 			#expect(!initialText.contains("cf_lpm***"))
 			#expect(initialText.contains("Pending scope change"))
+			#expect(initialText.contains(DeclarativeBrokerRequestsTests.zoneA))
+			#expect(initialText.contains(DeclarativeBrokerRequestsTests.zoneB))
 
 			// Local Reveal exposes synthetic canary; lock/hideGeneration re-masks immediately.
 			try await cfHost.click("Reveal")
@@ -952,11 +957,53 @@ extension SheetInteractionTests {
 			defer { workspaceHost.window.close() }
 			try await workspaceHost.settle()
 
+			#expect(try await workspaceHost.waitUntil { store.workspaceSnapshots[project.id] != nil })
+			try await workspaceHost.settle()
+
 			let workspaceText = try await workspaceHost.text()
 			#expect(!workspaceText.contains("Review 1 key"))
 			#expect(!workspaceText.contains("Keep Hidden"))
 			#expect(!workspaceText.contains("Mark 1 Public"))
 			#expect(!workspaceText.contains("cf_lpm***"))
+			#expect(!workspaceText.contains("cf_live_hidden_table_token"))
+
+			// Before Reveal All, VoiceOver must report the brokered matrix row as hidden.
+			let contentView = try #require(workspaceHost.window.contentView)
+			let cfRowBefore = AccessibilityTree.elements(in: contentView).first {
+				$0.label?.hasPrefix("CLOUDFLARE_API_TOKEN,") == true
+			}
+			#expect(cfRowBefore?.label?.contains("values hidden") == true)
+
+			// Pressing Reveal All reveals brokered values for the Vault owner and updates VoiceOver accurately.
+			let revealAllMatrix = try await workspaceHost.waitForElement(saying: "Reveal all values")
+			revealAllMatrix.press()
+			#expect(try await workspaceHost.waitUntil {
+				AccessibilityTree.elements(in: contentView)
+					.first { $0.label?.hasPrefix("CLOUDFLARE_API_TOKEN,") == true }?
+					.label?.contains("values shown") == true
+			})
+
+			// Hiding re-masks the brokered value and restores VoiceOver "values hidden".
+			store.valueAccess.hideRevealed()
+			try await workspaceHost.settle()
+			let cfRowAfterHide = AccessibilityTree.elements(in: contentView).first {
+				$0.label?.hasPrefix("CLOUDFLARE_API_TOKEN,") == true
+			}
+			#expect(cfRowAfterHide?.label?.contains("values hidden") == true)
+
+			// Switch to .env.live single-environment view and verify Reveal All renders the actual secret in the Value column.
+			try await workspaceHost.click(".env.live")
+			try await workspaceHost.settle()
+			let liveMasked = try await workspaceHost.text()
+			#expect(!liveMasked.contains("cf_live_hidden_table_token"))
+			let revealAllLive = try await workspaceHost.waitForElement(saying: "Reveal all values")
+			revealAllLive.press()
+			#expect(try await workspaceHost.waitForText("cf_live_hidden_table_token"))
+
+			store.valueAccess.hideRevealed()
+			try await workspaceHost.settle()
+			let liveHiddenAgain = try await workspaceHost.text()
+			#expect(!liveHiddenAgain.contains("cf_live_hidden_table_token"))
 
 			// 2. DB_POOL_MAX_CONNECTIONS stays Hidden in dev and live; Make Public in dev applies ONLY to dev.
 			#expect(store.protectionBadge(for: "DB_POOL_MAX_CONNECTIONS", in: "dev", projectId: project.id) == .hidden)
@@ -965,6 +1012,78 @@ extension SheetInteractionTests {
 			_ = await store.setKeysPublic(["DB_POOL_MAX_CONNECTIONS"], in: "dev", for: project)
 			#expect(store.protectionBadge(for: "DB_POOL_MAX_CONNECTIONS", in: "dev", projectId: project.id) == .publicValue)
 			#expect(store.protectionBadge(for: "DB_POOL_MAX_CONNECTIONS", in: "live", projectId: project.id) == .hidden)
+		}
+
+		@Test("PostgreSQL prepared sidebar updates summary for superuser override and clears it when destination changes")
+		func postgresPreparedSidebarUpdatesSummaryForSuperuserOverride() async throws {
+			let folder = FileManager.default.temporaryDirectory
+				.appendingPathComponent("lpm-vault-sidebar-pg-override-\(UUID().uuidString)")
+			try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+			defer { try? FileManager.default.removeItem(at: folder) }
+
+			let json = """
+			{
+				"brokerRequests": {
+					"version": 1,
+					"environments": {
+						"live": {
+							"DATABASE_URL": { "presetId": "postgresql", "action": "connect-read-only" }
+						}
+					}
+				}
+			}
+			"""
+			try json.write(to: folder.appendingPathComponent("lpm.json"), atomically: true, encoding: .utf8)
+
+			let project = VaultProject(
+				id: "proj-sidebar-pg-override",
+				name: "PG Sidebar Override App",
+				path: folder.path,
+				environments: ["live": ["APP_NAME": "demo"]]
+			)
+			let (store, _, _) = try await makeIsolatedStore(project: project)
+			let stubHelper = AgentRegistrationService(controller: StubHelperController(initial: .enabled))
+
+			var revealedKeys: Set<String> = []
+			let host = SheetTestHost(
+				VaultInspectorView(
+					store: store,
+					project: project,
+					environments: ["live"],
+					mode: .environment("live"),
+					selectedKey: "DATABASE_URL",
+					revealedKeys: Binding(get: { revealedKeys }, set: { revealedKeys = $0 }),
+					onClose: {},
+					onCopy: { _ in },
+					onDelete: { _, _ in },
+					onAddElsewhere: { _, _ in },
+					onRenamed: { _, _ in },
+					agentRegistration: stubHelper
+				),
+				size: NSSize(width: 420, height: 760)
+			)
+			defer { host.window.close() }
+			try await host.settle()
+
+			try host.enterText("postgresql://postgres:secret@host-a.example:5432/db_a", placeholder: "Paste read-only PostgreSQL URL (postgresql://…)")
+			try await host.settle()
+			let beforeOverride = try await host.text()
+			#expect(beforeOverride.contains("Superuser role (postgres) requires confirmation before saving."))
+			#expect(!beforeOverride.contains("Connect with a read-only role"))
+
+			let toggle = try await host.waitForElement(saying: "Proceed with postgres anyway")
+			toggle.press()
+			try await host.settle()
+			let afterOverride = try await host.text()
+			#expect(afterOverride.contains("Connect with superuser role (override)"))
+			#expect(!afterOverride.contains("Connect with a read-only role"))
+
+			// Changing destination must reset the superuser override and revert the summary.
+			try host.enterText("postgresql://postgres:secret@host-b.example:5432/db_b", placeholder: "Paste read-only PostgreSQL URL (postgresql://…)")
+			try await host.settle()
+			let afterDestinationChange = try await host.text()
+			#expect(afterDestinationChange.contains("Superuser role (postgres) requires confirmation before saving."))
+			#expect(!afterDestinationChange.contains("Connect with superuser role (override)"))
 		}
 	}
 }

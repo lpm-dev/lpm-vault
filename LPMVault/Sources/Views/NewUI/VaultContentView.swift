@@ -131,6 +131,8 @@ struct VaultContentView: View {
 	var protectionBadge: (_ key: String, _ environment: String) -> VaultKeyProtectionBadgeKind? = { _, _ in nil }
 	/// Brokered ("Through LPM") hidden display forms keyed by `(environment, key)`.
 	var brokeredHiddenFormsByEnvironment: [String: [String: String]] = [:]
+	/// Locally revealed brokered values inside the unlocked Vault UI, keyed by `(environment, key)`.
+	var revealedBrokerValuesByEnvironment: [String: [String: String]] = [:]
 	/// Keys with a declarative `brokerRequests` entry in `lpm.json`, keyed by canonical environment.
 	var preparedBrokerKeysByEnvironment: [String: Set<String>] = [:]
 	/// Opens the "Send through LPM" conversion / binding sheet for a key.
@@ -442,21 +444,11 @@ struct VaultContentView: View {
 		let copyLabel = isCopyingAll
 			? "Copying all \(environmentName) values"
 			: (isCopiedAll ? "Copied all \(environmentName) values" : "Copy all \(environmentName) values")
-		let hasBrokeredInView: Bool = mode == .matrix
-			? brokeredHiddenFormsByEnvironment.values.contains { !$0.isEmpty }
-			: !(brokeredHiddenFormsByEnvironment[selectedEnvironment]?.isEmpty ?? true)
-		let revealHelp: String = if derived.allVisibleRevealed {
-			hasBrokeredInView ? "Hide stored values" : "Hide all values"
-		} else {
-			hasBrokeredInView
-				? "Reveal stored values (Through LPM credentials use per-value Reveal in the sidebar)"
-				: "Reveal all values"
-		}
 		return HStack(spacing: 6) {
 			VaultOutlineButton(
 				systemImage: derived.allVisibleRevealed ? "eye.slash" : "eye",
 				title: compact ? nil : "Reveal All",
-				help: revealHelp,
+				help: derived.allVisibleRevealed ? "Hide all values" : "Reveal all values",
 				label: "Reveal all values",
 				active: derived.allVisibleRevealed,
 				toggles: true,
@@ -570,6 +562,11 @@ struct VaultContentView: View {
 										acc[env] = form
 									}
 								}
+								let rowRevealedBrokerValues: [String: String] = environments.reduce(into: [:]) { acc, env in
+									if let value = revealedBrokerValuesByEnvironment[env]?[key] {
+										acc[env] = value
+									}
+								}
 								let rowPreparedEnvs: Set<String> = Set(environments.filter {
 									preparedBrokerKeysByEnvironment[$0]?.contains(key) == true
 								})
@@ -596,6 +593,7 @@ struct VaultContentView: View {
 									isEdited: editedKeys.contains(key),
 									protectionBadge: rowBadge,
 									brokeredHiddenForms: rowBrokeredForms,
+									revealedBrokerValues: rowRevealedBrokerValues,
 									preparedEnvironments: rowPreparedEnvs,
 									checks: valueChecks,
 									found: foundValues[key] ?? [],
@@ -606,7 +604,7 @@ struct VaultContentView: View {
 										} else {
 											selectedKey = key
 											showsInspector = true
-											if rowBrokeredForms.isEmpty && rowPreparedEnvs.isEmpty, rowClicks.isDoubleClick(on: key) { toggleReveal(key) }
+											if rowPreparedEnvs.isEmpty, rowClicks.isDoubleClick(on: key) { toggleReveal(key) }
 										}
 									},
 									onReveal: { toggleReveal(key) },
@@ -718,11 +716,13 @@ struct VaultContentView: View {
 								ForEach(derived.environmentKeys, id: \.self) { key in
 									let stored = project.value(for: key, in: selectedEnvironment)
 									let brokeredHiddenForm = brokeredHiddenFormsByEnvironment[selectedEnvironment]?[key]
+									let revealedBrokerValue = revealedBrokerValuesByEnvironment[selectedEnvironment]?[key]
 									let isPreparedBroker = preparedBrokerKeysByEnvironment[selectedEnvironment]?.contains(key) == true
 									VaultEnvironmentRow(
 										key: key,
 										value: stored,
 										brokeredHiddenForm: brokeredHiddenForm,
+										revealedBrokerValue: revealedBrokerValue,
 										isPreparedBrokerKey: isPreparedBroker,
 										layout: layout,
 										tableWidth: tableWidth,
@@ -1318,6 +1318,7 @@ private struct VaultMatrixRow: View {
 	let isEdited: Bool
 	var protectionBadge: VaultKeyProtectionBadgeKind? = nil
 	var brokeredHiddenForms: [String: String] = [:]
+	var revealedBrokerValues: [String: String] = [:]
 	var preparedEnvironments: Set<String> = []
 	var checks: VaultValueCheckPresentation = .none
 	/// The environments where a value search found the key's value.
@@ -1346,6 +1347,12 @@ private struct VaultMatrixRow: View {
 		}
 	}
 
+	private var valuesActuallyShown: Bool {
+		guard isRevealed else { return false }
+		if brokeredEnvironments.isEmpty { return true }
+		return brokeredEnvironments.allSatisfy { revealedBrokerValues[$0] != nil }
+	}
+
 	var body: some View {
 		Button(action: onSelect) {
 			HStack(spacing: 0) {
@@ -1366,7 +1373,7 @@ private struct VaultMatrixRow: View {
 						invalid: checks.invalidKeys.contains(key),
 						missing: totalConfiguredEnvironments < environments.count,
 						drifts: snapshot.hasDrift(for: key),
-						slotted: true,
+						slotted: false,
 						emphasized: hovering || isSelected
 					)
 				}
@@ -1381,7 +1388,15 @@ private struct VaultMatrixRow: View {
 					HStack(spacing: 6) {
 						let stored = project.value(for: key, in: environment)
 						if stored == nil, brokeredHiddenForms[environment] != nil {
-							VaultValueText(text: VaultValueText.mask, masked: true, size: 11.5)
+							if isRevealed, let revealedValue = revealedBrokerValues[environment] {
+								Text(revealedValue)
+									.font(VaultTypography.tabular(11.5))
+									.foregroundStyle(VaultPalette.textPrimary)
+									.lineLimit(1)
+									.truncationMode(.middle)
+							} else {
+								VaultValueText(text: VaultValueText.mask, masked: true, size: 11.5)
+							}
 							VaultKeyProtectionBadge(kind: .throughLPM, compact: true)
 						} else if stored == nil, preparedEnvironments.contains(environment) {
 							Text("Prepared")
@@ -1415,7 +1430,7 @@ private struct VaultMatrixRow: View {
 		.contentShape(Rectangle())
 		.onHover { hovering = $0 }
 		.accessibilityElement(children: .ignore)
-		.accessibilityLabel("\(key), set in \(totalConfiguredEnvironments) of \(environments.count) environments\(isPublic ? ", public" : "")\(brokeredEnvironments.isEmpty ? "" : ", through LPM"), values \(isRevealed ? "shown" : "hidden")\(checks.invalidKeys.contains(key) ? ", fails its rules" : "")\(isEdited ? ", unsaved changes" : "")\(found.isEmpty ? "" : ", found by value search")")
+		.accessibilityLabel("\(key), set in \(totalConfiguredEnvironments) of \(environments.count) environments\(isPublic ? ", public" : "")\(brokeredEnvironments.isEmpty ? "" : ", through LPM"), values \(valuesActuallyShown ? "shown" : "hidden")\(checks.invalidKeys.contains(key) ? ", fails its rules" : "")\(isEdited ? ", unsaved changes" : "")\(found.isEmpty ? "" : ", found by value search")")
 		.accessibilityValue(snapshot.hasDrift(for: key) ? "Values differ" : "Values consistent")
 		.accessibilityAddTraits(isSelected ? .isSelected : [])
 		.accessibilityAction(named: isRevealed ? "Hide values" : "Reveal values", onReveal)
@@ -1521,6 +1536,7 @@ private struct VaultEnvironmentRow: View {
 	/// The stored value; nil for a declared key that only a rule or a default shows.
 	let value: String?
 	var brokeredHiddenForm: String? = nil
+	var revealedBrokerValue: String? = nil
 	var isPreparedBrokerKey: Bool = false
 	let layout: VaultTableColumnLayout
 	let tableWidth: CGFloat
@@ -1560,7 +1576,15 @@ private struct VaultEnvironmentRow: View {
 
 			HStack(spacing: 6) {
 				if brokeredHiddenForm != nil, value == nil {
-					VaultValueText(text: VaultValueText.mask, masked: true, size: 12)
+					if isRevealed, let revealedBrokerValue {
+						Text(revealedBrokerValue)
+							.font(VaultTypography.tabular(12))
+							.foregroundStyle(VaultPalette.textPrimary)
+							.lineLimit(1)
+							.truncationMode(.middle)
+					} else {
+						VaultValueText(text: VaultValueText.mask, masked: true, size: 12)
+					}
 				} else if value == nil, isPreparedBrokerKey {
 					Text("Prepared · Through LPM")
 						.font(.system(size: 12, weight: .medium))
@@ -1580,6 +1604,8 @@ private struct VaultEnvironmentRow: View {
 			// and stay in place, pressable and named, on the others.
 			HStack(spacing: 2) {
 				if brokeredHiddenForm != nil && value == nil {
+					VaultRowIconButton(systemImage: isRevealed ? "eye.slash" : "eye", help: isRevealed ? "Hide value" : "Reveal value",
+						resting: !showsActions, action: onReveal)
 					VaultOutlineButton(systemImage: "slider.horizontal.3", title: "Inspect", help: "Inspect Through LPM credential in sidebar", label: "Inspect Through LPM credential for \(key)",
 						disabled: !canEdit, borderless: true, resting: !showsActions, action: onEdit)
 				} else if value == nil && isPreparedBrokerKey {
@@ -1633,6 +1659,7 @@ private struct VaultEnvironmentRow: View {
 		if isPublic { parts.append("public") }
 		if brokeredHiddenForm != nil && value == nil {
 			parts.append("through LPM")
+			parts.append("value \(isRevealed && revealedBrokerValue != nil ? "shown" : "hidden")")
 		} else {
 			if protectionBadge == .throughLPM { parts.append("through LPM") }
 			if let defaultValue {

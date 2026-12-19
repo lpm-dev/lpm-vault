@@ -1112,9 +1112,21 @@ private struct VaultKeyEditor: View {
 					}
 
 					// Compact scope summary + Change scope…
+					let displayedSummary: String = {
+						if case .postgresql = request.proposal, let pg = parsedPg, pg.isSuperuserRole {
+							let envLabel = BrokerTaskCatalog.reviewEnvironmentLabel(for: environment)
+							if preparedPgSuperuserOverrides[environment] == true {
+								return "Through LPM · \(envLabel) · Connect with superuser role (override) · \(pg.database) on \(pg.host):\(pg.port) (role: \(pg.username))."
+							}
+							if pgReadOnlyExpected {
+								return "Through LPM · \(envLabel) · Superuser role (\(pg.username)) requires confirmation before saving."
+							}
+						}
+						return request.compactSummary
+					}()
 					HStack(alignment: .top, spacing: 6) {
 						VStack(alignment: .leading, spacing: 2) {
-							Text(request.compactSummary)
+							Text(displayedSummary)
 								.font(.system(size: 11))
 								.foregroundStyle(VaultPalette.textSecondary)
 								.fixedSize(horizontal: false, vertical: true)
