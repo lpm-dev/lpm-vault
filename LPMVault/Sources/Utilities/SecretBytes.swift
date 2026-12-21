@@ -32,14 +32,18 @@ final class SecretBytes: @unchecked Sendable {
 		}
 	}
 
-	/// The UTF-8 bytes of `text`, copied straight from the string's own storage
-	/// rather than through an array this couldn't zero.
+	/// The UTF-8 bytes of `text`, written straight into this storage. A string bridged
+	/// from Cocoa is transcoded byte by byte as it's read: making it contiguous first
+	/// would copy the secret into memory this can't zero.
 	convenience init(utf8 text: String) {
-		var text = text
-		self.init(count: text.utf8.count) { storage in
-			text.withUTF8 { source in
-				guard !source.isEmpty else { return }
-				storage.copyMemory(from: UnsafeRawBufferPointer(source))
+		let utf8 = text.utf8
+		self.init(count: utf8.count) { storage in
+			let copiedWhole = utf8.withContiguousStorageIfAvailable { source in
+				if !source.isEmpty { storage.copyMemory(from: UnsafeRawBufferPointer(source)) }
+				return true
+			}
+			if copiedWhole == nil {
+				for (offset, byte) in utf8.enumerated() { storage[offset] = byte }
 			}
 		}
 	}

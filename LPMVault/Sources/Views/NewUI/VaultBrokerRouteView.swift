@@ -79,12 +79,6 @@ struct VaultBrokerRouteSection: View {
 				}
 			}
 		}
-		.onChange(of: [saveError, replaceError, revealError, helperError].compactMap { $0 }) { old, new in
-			// A problem appearing after a save, replace or reveal is said as it appears, where it can't be seen from the focused control.
-			if let added = new.first(where: { !old.contains($0) }) {
-				AccessibilityNotification.Announcement(added).post()
-			}
-		}
 		.onReceive(NotificationCenter.default.publisher(for: NSApplication.didResignActiveNotification)) { _ in
 			hideSecret()
 		}

@@ -65,6 +65,7 @@ struct BrokerRouteSafetyTests {
 	@Test("SecretBytes copies every kind of string's UTF-8 exactly")
 	func secretBytesCopiesEveryString() {
 		let bridged = NSString(string: "ключ-🔑-token") as String
+		#expect(bridged.utf8.withContiguousStorageIfAvailable { _ in true } == nil, "The bridged string is read byte by byte")
 		for text in ["", "a", "plain-token", "ключ-🔑-token", String(repeating: "x", count: 100_000), bridged,
 			NSMutableString(string: "mutable-bridged").copy() as! String]
 		{
