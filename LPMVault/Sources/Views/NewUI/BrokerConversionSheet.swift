@@ -1,8 +1,16 @@
 import AppKit
 import SwiftUI
 
-/// Target for opening the "Send through LPM" conversion or binding-edit sheet.
+/// Target for opening the "Send through LPM" conversion or binding-edit sheet,
+/// or the review of a scope change lpm.json proposes.
 struct BrokerConversionTarget: Identifiable, Equatable {
+	enum Purpose: String, Equatable {
+		/// Sets up a binding, or edits an existing one's scope by hand.
+		case configure
+		/// Compares the approved scope with lpm.json's proposal and approves it.
+		case reviewScopeChange
+	}
+
 	let projectId: String
 	let environment: String
 	let key: String
@@ -11,11 +19,11 @@ struct BrokerConversionTarget: Identifiable, Equatable {
 	/// Present when replacing a PostgreSQL credential whose destination, database,
 	/// or role changed and requires explicit scope review before committing.
 	var prefilledReplacementSecret: String? = nil
-	/// Optional declarative `brokerRequests` proposal when opened from
-	/// `Change scope…` or `Pending scope change`.
+	/// Optional declarative `brokerRequests` proposal when opened from `Change scope…`.
 	var prefilledProposal: BrokerRequestProposal? = nil
+	var purpose: Purpose = .configure
 
-	var id: String { "\(projectId)/\(environment)/\(key)/\(existingBindingId ?? "new")" }
+	var id: String { "\(projectId)/\(environment)/\(key)/\(existingBindingId ?? "new")/\(purpose.rawValue)" }
 }
 
 /// Task-first sheet for setting up or editing a Level-3 brokered credential ("Send through LPM").
@@ -275,18 +283,7 @@ struct BrokerConversionSheet: View {
 	}
 
 	private static func describePlacements(_ placements: [ProjectBindingsRecord.HttpPlacement]) -> String {
-		placements.map { placement in
-			switch placement {
-			case .authorizationBearer: "Authorization: Bearer"
-			case .rawAuthorization: "Authorization"
-			case .authorizationScheme(let scheme): "Authorization: \(scheme)"
-			case .basicUsername: "HTTP Basic (username)"
-			case .basicPassword: "HTTP Basic (password)"
-			case .header(let name): "Header: \(name)"
-			case .queryParam(let name, _): "Query: \(name)"
-			case .websocketJsonField: "WebSocket JSON field"
-			}
-		}.joined(separator: ", ")
+		placements.map(\.displayLabel).joined(separator: ", ")
 	}
 
 	var body: some View {
@@ -1911,7 +1908,7 @@ struct BrokerConversionSheet: View {
 		}
 	}
 
-	static func makeHttpHiddenForm(prefix: String, hosts: [String]) -> String {
+	nonisolated static func makeHttpHiddenForm(prefix: String, hosts: [String]) -> String {
 		let sanitizedPrefix = BrokerDisplaySanitizer.sanitize(prefix)
 		let sanitizedHosts = hosts.map { BrokerDisplaySanitizer.sanitize($0) }
 		let raw = "\(sanitizedPrefix)*** → \(sanitizedHosts.joined(separator: ", "))"
@@ -2030,7 +2027,7 @@ struct BrokerConversionSheet: View {
 					switch await store.replaceBrokeredCredential(
 						vaultId: project.id,
 						bindingId: existing.id,
-						newSecret: Self.secretBytes(from: pg.password),
+						newSecret: SecretBytes(utf8: pg.password),
 						updatedBinding: updated
 					) {
 					case .success:
@@ -2086,7 +2083,7 @@ struct BrokerConversionSheet: View {
 
 				for match in allMatches {
 					if let rawVal = project.value(for: match.key, in: match.environment), !rawVal.isEmpty {
-						purgeValues.append(Self.secretBytes(from: rawVal))
+						purgeValues.append(SecretBytes(utf8: rawVal))
 					}
 					if match.createsBinding, let matchPg = match.parsed {
 						let matchId = UUID().uuidString.lowercased()
@@ -2133,12 +2130,12 @@ struct BrokerConversionSheet: View {
 							spec: .postgresql(pgSpec)
 						)
 						bindingsToCreate.append(rec)
-						secretsToCreate.append(.init(bindingId: matchId, secret: Self.secretBytes(from: matchPg.password)))
+						secretsToCreate.append(.init(bindingId: matchId, secret: SecretBytes(utf8: matchPg.password)))
 					} else {
 						aliasKeysByEnv[match.environment, default: []].append(match.key)
 					}
 				}
-				purgeValues.append(Self.secretBytes(from: pg.password))
+				purgeValues.append(SecretBytes(utf8: pg.password))
 
 			case .apiKey:
 				let rawSecret = effectiveRawValue
@@ -2189,12 +2186,12 @@ struct BrokerConversionSheet: View {
 					let extracted = ApiKeyProviderCatalog.extractPrismaAccelerateSecret(from: rawSecret)
 				{
 					effectiveSecret = extracted
-					purgeValues.append(Self.secretBytes(from: rawSecret))
+					purgeValues.append(SecretBytes(utf8: rawSecret))
 				} else {
 					effectiveSecret = rawSecret
 				}
 				bindingsToCreate.append(rec)
-				secretsToCreate.append(.init(bindingId: bindingId, secret: Self.secretBytes(from: effectiveSecret)))
+				secretsToCreate.append(.init(bindingId: bindingId, secret: SecretBytes(utf8: effectiveSecret)))
 			}
 
 			let request = VaultBrokerConversionRequest(
@@ -2247,15 +2244,5 @@ struct BrokerConversionSheet: View {
 				localError = err.localizedDescription
 			}
 		}
-	}
-
-	private static func secretBytes(from string: String) -> SecretBytes {
-		var utf8 = Array(string.utf8)
-		defer {
-			if !utf8.isEmpty {
-				_ = memset_s(&utf8, utf8.count, 0, utf8.count)
-			}
-		}
-		return utf8.withUnsafeBytes { SecretBytes(copying: $0) }
 	}
 }

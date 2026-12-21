@@ -32,6 +32,18 @@ final class SecretBytes: @unchecked Sendable {
 		}
 	}
 
+	/// The UTF-8 bytes of `text`, copied straight from the string's own storage
+	/// rather than through an array this couldn't zero.
+	convenience init(utf8 text: String) {
+		var text = text
+		self.init(count: text.utf8.count) { storage in
+			text.withUTF8 { source in
+				guard !source.isEmpty else { return }
+				storage.copyMemory(from: UnsafeRawBufferPointer(source))
+			}
+		}
+	}
+
 	deinit {
 		Self.wipe(storage)
 		storage.deallocate()

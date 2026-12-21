@@ -42,6 +42,8 @@ enum VaultEnvironmentViewMode: String, CaseIterable, Identifiable {
 enum VaultTableColumn: Hashable {
   case key
   case value
+  /// Who gets a key's value in a project that hides secrets: hidden, public, or through LPM and to where.
+  case access
   case actions
   case environment(String)
 
@@ -49,6 +51,7 @@ enum VaultTableColumn: Hashable {
     switch self {
     case .key: "Key"
     case .value: "Value"
+    case .access: "Access"
     case .actions: "Actions"
     case .environment(let name): VaultProject.displayName(for: name)
     }
@@ -58,6 +61,7 @@ enum VaultTableColumn: Hashable {
     switch self {
     case .key: 160
     case .value, .environment: 120
+    case .access: VaultMetrics.environmentAccessColumnMinimum
     case .actions: VaultMetrics.environmentActionsColumn
     }
   }
@@ -66,6 +70,7 @@ enum VaultTableColumn: Hashable {
     switch self {
     case .key: VaultMetrics.keyColumn
     case .value: VaultMetrics.environmentValueColumn
+    case .access: VaultMetrics.environmentAccessColumn
     case .actions: VaultMetrics.environmentActionsColumn
     case .environment: VaultMetrics.environmentColumn
     }
@@ -103,7 +108,7 @@ struct VaultTableColumnLayout {
       switch column {
       case .environment, .value: max(column.minimumWidth, valueMinimum ?? 0)
       case .key: valueMinimum == nil ? Self.fittedKeyMinimum : defaultWidth(column)
-      case .actions: column.minimumWidth
+      case .access, .actions: column.minimumWidth
       }
     }
     let defaultTotal = columns.reduce(CGFloat.zero) { $0 + defaultWidth($1) }
@@ -277,6 +282,7 @@ extension VaultTableColumn {
     switch self {
     case .key: "key"
     case .value: "value"
+    case .access: "access"
     case .actions: "actions"
     case .environment(let name): Self.environmentPrefix + name
     }
@@ -286,6 +292,7 @@ extension VaultTableColumn {
     switch savedName {
     case "key": self = .key
     case "value": self = .value
+    case "access": self = .access
     case "actions": self = .actions
     default:
       guard savedName.hasPrefix(Self.environmentPrefix) else { return nil }

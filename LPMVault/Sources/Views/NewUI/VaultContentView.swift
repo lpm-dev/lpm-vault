@@ -133,8 +133,12 @@ struct VaultContentView: View {
 	var brokeredHiddenFormsByEnvironment: [String: [String: String]] = [:]
 	/// Locally revealed brokered values inside the unlocked Vault UI, keyed by `(environment, key)`.
 	var revealedBrokerValuesByEnvironment: [String: [String: String]] = [:]
-	/// Keys with a declarative `brokerRequests` entry in `lpm.json`, keyed by canonical environment.
+	/// Keys lpm.json asks to send through LPM that an environment neither stores nor brokers yet, by environment.
 	var preparedBrokerKeysByEnvironment: [String: Set<String>] = [:]
+	/// Each key's route through LPM in the selected environment.
+	var brokerRoutes: [String: VaultBrokerRoute] = [:]
+	/// Whether the environment's table shows who gets each value: in a project that hides secrets.
+	var showsAccessColumn = false
 	/// Opens the "Send through LPM" conversion / binding sheet for a key.
 	var onSendThroughLPM: ((_ key: String, _ environment: String) -> Void)? = nil
 
@@ -379,10 +383,16 @@ struct VaultContentView: View {
 			return ("All Keys",
 				"\(derived.allKeys.count.counted("key")) · \(project.secretCount.counted("value")) · \(environments.count.counted("env"))")
 		}
-		// Every key the table lists, and how many of them it doesn't set, which lpm.json declares.
-		let unset = derived.environmentUnsetCount
-		return (VaultProject.displayName(for: selectedEnvironment),
-			derived.environmentKeyCount.counted("key") + (unset == 0 ? "" : " · \(unset) not set"))
+		// Every key the table lists; how many of those lpm.json declares it doesn't set, apart from
+		// the keys it asks to send through LPM that need a key pasted; and scope changes to review.
+		let needsKey = brokerRoutes.values.count { $0.state == .needsKey && $0.isUnstored }
+		let pending = brokerRoutes.values.count { $0.state == .changePending }
+		let unset = max(0, derived.environmentUnsetCount - needsKey)
+		var counts = [derived.environmentKeyCount.counted("key")]
+		if unset > 0 { counts.append("\(unset) not set") }
+		if needsKey > 0 { counts.append(needsKey == 1 ? "1 needs a key" : "\(needsKey) need a key") }
+		if pending > 0 { counts.append(pending == 1 ? "1 change pending" : "\(pending) changes pending") }
+		return (VaultProject.displayName(for: selectedEnvironment), counts.joined(separator: " · "))
 	}
 
 	private func headerIdentity(_ derived: VaultContentDerivation, showsApproval: Bool, showsCounts: Bool = true) -> some View {
@@ -702,7 +712,7 @@ struct VaultContentView: View {
 			rawEnvironment(raw)
 		} else {
 			GeometryReader { geometry in
-				let layout = VaultTableColumnLayout(columns: [.key, .value, .actions],
+				let layout = VaultTableColumnLayout(columns: showsAccessColumn ? [.key, .value, .access, .actions] : [.key, .value, .actions],
 					available: geometry.size.width - VaultMetrics.paneDividerHitWidth, requested: columnWidths.environment.requested,
 					keyWidth: VaultTableColumnLayout.keyWidth(for: derived.environmentKeys, publicKeys: shownPublicKeys, marks: 0))
 				let tableWidth = max(geometry.size.width, layout.totalWidth + VaultMetrics.paneDividerHitWidth)
@@ -731,6 +741,9 @@ struct VaultContentView: View {
 										isPublic: shownPublicKeys.contains(key),
 										isEdited: editedKeys.contains(key),
 										protectionBadge: protectionBadge(key, selectedEnvironment),
+										access: showsAccessColumn
+											? VaultKeyAccess(route: brokerRoutes[key], badge: protectionBadge(key, selectedEnvironment))
+											: nil,
 										problem: valueChecks.reason(for: key, in: selectedEnvironment),
 										defaultValue: valueChecks.defaultValue(of: key, in: selectedEnvironment),
 										isRequired: stored == nil && brokeredHiddenForm == nil && valueChecks.isRequiredAndUnset(key, in: selectedEnvironment),
@@ -1510,7 +1523,11 @@ private struct VaultEnvironmentHeader: View {
 			VaultKeySortHeader(order: $sortOrder).frame(width: layout[.key])
 			VaultTableColumnLine()
 			Text("Value").vaultColumnHeader().padding(.horizontal, 12).frame(width: layout[.value] - 1, alignment: .leading)
-			// The actions column belongs to the value: no line between them, and no header of its own on screen.
+			if layout.widths[.access] != nil {
+				VaultTableColumnLine()
+				Text("Access").vaultColumnHeader().padding(.horizontal, 12).frame(width: layout[.access] - 1, alignment: .leading)
+			}
+			// The actions column belongs to the cell before it: no line between them, and no header of its own on screen.
 			VaultTableColumnLine(hidden: true)
 			Color.clear.frame(width: layout[.actions] - 1, height: VaultMetrics.tableHeader)
 				.accessibilityElement()
@@ -1562,6 +1579,8 @@ private struct VaultEnvironmentRow: View {
 	let isPublic: Bool
 	let isEdited: Bool
 	var protectionBadge: VaultKeyProtectionBadgeKind? = nil
+	/// What the Access column says, when the table has one; it then says what the key's badges would.
+	var access: VaultKeyAccess?
 	/// Why the value fails its rules, one reason per line.
 	var problem: String?
 	var defaultValue: String?
@@ -1603,10 +1622,23 @@ private struct VaultEnvironmentRow: View {
 						VaultValueText(text: VaultValueText.mask, masked: true, size: 12)
 					}
 				} else if value == nil, isPreparedBrokerKey {
-					Text("Prepared · Through LPM")
-						.font(.system(size: 12, weight: .medium))
-						.foregroundStyle(VaultPalette.accentForeground)
+					if access != nil {
+						// The Access column says where it goes; the value says it still needs one.
+						HStack(spacing: 5) {
+							Image(systemName: VaultSmartView.missing.symbol)
+								.font(.system(size: 10.5, weight: .semibold))
+								.foregroundStyle(VaultSmartView.missing.tint)
+							Text("Not set")
+								.font(.system(size: 11.5, weight: .medium))
+								.foregroundStyle(VaultPalette.orangeTintText)
+						}
 						.lineLimit(1)
+					} else {
+						Text("Prepared · Through LPM")
+							.font(.system(size: 12, weight: .medium))
+							.foregroundStyle(VaultPalette.accentForeground)
+							.lineLimit(1)
+					}
 				} else {
 					VaultCheckedValue(value: value, isRevealed: isRevealed, problem: problem, defaultValue: defaultValue,
 						isRequired: isRequired, showsNotSet: false, size: 12)
@@ -1615,6 +1647,12 @@ private struct VaultEnvironmentRow: View {
 			}
 				.padding(.horizontal, 12)
 				.frame(width: layout[.value] - 1, alignment: .leading)
+			if let access {
+				VaultTableColumnLine()
+				VaultAccessCell(access: access)
+					.padding(.horizontal, 12)
+					.frame(width: layout[.access] - 1, alignment: .leading)
+			}
 			VaultTableColumnLine(hidden: true)
 
 			// The actions show on the row under the pointer and the selected row,
@@ -1673,12 +1711,16 @@ private struct VaultEnvironmentRow: View {
 
 	private var accessibilityText: String {
 		var parts = [key]
-		if isPublic { parts.append("public") }
+		if let access {
+			parts.append(access.spokenText)
+		} else if isPublic {
+			parts.append("public")
+		}
 		if brokeredHiddenForm != nil && value == nil {
-			parts.append("through LPM")
+			if access == nil { parts.append("through LPM") }
 			parts.append("value \(isRevealed && revealedBrokerValue != nil ? "shown" : "hidden")")
 		} else {
-			if protectionBadge == .throughLPM { parts.append("through LPM") }
+			if protectionBadge == .throughLPM && access == nil { parts.append("through LPM") }
 			if let defaultValue {
 				parts.append("default \(defaultValue)")
 			} else if value == nil {
@@ -1703,8 +1745,11 @@ private struct VaultEnvironmentRow: View {
 				.foregroundStyle(VaultPalette.textPrimary)
 				.lineLimit(1)
 				.layoutPriority(1)
-			if isPublic { VaultPublicBadge(compact: true) }
-			else if let protectionBadge { VaultKeyProtectionBadge(kind: protectionBadge, compact: true) }
+			// The Access column, where there is one, says what these would.
+			if access == nil {
+				if isPublic { VaultPublicBadge(compact: true) }
+				else if let protectionBadge { VaultKeyProtectionBadge(kind: protectionBadge, compact: true) }
+			}
 			if isEdited {
 				if compact {
 					VaultStatusDot(color: VaultPalette.orange).help("Unsaved changes").accessibilityLabel("Unsaved changes")

@@ -75,8 +75,9 @@ struct DeclarativeBrokerRequestsTests {
 		))
 		#expect(openai.status == .prepared)
 		#expect(openai.proposal?.isBroadGrant == true)
-		#expect(openai.compactSummary.contains("All API calls allowed by this key"))
-		#expect(openai.compactSummary.contains("api.openai.com"))
+		let openaiScope = BrokerScope(proposal: try #require(openai.proposal), environment: "dev")
+		#expect(openaiScope.allowsText == "All API calls this key can make")
+		#expect(openaiScope.destinationText == "api.openai.com")
 
 		let resend = try #require(BrokerRequests.resolve(
 			key: "RESEND_API_KEY",
@@ -89,7 +90,9 @@ struct DeclarativeBrokerRequestsTests {
 		))
 		#expect(resend.status == .prepared)
 		#expect(resend.proposal?.isBroadGrant == false)
-		#expect(resend.compactSummary.contains("POST /emails on api.resend.com"))
+		let resendScope = BrokerScope(proposal: try #require(resend.proposal), environment: "dev")
+		#expect(resendScope.allowsText == "POST only · /emails")
+		#expect(resendScope.destinationText == "api.resend.com")
 		#expect(resend.reason == "Send transactional emails only")
 
 		let custom = try #require(BrokerRequests.resolve(
@@ -183,7 +186,7 @@ struct DeclarativeBrokerRequestsTests {
 			schemaOverview: nil
 		))
 		#expect(cfPrepared.status == .prepared)
-		#expect(cfPrepared.compactSummary.contains("Read DNS records for zone \(Self.zoneA)"))
+		#expect(BrokerScope(proposal: try #require(cfPrepared.proposal), environment: "live").zone == Self.zoneA)
 
 		// Active binding stays `.active` when scope matches (even if reason changes),
 		// and transitions to `.pendingScopeChange` when CLOUDFLARE_ZONE_ID changes.
@@ -224,9 +227,12 @@ struct DeclarativeBrokerRequestsTests {
 			schemaOverview: nil
 		))
 		#expect(cfPending.status == .pendingScopeChange)
-		#expect(cfPending.approvedSummary?.contains(Self.zoneA) == true)
-		#expect(cfPending.proposedSummary?.contains(Self.zoneB) == true)
-		#expect(cfPending.approvedSummary != cfPending.proposedSummary)
+		let pendingChange = BrokerScopeChange(
+			approved: BrokerScope(binding: activeBinding),
+			proposed: BrokerScope(proposal: try #require(cfPending.proposal), environment: "live"))
+		#expect(pendingChange.approved.zone == Self.zoneA)
+		#expect(pendingChange.proposed.zone == Self.zoneB)
+		#expect(pendingChange.fields == [.zone])
 	}
 
 	@Test("brokerRequests rejects unknown envelope version without breaking existing bindings")
@@ -560,12 +566,12 @@ extension SheetInteractionTests {
 			try await openaiHost.settle()
 
 			let openaiText = try await openaiHost.text()
-			#expect(openaiText.contains("All API calls allowed by this key"))
+			#expect(openaiText.contains("All API calls this key can make"))
 			#expect(openaiText.contains("api.openai.com"))
 
 			try openaiHost.enterText("sk-proj-synthetic-openai-12345", placeholder: "Paste OpenAI API key or token")
 			try await openaiHost.settle()
-			try await openaiHost.click("Save")
+			try await openaiHost.click("Save & allow")
 
 			let openaiCreated = try await openaiHost.waitUntil {
 				store.binding(for: "OPENAI_API_KEY", in: "dev", projectId: project.id) != nil
@@ -596,7 +602,8 @@ extension SheetInteractionTests {
 			try await resendHost.settle()
 
 			let resendText = try await resendHost.text()
-			#expect(resendText.contains("POST /emails on api.resend.com"))
+			#expect(resendText.contains("POST only · /emails"))
+			#expect(resendText.contains("api.resend.com"))
 			try resendHost.enterText("re_synthetic_resend_key_12345", placeholder: "Paste Resend API key or token")
 			try await resendHost.settle()
 
@@ -615,7 +622,7 @@ extension SheetInteractionTests {
 			"""
 			try driftedJson.write(to: folder.appendingPathComponent("lpm.json"), atomically: true, encoding: .utf8)
 
-			try await resendHost.click("Save")
+			try await resendHost.click("Save & allow")
 			try await resendHost.settle()
 			let driftedText = try await resendHost.text()
 			#expect(driftedText.contains("changed while this panel was open"))
@@ -687,7 +694,7 @@ extension SheetInteractionTests {
 			#expect(try await host.waitUntil { helperService.status == .enabled })
 
 			// Save succeeds using the retained draft without retyping!
-			try await host.click("Save")
+			try await host.click("Save & allow")
 			#expect(try await host.waitUntil {
 				store.binding(for: "OPENAI_API_KEY", in: "dev", projectId: project.id) != nil
 			})
@@ -814,12 +821,12 @@ extension SheetInteractionTests {
 			defer { cfHost.window.close() }
 			try await cfHost.settle()
 
-			// Masked by default; stand-in signature not shown in Value row; Pending scope change identifies BOTH differing zones!
+			// Masked by default; the stand-in shows on the app's stop; the pending change names both zones.
 			let initialText = try await cfHost.text()
 			#expect(initialText.contains("Token stored"))
 			#expect(!initialText.contains("cf_canary_secret_v1_alpha"))
-			#expect(!initialText.contains("cf_lpm***"))
-			#expect(initialText.contains("Pending scope change"))
+			#expect(initialText.contains("cf_lpm***"))
+			#expect(initialText.contains("lpm.json proposes a new zone"))
 			#expect(initialText.contains(DeclarativeBrokerRequestsTests.zoneA))
 			#expect(initialText.contains(DeclarativeBrokerRequestsTests.zoneB))
 

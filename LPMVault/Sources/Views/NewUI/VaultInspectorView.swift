@@ -172,29 +172,6 @@ private struct VaultKeyEditor: View {
 	@State private var generatorKind: SecretValueKind = .base64
 	@State private var generatorLength = SecretValueGenerator.defaultLength
 
-	// Unified sidebar state for declarative `brokerRequests` and active broker bindings.
-	@State private var preparedSecretDrafts: [String: String] = [:]
-	@State private var preparedZoneInputs: [String: String] = [:]
-	@State private var preparedPgSuperuserOverrides: [String: Bool] = [:]
-	@State private var preparedPgLastTargets: [String: String] = [:]
-	@State private var preparedRequestSavingEnv: String? = nil
-	@State private var preparedRequestErrors: [String: String] = [:]
-	@State private var preparedRequestRefreshNonce: Int = 0
-	@State private var helperStatus: AgentRegistrationStatus = .enabled
-	@State private var isEnablingHelper: Bool = false
-	@State private var helperError: String? = nil
-
-	// Local-only per-binding secret reveal and inline credential replacement.
-	@State private var revealedBrokerSecrets: [String: String] = [:]
-	@State private var revealingBrokerBindingId: String? = nil
-	@State private var brokerRevealErrors: [String: String] = [:]
-	@State private var brokerRevealTimers: [String: Task<Void, Never>] = [:]
-	@State private var replacingBindingIds: Set<String> = []
-	@State private var replacingSecretDrafts: [String: String] = [:]
-	@State private var replacingSavingBindingId: String? = nil
-	@State private var replacingErrors: [String: String] = [:]
-	@State private var replacingSuccessMessage: [String: String] = [:]
-
 	private var checkedKey: String { store.keyDrafts.draft(id)?.name ?? key }
 
 	private var currentPreview: ProjectEnvValueCheckWorker.Preview? {
@@ -250,9 +227,11 @@ private struct VaultKeyEditor: View {
 					VaultHairline()
 					valuesSection(draft, cards: cards, checks: checks)
 					VaultHairline()
-					storedOnThisMacSection(checks)
+					if showsStoredOnThisMac(draft) {
+						storedOnThisMacSection(checks)
+						VaultHairline()
+					}
 					suggestedConversionSection()
-					VaultHairline()
 					rulesSection(checks)
 					descriptionSection(draft, descriptions: descriptions)
 					VaultHairline()
@@ -292,25 +271,12 @@ private struct VaultKeyEditor: View {
 		.task(id: inspectedValues(draft, cards: cards).mapValues(ExactText.init)) {
 			await inspectCharacters(inspectedValues(draft, cards: cards))
 		}
-		.task(id: "\(project.id):\(key)") {
-			await refreshSidebarHelperStatus()
-		}
-		.onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
-			Task { await refreshSidebarHelperStatus() }
-		}
-		.onReceive(NotificationCenter.default.publisher(for: NSApplication.didResignActiveNotification)) { _ in
-			clearAllRevealedBrokerSecrets()
-		}
 		.onChange(of: store.valueAccess.hideGeneration) { _, _ in
 			revealedEnvironments.removeAll()
-			clearAllRevealedBrokerSecrets()
-			clearBrokerSecretDrafts()
 		}
 		.onDisappear {
 			characterInspections = [:]
 			gateEvaluation = nil
-			clearAllRevealedBrokerSecrets()
-			clearBrokerSecretDrafts()
 		}
 	}
 
@@ -445,18 +411,24 @@ private struct VaultKeyEditor: View {
 			nameField(draft, issue: issue)
 				.frame(maxWidth: .infinity, alignment: .leading)
 				.padding(.top, 4)
+			let activeEnv = singleEnvironment ?? store.selectedEnvironment
+			let preparedHere = isPrepared(in: activeEnv)
 			HStack(spacing: 5) {
 				Image(systemName: "lock.fill")
 					.font(.system(size: 9, weight: .semibold))
 					.accessibilityHidden(true)
-				Text("Encrypted · \(configuredCount == 1 ? "in 1 env" : "in \(configuredCount) envs")")
+				Text(configuredCount == 0 && (singleEnvironment.map { _ in preparedHere } ?? environments.contains { isPrepared(in: $0) })
+					? "Not stored yet · prepared in lpm.json"
+					: "Encrypted · \(configuredCount == 1 ? "in 1 env" : "in \(configuredCount) envs")")
 					.font(.system(size: 11.5))
 					.lineLimit(1)
 			}
 			.foregroundStyle(VaultPalette.textTertiary)
 
-			let activeEnv = singleEnvironment ?? store.selectedEnvironment
-			if let badge = store.protectionBadge(for: key, in: activeEnv, projectId: project.id) {
+			if preparedHere {
+				VaultPreparedRouteBadge()
+					.padding(.top, 8)
+			} else if let badge = store.protectionBadge(for: key, in: activeEnv, projectId: project.id) {
 				let hasStoredInActive = project.value(for: key, in: activeEnv) != nil
 				let hasBindingInActive = store.binding(for: key, in: activeEnv, projectId: project.id) != nil
 				if singleEnvironment != nil || hasStoredInActive || hasBindingInActive {
@@ -616,82 +588,57 @@ private struct VaultKeyEditor: View {
 	}
 
 	private func valuesSection(_ draft: VaultKeyDraft?, cards: [String], checks: VaultValueCheckPresentation) -> some View {
-		let _ = preparedRequestRefreshNonce
-		let visibleEnvs = singleEnvironment.map { [$0] } ?? environments
-		let requestsByEnv: [String: ResolvedBrokerRequest] = visibleEnvs.reduce(into: [:]) { acc, env in
-			if let req = resolvedBrokerRequest(for: env) {
-				acc[env] = req
-			}
-		}
-		let brokeredEnvs = visibleEnvs.filter { env in
-			project.value(for: key, in: env) == nil
-				&& draft?.values[env] == nil
-				&& store.binding(for: key, in: env, projectId: project.id) != nil
-		}
-		let preparedMissingEnvs = visibleEnvs.filter { env in
-			project.value(for: key, in: env) == nil
-				&& draft?.values[env] == nil
-				&& store.binding(for: key, in: env, projectId: project.id) == nil
-				&& requestsByEnv[env] != nil
-		}
+		let routes = routeEnvironments(draft)
 		let addable = environments.filter { env in
 			project.value(for: key, in: env) == nil
 				&& draft?.values[env] == nil
 				&& store.binding(for: key, in: env, projectId: project.id) == nil
-				&& !preparedMissingEnvs.contains(env)
+				&& !routes.contains(env)
 		}
 		return VStack(alignment: .leading, spacing: 12) {
-			HStack(spacing: 8) {
-				Text(singleEnvironment == nil ? "VALUES" : "VALUE").vaultSectionLabel()
-					.fixedSize()
-				Spacer(minLength: 4)
-				// The values' own controls, together at the trailing edge.
-				HStack(spacing: 2) {
-					revealAllControl(cards: cards)
-					if singleEnvironment == nil, environments.count > 1 {
-						sameValueMenu(draft, cards: cards)
+			// A key that only goes through LPM here has no value of its own to show: its route says what it holds.
+			if !cards.isEmpty || routes.isEmpty {
+				HStack(spacing: 8) {
+					Text(singleEnvironment == nil ? "VALUES" : "VALUE").vaultSectionLabel()
+						.fixedSize()
+					Spacer(minLength: 4)
+					// The values' own controls, together at the trailing edge.
+					HStack(spacing: 2) {
+						revealAllControl(cards: cards)
+						if singleEnvironment == nil, environments.count > 1 {
+							sameValueMenu(draft, cards: cards)
+						}
 					}
 				}
-			}
-			let sameValues = sameValueEnvironments(draft, cards: cards)
-			ForEach(cards, id: \.self) { environment in
-				VStack(alignment: .leading, spacing: 6) {
-					card(environment, draft: draft, cards: cards, problem: checks.reason(for: checkedKey, in: environment),
-						sameAs: sameValues.others(of: environment))
-					if let request = requestsByEnv[environment],
-						project.value(for: key, in: environment) != nil,
-						store.binding(for: key, in: environment, projectId: project.id) == nil
-					{
-						rawKeyPreparedBrokerStrip(environment: environment, request: request)
-					} else if store.isProjectProtected(project.id),
-						store.binding(for: key, in: environment, projectId: project.id) == nil,
-						requestsByEnv[environment] == nil,
-						store.protectionBadge(for: key, in: environment, projectId: project.id) == .hidden,
-						project.value(for: key, in: environment) != nil,
-						onOpenBrokerSheet != nil || onSendThroughLPM != nil
-					{
-						HStack {
-							Button("Send Through LPM…") {
-								openBrokerSheet(environment: environment)
+				let sameValues = sameValueEnvironments(draft, cards: cards)
+				ForEach(cards, id: \.self) { environment in
+					VStack(alignment: .leading, spacing: 6) {
+						card(environment, draft: draft, cards: cards, problem: checks.reason(for: checkedKey, in: environment),
+							sameAs: sameValues.others(of: environment))
+						if project.value(for: key, in: environment) != nil,
+							store.binding(for: key, in: environment, projectId: project.id) == nil
+						{
+							if resolvedBrokerRequest(for: environment) != nil {
+								route(in: environment)
+							} else if store.isProjectProtected(project.id),
+								store.protectionBadge(for: key, in: environment, projectId: project.id) == .hidden,
+								let brokerSheetOpener
+							{
+								Button("Send Through LPM…") {
+									brokerSheetOpener(BrokerConversionTarget(projectId: project.id, environment: environment, key: key))
+								}
+								.buttonStyle(.plain)
+								.font(.system(size: 11, weight: .medium))
+								.foregroundStyle(VaultPalette.accentForeground)
+								.vaultPointingHand()
 							}
-							.buttonStyle(.plain)
-							.font(.system(size: 11, weight: .medium))
-							.foregroundStyle(VaultPalette.accentForeground)
-							.vaultPointingHand()
-							Spacer(minLength: 0)
 						}
 					}
 				}
 			}
-			ForEach(brokeredEnvs, id: \.self) { environment in
-				if let binding = store.binding(for: key, in: environment, projectId: project.id) {
-					brokeredEnvironmentCard(environment, binding: binding, request: requestsByEnv[environment])
-				}
-			}
-			ForEach(preparedMissingEnvs, id: \.self) { environment in
-				if let request = requestsByEnv[environment] {
-					preparedBrokerCard(environment, request: request)
-				}
+			ForEach(routes, id: \.self) { environment in
+				route(in: environment)
+					.padding(.top, environment == routes.first && cards.isEmpty ? 0 : 6)
 			}
 			addRows(addable, draft: draft, checks: checks)
 		}
@@ -699,34 +646,54 @@ private struct VaultKeyEditor: View {
 		.padding(.vertical, 12)
 	}
 
-	private func openBrokerSheet(
-		environment: String,
-		existingBindingId: String? = nil,
-		prefilledReplacementSecret: String? = nil,
-		prefilledProposal: BrokerRequestProposal? = nil
-	) {
-		if let onOpenBrokerSheet {
-			onOpenBrokerSheet(
-				BrokerConversionTarget(
-					projectId: project.id,
-					environment: environment,
-					key: key,
-					existingBindingId: existingBindingId,
-					prefilledReplacementSecret: prefilledReplacementSecret,
-					prefilledProposal: prefilledProposal
-				)
-			)
-		} else {
-			onSendThroughLPM?(key, environment)
+	/// The environments shown whose key goes, or is asked to go, through LPM
+	/// without an ordinary value: each draws its route in place of a value card.
+	private func routeEnvironments(_ draft: VaultKeyDraft?) -> [String] {
+		(singleEnvironment.map { [$0] } ?? environments).filter { env in
+			project.value(for: key, in: env) == nil
+				&& draft?.values[env] == nil
+				&& (store.binding(for: key, in: env, projectId: project.id) != nil || resolvedBrokerRequest(for: env) != nil)
 		}
 	}
 
-	private func resolvedBrokerRequest(for environment: String, fresh: Bool = false) -> ResolvedBrokerRequest? {
+	/// Whether lpm.json asks for the key in `environment` while nothing is stored there for it yet.
+	private func isPrepared(in environment: String) -> Bool {
+		project.value(for: key, in: environment) == nil
+			&& store.binding(for: key, in: environment, projectId: project.id) == nil
+			&& resolvedBrokerRequest(for: environment).map { $0.status != .invalid } == true
+	}
+
+	/// Where a route stands in for the value, "Stored on this Mac" would only
+	/// repeat it, so it shows only to say what the route doesn't.
+	private func showsStoredOnThisMac(_ draft: VaultKeyDraft?) -> Bool {
+		guard routeEnvironments(draft).contains(singleEnvironment ?? store.selectedEnvironment) else { return true }
+		let summary = storedOnThisMacSummary()
+		return summary.fallbackNote != nil || summary.overrideNote != nil
+	}
+
+	private func route(in environment: String) -> some View {
+		VaultBrokerRouteSection(
+			store: store,
+			project: project,
+			key: key,
+			environment: environment,
+			environmentColor: environments.firstIndex(of: environment).map(VaultPalette.environment) ?? VaultPalette.textFaint,
+			onOpenBrokerSheet: brokerSheetOpener,
+			onAddValue: { add(environment) },
+			agentRegistration: agentRegistration
+		)
+	}
+
+	/// Opens the broker sheet for a target, through the workspace's sheet or, where there's only the
+	/// older entry point, the conversion sheet for its key and environment.
+	private var brokerSheetOpener: ((BrokerConversionTarget) -> Void)? {
+		if let onOpenBrokerSheet { return onOpenBrokerSheet }
+		return onSendThroughLPM.map { send in { target in send(target.key, target.environment) } }
+	}
+
+	private func resolvedBrokerRequest(for environment: String) -> ResolvedBrokerRequest? {
 		let folder = store.projectFolder(for: project)
 		guard !folder.isEmpty else { return nil }
-		let schemaOverview = store.keyDescriptions[project.id]?.schema?.overview
-		let inlineZone = preparedZoneInputs[environment]?.trimmingCharacters(in: .whitespacesAndNewlines)
-		let overrideZone = (inlineZone?.isEmpty == false) ? inlineZone : nil
 		return BrokerRequests.resolve(
 			key: key,
 			inEnvironment: environment,
@@ -734,869 +701,8 @@ private struct VaultKeyEditor: View {
 			folder: folder,
 			protection: store.protectionRecords[project.id],
 			brokeredBindings: store.brokerBindings(for: project.id),
-			schemaOverview: schemaOverview,
-			overrideCloudflareZoneId: overrideZone,
-			fresh: fresh
+			schemaOverview: store.keyDescriptions[project.id]?.schema?.overview
 		)
-	}
-
-	private func brokeredEnvironmentCard(
-		_ environment: String,
-		binding: ProjectBindingsRecord.BindingRecord,
-		request: ResolvedBrokerRequest?
-	) -> some View {
-		let displayName = VaultProject.displayName(for: environment)
-		let isPostgres: Bool = if case .postgresql = binding.spec { true } else { false }
-		let revealedSecret = revealedBrokerSecrets[binding.id]
-		let isReplacing = replacingBindingIds.contains(binding.id)
-		let isSavingReplace = replacingSavingBindingId == binding.id
-
-		return VStack(alignment: .leading, spacing: 8) {
-			HStack(spacing: 6) {
-				VaultEnvSwatch(color: environments.firstIndex(of: environment).map(VaultPalette.environment) ?? VaultPalette.textFaint)
-				Text(displayName)
-					.font(.system(size: 12, weight: .semibold))
-					.foregroundStyle(VaultPalette.textPrimary)
-					.lineLimit(1)
-					.truncationMode(.middle)
-				VaultKeyProtectionBadge(kind: .throughLPM, compact: true)
-				if case .held = binding.state {
-					VaultTagBadge(text: "HELD", foreground: VaultPalette.orangeTintText, background: VaultPalette.orangeTint, size: 9)
-				}
-				Spacer(minLength: 4)
-			}
-			.frame(height: 18)
-
-			// Value box: masked by default with local-only Reveal and inline Replace.
-			VStack(alignment: .leading, spacing: 6) {
-				HStack(spacing: 8) {
-					VStack(alignment: .leading, spacing: 3) {
-						Text(isPostgres ? "Connection URL stored" : "Token stored")
-							.font(.system(size: 11.5, weight: .semibold))
-							.foregroundStyle(VaultPalette.textPrimary)
-						if case .postgresql(let pg) = binding.spec {
-							Text("\(pg.database) on \(pg.host):\(pg.port) · role: \(pg.user)")
-								.font(VaultTypography.tabular(11))
-								.foregroundStyle(VaultPalette.textSecondary)
-								.lineLimit(2)
-						}
-						if let revealedSecret {
-							Text(revealedSecret)
-								.font(VaultTypography.tabular(11.5))
-								.foregroundStyle(VaultPalette.textPrimary)
-								.textSelection(.enabled)
-								.lineLimit(3)
-								.accessibilityIdentifier("broker-revealed-secret-\(environment)")
-						} else {
-							VaultValueText(text: VaultValueText.mask, masked: true, size: 11.5)
-						}
-					}
-					Spacer(minLength: 6)
-				}
-
-				HStack(spacing: 10) {
-					Button(revealedSecret == nil ? (isPostgres ? "Reveal password" : "Reveal") : (isPostgres ? "Hide password" : "Hide")) {
-						toggleLocalBrokerReveal(for: binding)
-					}
-					.buttonStyle(.plain)
-					.font(.system(size: 11, weight: .medium))
-					.foregroundStyle(VaultPalette.accentForeground)
-					.disabled(!store.isUnlocked || revealingBrokerBindingId == binding.id)
-					.vaultPointingHand()
-					.accessibilityIdentifier("broker-reveal-\(environment)")
-
-					if !isReplacing {
-						Button(isPostgres ? "Replace connection URL…" : "Replace token…") {
-							clearRevealedBrokerSecret(bindingId: binding.id)
-							replacingErrors[binding.id] = nil
-							replacingSuccessMessage[binding.id] = nil
-							replacingSecretDrafts[binding.id] = ""
-							replacingBindingIds.insert(binding.id)
-						}
-						.buttonStyle(.plain)
-						.font(.system(size: 11, weight: .medium))
-						.foregroundStyle(VaultPalette.textSecondary)
-						.disabled(!store.isUnlocked || isSavingReplace)
-						.vaultPointingHand()
-						.accessibilityIdentifier("broker-replace-\(environment)")
-					}
-
-					Spacer(minLength: 0)
-				}
-
-				if let revealErr = brokerRevealErrors[binding.id] {
-					Text(revealErr)
-						.font(.system(size: 11))
-						.foregroundStyle(VaultPalette.redText)
-						.fixedSize(horizontal: false, vertical: true)
-				}
-
-				if let successMsg = replacingSuccessMessage[binding.id] {
-					Text(successMsg)
-						.font(.system(size: 11, weight: .medium))
-						.foregroundStyle(VaultPalette.greenTintText)
-				}
-
-				if isReplacing {
-					VStack(alignment: .leading, spacing: 6) {
-						SecureField(
-							isPostgres ? "Paste replacement PostgreSQL URL" : "Paste replacement token",
-							text: Binding(
-								get: { replacingSecretDrafts[binding.id] ?? "" },
-								set: { replacingSecretDrafts[binding.id] = $0; replacingErrors[binding.id] = nil }
-							)
-						)
-						.textFieldStyle(.plain)
-						.font(VaultTypography.tabular(11.5))
-						.padding(.horizontal, 8)
-						.frame(height: 28)
-						.vaultInputBox()
-						.disabled(isSavingReplace)
-						.accessibilityIdentifier("broker-replace-input-\(environment)")
-
-						if let err = replacingErrors[binding.id] {
-							Text(err)
-								.font(.system(size: 11))
-								.foregroundStyle(VaultPalette.redText)
-								.fixedSize(horizontal: false, vertical: true)
-						}
-
-						HStack(spacing: 8) {
-							VaultBarButton(title: "Cancel", disabled: isSavingReplace, height: 24) {
-								replacingBindingIds.remove(binding.id)
-								replacingSecretDrafts.removeValue(forKey: binding.id)
-								replacingErrors.removeValue(forKey: binding.id)
-							}
-							.accessibilityIdentifier("broker-replace-cancel-\(environment)")
-
-							VaultBarButton(
-								title: isSavingReplace ? "Saving…" : "Save",
-								filled: true,
-								disabled: isSavingReplace || (replacingSecretDrafts[binding.id]?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true),
-								height: 24
-							) {
-								commitBrokerReplacement(for: binding)
-							}
-							.accessibilityIdentifier("broker-replace-save-\(environment)")
-							Spacer(minLength: 0)
-						}
-					}
-					.padding(.top, 4)
-				}
-			}
-			.padding(10)
-			.background(RoundedRectangle(cornerRadius: 7).fill(VaultPalette.card))
-			.overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(VaultPalette.border, lineWidth: 1))
-
-			// Approved scope summary + single Change scope… link.
-			HStack(alignment: .top, spacing: 6) {
-				Text(BrokerRequests.compactApprovedSummary(for: binding))
-					.font(.system(size: 11))
-					.foregroundStyle(VaultPalette.textSecondary)
-					.fixedSize(horizontal: false, vertical: true)
-				Spacer(minLength: 4)
-				if onOpenBrokerSheet != nil || onSendThroughLPM != nil {
-					Button("Change scope…") {
-						openBrokerSheet(environment: environment, existingBindingId: binding.id)
-					}
-					.buttonStyle(.plain)
-					.font(.system(size: 11, weight: .medium))
-					.foregroundStyle(VaultPalette.accentForeground)
-					.fixedSize()
-					.vaultPointingHand()
-					.accessibilityIdentifier("broker-change-scope-\(environment)")
-				}
-			}
-
-			if let request, request.status == .pendingScopeChange {
-				VStack(alignment: .leading, spacing: 5) {
-					Text("Pending scope change")
-						.font(.system(size: 11.5, weight: .semibold))
-						.foregroundStyle(VaultPalette.orangeTintText)
-					if let approved = request.approvedSummary {
-						Text("Approved: \(approved)")
-							.font(.system(size: 11))
-							.foregroundStyle(VaultPalette.textSecondary)
-							.fixedSize(horizontal: false, vertical: true)
-					}
-					if let proposed = request.proposedSummary {
-						Text("Proposed: \(proposed)")
-							.font(.system(size: 11))
-							.foregroundStyle(VaultPalette.textPrimary)
-							.fixedSize(horizontal: false, vertical: true)
-					}
-					if onOpenBrokerSheet != nil || onSendThroughLPM != nil {
-						Button("Review scope change…") {
-							openBrokerSheet(
-								environment: environment,
-								existingBindingId: binding.id,
-								prefilledProposal: request.proposal
-							)
-						}
-						.buttonStyle(.plain)
-						.font(.system(size: 11, weight: .semibold))
-						.foregroundStyle(VaultPalette.accentForeground)
-						.vaultPointingHand()
-						.accessibilityIdentifier("broker-review-scope-change-\(environment)")
-					}
-				}
-				.padding(9)
-				.frame(maxWidth: .infinity, alignment: .leading)
-				.background(RoundedRectangle(cornerRadius: 7).fill(VaultPalette.orangeTint.opacity(0.45)))
-				.overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(VaultPalette.orangeTintText.opacity(0.35), lineWidth: 1))
-			} else if let request, request.status == .invalid, let diagnostic = request.diagnostic {
-				Text("lpm.json request ignored (approved binding stays active): \(diagnostic)")
-					.font(.system(size: 10.5))
-					.foregroundStyle(VaultPalette.orangeTintText)
-					.fixedSize(horizontal: false, vertical: true)
-			}
-		}
-	}
-
-	private func preparedBrokerCard(_ environment: String, request: ResolvedBrokerRequest) -> some View {
-		let displayName = VaultProject.displayName(for: environment)
-		let isSaving = preparedRequestSavingEnv == environment
-		let secretText = preparedSecretDrafts[environment] ?? ""
-		let isProtected = store.isProjectProtected(project.id)
-		let helperBlocked = isProtected && (helperStatus == .notRegistered || helperStatus == .requiresApproval)
-		let needsZone = request.missingInputs.contains("CLOUDFLARE_ZONE_ID")
-		let needsTenantHost = request.missingInputs.contains("host")
-
-		let parsedPg: ParsedPostgresCredential? = {
-			guard case .postgresql = request.proposal else { return nil }
-			let trimmed = secretText.trimmingCharacters(in: .whitespacesAndNewlines)
-			guard !trimmed.isEmpty else { return nil }
-			return PostgresCredentialParser.parse(trimmed)
-		}()
-		let pgReadOnlyExpected: Bool = {
-			if case .postgresql(let pg) = request.proposal { return pg.readOnlyRoleExpected }
-			return false
-		}()
-		let pgSuperuserBlocked: Bool = {
-			guard let pg = parsedPg, pgReadOnlyExpected, pg.isSuperuserRole else { return false }
-			return preparedPgSuperuserOverrides[environment] != true
-		}()
-
-		let canSavePrepared: Bool = {
-			guard !isSaving, store.isUnlocked, isProtected, !helperBlocked else { return false }
-			guard request.status == .prepared, let proposal = request.proposal else { return false }
-			let trimmed = secretText.trimmingCharacters(in: .whitespacesAndNewlines)
-			guard !trimmed.isEmpty else { return false }
-			switch proposal {
-			case .http:
-				return true
-			case .postgresql:
-				guard let pg = parsedPg, pg.ambiguousCharacters.isEmpty else { return false }
-				return !pgSuperuserBlocked
-			}
-		}()
-
-		return VStack(alignment: .leading, spacing: 8) {
-			HStack(spacing: 6) {
-				VaultEnvSwatch(color: environments.firstIndex(of: environment).map(VaultPalette.environment) ?? VaultPalette.textFaint)
-				Text(displayName)
-					.font(.system(size: 12, weight: .semibold))
-					.foregroundStyle(VaultPalette.textPrimary)
-					.lineLimit(1)
-					.truncationMode(.middle)
-				VaultTagBadge(text: "PREPARED", foreground: VaultPalette.accentForeground, background: VaultPalette.accent.opacity(0.12), size: 9)
-				Spacer(minLength: 4)
-			}
-			.frame(height: 18)
-
-			if request.status == .invalid {
-				VStack(alignment: .leading, spacing: 6) {
-					Text(request.diagnostic ?? "Invalid broker request in lpm.json.")
-						.font(.system(size: 11))
-						.foregroundStyle(VaultPalette.redText)
-						.fixedSize(horizontal: false, vertical: true)
-					Button("Add ordinary value") {
-						add(environment)
-					}
-					.buttonStyle(.plain)
-					.font(.system(size: 11, weight: .medium))
-					.foregroundStyle(VaultPalette.accentForeground)
-					.vaultPointingHand()
-				}
-				.padding(10)
-				.frame(maxWidth: .infinity, alignment: .leading)
-				.background(RoundedRectangle(cornerRadius: 7).fill(VaultPalette.card))
-				.overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(VaultPalette.border, lineWidth: 1))
-			} else {
-				VStack(alignment: .leading, spacing: 8) {
-					if needsZone {
-						VStack(alignment: .leading, spacing: 4) {
-							TextField(
-								"Enter 32-character Cloudflare Zone ID",
-								text: Binding(
-									get: { preparedZoneInputs[environment] ?? "" },
-									set: { preparedZoneInputs[environment] = $0; preparedRequestErrors[environment] = nil }
-								)
-							)
-							.textFieldStyle(.plain)
-							.font(VaultTypography.tabular(11.5))
-							.padding(.horizontal, 8)
-							.frame(height: 28)
-							.vaultInputBox()
-							.accessibilityIdentifier("prepared-zone-input-\(environment)")
-							Text("Enter a valid 32-character Cloudflare Zone ID to review scope.")
-								.font(.system(size: 10.5))
-								.foregroundStyle(VaultPalette.textTertiary)
-						}
-					}
-
-					if needsTenantHost {
-						Text(request.diagnostic ?? "Set your project hostname in Change scope… before saving.")
-							.font(.system(size: 11))
-							.foregroundStyle(VaultPalette.orangeTintText)
-							.fixedSize(horizontal: false, vertical: true)
-					}
-
-					let prompt = request.proposal?.secretInputPrompt ?? "Paste credential value"
-					SecureField(
-						prompt,
-						text: Binding(
-							get: { preparedSecretDrafts[environment] ?? "" },
-							set: { nextValue in
-								preparedSecretDrafts[environment] = nextValue
-								preparedRequestErrors[environment] = nil
-								if case .postgresql = request.proposal {
-									let parsed = PostgresCredentialParser.parse(nextValue.trimmingCharacters(in: .whitespacesAndNewlines))
-									let nextTarget = parsed.map { "\($0.host.lowercased()):\($0.port)/\($0.database):\($0.username)" } ?? ""
-									if preparedPgLastTargets[environment] != nextTarget {
-										preparedPgLastTargets[environment] = nextTarget
-										preparedPgSuperuserOverrides[environment] = false
-									}
-								}
-							}
-						)
-					)
-					.textFieldStyle(.plain)
-					.font(VaultTypography.tabular(11.5))
-					.padding(.horizontal, 8)
-					.frame(height: 30)
-					.vaultInputBox()
-					.disabled(isSaving)
-					.accessibilityIdentifier("prepared-broker-secret-\(environment)")
-
-					if case .postgresql = request.proposal,
-						!secretText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-					{
-						if let pg = parsedPg {
-							Text("\(pg.database) on \(pg.host):\(pg.port) · role: \(pg.username)")
-								.font(VaultTypography.tabular(11))
-								.foregroundStyle(VaultPalette.textSecondary)
-							if pg.isSuperuserRole && pgReadOnlyExpected {
-								VStack(alignment: .leading, spacing: 4) {
-									Text("Role \(pg.username) looks like a superuser role rather than a read-only role.")
-										.font(.system(size: 11))
-										.foregroundStyle(VaultPalette.orangeTintText)
-										.fixedSize(horizontal: false, vertical: true)
-									Toggle(
-										"Proceed with \(pg.username) anyway",
-										isOn: Binding(
-											get: { preparedPgSuperuserOverrides[environment] == true },
-											set: { preparedPgSuperuserOverrides[environment] = $0 }
-										)
-									)
-									.toggleStyle(.checkbox)
-									.font(.system(size: 11.5))
-								}
-							}
-						} else {
-							Text("Enter a valid PostgreSQL connection URL (postgresql://user:pass@host:5432/db).")
-								.font(.system(size: 11))
-								.foregroundStyle(VaultPalette.redText)
-								.fixedSize(horizontal: false, vertical: true)
-						}
-					}
-
-					// Compact scope summary + Change scope…
-					let displayedSummary: String = {
-						if case .postgresql = request.proposal, let pg = parsedPg, pg.isSuperuserRole {
-							let envLabel = BrokerTaskCatalog.reviewEnvironmentLabel(for: environment)
-							if preparedPgSuperuserOverrides[environment] == true {
-								return "Through LPM · \(envLabel) · Connect with superuser role (override) · \(pg.database) on \(pg.host):\(pg.port) (role: \(pg.username))."
-							}
-							if pgReadOnlyExpected {
-								return "Through LPM · \(envLabel) · Superuser role (\(pg.username)) requires confirmation before saving."
-							}
-						}
-						return request.compactSummary
-					}()
-					HStack(alignment: .top, spacing: 6) {
-						VStack(alignment: .leading, spacing: 2) {
-							Text(displayedSummary)
-								.font(.system(size: 11))
-								.foregroundStyle(VaultPalette.textSecondary)
-								.fixedSize(horizontal: false, vertical: true)
-							if let reason = request.reason {
-								Text(reason)
-									.font(.system(size: 10.5))
-									.foregroundStyle(VaultPalette.textTertiary)
-									.fixedSize(horizontal: false, vertical: true)
-							}
-						}
-						Spacer(minLength: 4)
-						if onOpenBrokerSheet != nil || onSendThroughLPM != nil {
-							Button("Change scope…") {
-								openBrokerSheet(
-									environment: environment,
-									prefilledProposal: request.proposal
-								)
-							}
-							.buttonStyle(.plain)
-							.font(.system(size: 11, weight: .medium))
-							.foregroundStyle(VaultPalette.accentForeground)
-							.fixedSize()
-							.vaultPointingHand()
-							.accessibilityIdentifier("prepared-change-scope-\(environment)")
-						}
-					}
-
-					// Inline setup blockers right where they block Save (retaining pasted credential draft).
-					if !isProtected {
-						HStack(spacing: 8) {
-							Text("Turn on secret hiding to save Through LPM.")
-								.font(.system(size: 11))
-								.foregroundStyle(VaultPalette.textSecondary)
-								.fixedSize(horizontal: false, vertical: true)
-							Spacer(minLength: 4)
-							VaultBarButton(
-								title: store.isUpdatingProtection ? "Turning On…" : "Turn On Secret Hiding",
-								disabled: store.isUpdatingProtection,
-								height: 24
-							) {
-								Task { _ = await store.setProjectHidingEnabled(true, for: project) }
-							}
-							.accessibilityIdentifier("prepared-enable-hiding-\(environment)")
-						}
-						.padding(8)
-						.background(RoundedRectangle(cornerRadius: 6).fill(VaultPalette.accent.opacity(0.08)))
-					} else if helperBlocked {
-						VStack(alignment: .leading, spacing: 6) {
-							HStack(spacing: 8) {
-								Text(helperStatus == .requiresApproval
-									? "Allow LPM Vault Agent in Login Items to finish saving."
-									: "Enable the background helper to save Through LPM.")
-									.font(.system(size: 11))
-									.foregroundStyle(VaultPalette.textSecondary)
-									.fixedSize(horizontal: false, vertical: true)
-								Spacer(minLength: 4)
-								if helperStatus == .requiresApproval {
-									VaultBarButton(title: "Open Login Items", height: 24) {
-										agentRegistration.openLoginItemsSettings()
-									}
-									VaultBarButton(title: "Check Again", height: 24) {
-										Task { await refreshSidebarHelperStatus() }
-									}
-								} else {
-									VaultBarButton(
-										title: isEnablingHelper ? "Enabling…" : "Enable Helper",
-										disabled: isEnablingHelper,
-										height: 24
-									) {
-										enableSidebarHelperInline()
-									}
-									.accessibilityIdentifier("prepared-enable-helper-\(environment)")
-								}
-							}
-							if let helperError {
-								Text(helperError)
-									.font(.system(size: 10.5))
-									.foregroundStyle(VaultPalette.redText)
-							}
-						}
-						.padding(8)
-						.background(RoundedRectangle(cornerRadius: 6).fill(VaultPalette.orangeTint.opacity(0.4)))
-					}
-
-					if let err = preparedRequestErrors[environment] {
-						Text(err)
-							.font(.system(size: 11))
-							.foregroundStyle(VaultPalette.redText)
-							.fixedSize(horizontal: false, vertical: true)
-					}
-
-					HStack(spacing: 8) {
-						if !secretText.isEmpty {
-							VaultBarButton(title: "Cancel", disabled: isSaving, height: 24) {
-								preparedSecretDrafts.removeValue(forKey: environment)
-								preparedPgSuperuserOverrides.removeValue(forKey: environment)
-								preparedPgLastTargets.removeValue(forKey: environment)
-								preparedRequestErrors.removeValue(forKey: environment)
-							}
-						}
-						VaultBarButton(
-							title: isSaving ? "Saving…" : "Save",
-							filled: true,
-							disabled: !canSavePrepared,
-							height: 24
-						) {
-							savePreparedBrokerRequest(
-								environment: environment,
-								reviewedRequest: request,
-								secretValue: secretText
-							)
-						}
-						.accessibilityIdentifier("prepared-broker-save-\(environment)")
-						Spacer(minLength: 0)
-					}
-				}
-				.padding(10)
-				.background(RoundedRectangle(cornerRadius: 7).fill(VaultPalette.card))
-				.overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(VaultPalette.border, lineWidth: 1))
-			}
-		}
-	}
-
-	private func rawKeyPreparedBrokerStrip(environment: String, request: ResolvedBrokerRequest) -> some View {
-		let isSaving = preparedRequestSavingEnv == environment
-		let isProtected = store.isProjectProtected(project.id)
-		let helperBlocked = isProtected && (helperStatus == .notRegistered || helperStatus == .requiresApproval)
-		let rawValue = project.value(for: key, in: environment) ?? ""
-
-		return VStack(alignment: .leading, spacing: 6) {
-			HStack(alignment: .top, spacing: 6) {
-				Text(request.compactSummary)
-					.font(.system(size: 11))
-					.foregroundStyle(VaultPalette.textSecondary)
-					.fixedSize(horizontal: false, vertical: true)
-				Spacer(minLength: 4)
-				if onOpenBrokerSheet != nil || onSendThroughLPM != nil {
-					Button("Change scope…") {
-						openBrokerSheet(environment: environment, prefilledProposal: request.proposal)
-					}
-					.buttonStyle(.plain)
-					.font(.system(size: 11, weight: .medium))
-					.foregroundStyle(VaultPalette.accentForeground)
-					.fixedSize()
-					.vaultPointingHand()
-				}
-			}
-
-			if let err = preparedRequestErrors[environment] {
-				Text(err)
-					.font(.system(size: 11))
-					.foregroundStyle(VaultPalette.redText)
-					.fixedSize(horizontal: false, vertical: true)
-			}
-
-			if !isProtected {
-				VaultBarButton(
-					title: store.isUpdatingProtection ? "Turning On…" : "Turn On Secret Hiding",
-					disabled: store.isUpdatingProtection,
-					height: 24
-				) {
-					Task { _ = await store.setProjectHidingEnabled(true, for: project) }
-				}
-			} else if helperBlocked {
-				VaultBarButton(
-					title: isEnablingHelper ? "Enabling…" : "Enable Helper",
-					disabled: isEnablingHelper,
-					height: 24
-				) {
-					enableSidebarHelperInline()
-				}
-			} else if request.status == .prepared {
-				VaultBarButton(
-					title: isSaving ? "Enabling…" : "Enable Through LPM",
-					filled: true,
-					disabled: isSaving || rawValue.isEmpty,
-					height: 24
-				) {
-					savePreparedBrokerRequest(
-						environment: environment,
-						reviewedRequest: request,
-						secretValue: rawValue
-					)
-				}
-				.accessibilityIdentifier("prepared-enable-through-lpm-\(environment)")
-			}
-		}
-		.padding(9)
-		.frame(maxWidth: .infinity, alignment: .leading)
-		.background(RoundedRectangle(cornerRadius: 7).fill(VaultPalette.accent.opacity(0.06)))
-		.overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(VaultPalette.border, lineWidth: 1))
-	}
-
-	private func refreshSidebarHelperStatus() async {
-		let current = await BlockingWork.run { agentRegistration.status }
-		guard !Task.isCancelled else { return }
-		helperStatus = current
-	}
-
-	private func enableSidebarHelperInline() {
-		guard !isEnablingHelper else { return }
-		isEnablingHelper = true
-		helperError = nil
-		Task {
-			defer { isEnablingHelper = false }
-			do {
-				let updated = try await BlockingWork.run {
-					try agentRegistration.registerIfNeeded()
-				}
-				guard !Task.isCancelled else { return }
-				helperStatus = updated
-				if updated == .enabled {
-					await store.refreshAgentState(suppressUnavailableError: true)
-				}
-			} catch {
-				guard !Task.isCancelled else { return }
-				helperError = error.localizedDescription
-			}
-		}
-	}
-
-	private func toggleLocalBrokerReveal(for binding: ProjectBindingsRecord.BindingRecord) {
-		if revealedBrokerSecrets[binding.id] != nil {
-			clearRevealedBrokerSecret(bindingId: binding.id)
-			return
-		}
-		guard store.isUnlocked, revealingBrokerBindingId == nil else { return }
-		revealingBrokerBindingId = binding.id
-		brokerRevealErrors.removeValue(forKey: binding.id)
-		Task {
-			defer { revealingBrokerBindingId = nil }
-			switch await store.revealBrokeredCredential(vaultId: project.id, bindingId: binding.id) {
-			case .success(let secretBytes):
-				guard store.isUnlocked else { return }
-				let text = secretBytes.withUnsafeBytes { raw in
-					String(decoding: raw, as: UTF8.self)
-				}
-				revealedBrokerSecrets[binding.id] = text
-				brokerRevealTimers[binding.id]?.cancel()
-				brokerRevealTimers[binding.id] = Task {
-					try? await Task.sleep(for: .seconds(30))
-					guard !Task.isCancelled else { return }
-					await MainActor.run {
-						clearRevealedBrokerSecret(bindingId: binding.id)
-					}
-				}
-			case .failure(let err):
-				brokerRevealErrors[binding.id] = err.localizedDescription
-			}
-		}
-	}
-
-	private func clearRevealedBrokerSecret(bindingId: String) {
-		brokerRevealTimers[bindingId]?.cancel()
-		brokerRevealTimers.removeValue(forKey: bindingId)
-		revealedBrokerSecrets.removeValue(forKey: bindingId)
-	}
-
-	private func clearAllRevealedBrokerSecrets() {
-		for task in brokerRevealTimers.values { task.cancel() }
-		brokerRevealTimers.removeAll()
-		revealedBrokerSecrets.removeAll()
-	}
-
-	private func clearBrokerSecretDrafts() {
-		preparedSecretDrafts.removeAll()
-		preparedPgSuperuserOverrides.removeAll()
-		preparedPgLastTargets.removeAll()
-		replacingBindingIds.removeAll()
-		replacingSecretDrafts.removeAll()
-		replacingErrors.removeAll()
-	}
-
-	private func commitBrokerReplacement(for binding: ProjectBindingsRecord.BindingRecord) {
-		guard replacingSavingBindingId == nil else { return }
-		let raw = (replacingSecretDrafts[binding.id] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-		guard !raw.isEmpty else {
-			replacingErrors[binding.id] = "Enter a replacement credential before saving."
-			return
-		}
-		replacingErrors.removeValue(forKey: binding.id)
-		replacingSuccessMessage.removeValue(forKey: binding.id)
-
-		if case .postgresql(let existingPg) = binding.spec {
-			guard let parsed = PostgresCredentialParser.parse(raw) else {
-				replacingErrors[binding.id] = "Enter a valid PostgreSQL connection URL (postgresql://user:pass@host:5432/db)."
-				return
-			}
-			let sameTarget = parsed.host.lowercased() == existingPg.host.lowercased()
-				&& parsed.port == existingPg.port
-				&& parsed.database == existingPg.database
-				&& parsed.username == existingPg.user
-			if !sameTarget {
-				// Destination, database, or role changed: require explicit scope review before committing.
-				openBrokerSheet(
-					environment: binding.environment,
-					existingBindingId: binding.id,
-					prefilledReplacementSecret: raw
-				)
-				return
-			}
-			replacingSavingBindingId = binding.id
-			let secret = Self.brokerSecretBytes(from: parsed.password)
-			Task {
-				defer { replacingSavingBindingId = nil }
-				switch await store.replaceBrokeredCredential(
-					vaultId: project.id,
-					bindingId: binding.id,
-					newSecret: secret,
-					updatedBinding: nil
-				) {
-				case .success:
-					replacingBindingIds.remove(binding.id)
-					replacingSecretDrafts.removeValue(forKey: binding.id)
-					replacingSuccessMessage[binding.id] = "Password replaced."
-				case .failure(let err):
-					replacingErrors[binding.id] = err.localizedDescription
-				}
-			}
-			return
-		}
-
-		// HTTP credential swap preserves the approved hosts, placement, and path policy.
-		replacingSavingBindingId = binding.id
-		let secret = Self.brokerSecretBytes(from: raw)
-		Task {
-			defer { replacingSavingBindingId = nil }
-			switch await store.replaceBrokeredCredential(
-				vaultId: project.id,
-				bindingId: binding.id,
-				newSecret: secret,
-				updatedBinding: nil
-			) {
-			case .success:
-				replacingBindingIds.remove(binding.id)
-				replacingSecretDrafts.removeValue(forKey: binding.id)
-				replacingSuccessMessage[binding.id] = "Token replaced."
-			case .failure(let err):
-				replacingErrors[binding.id] = err.localizedDescription
-			}
-		}
-	}
-
-	private func savePreparedBrokerRequest(
-		environment: String,
-		reviewedRequest: ResolvedBrokerRequest,
-		secretValue: String
-	) {
-		guard preparedRequestSavingEnv == nil else { return }
-		let trimmed = secretValue.trimmingCharacters(in: .whitespacesAndNewlines)
-		guard !trimmed.isEmpty else {
-			preparedRequestErrors[environment] = "Paste a credential value before saving."
-			return
-		}
-		preparedRequestErrors.removeValue(forKey: environment)
-
-		// Recheck lpm.json and public inputs fresh at Save time so a repo edit
-		// while the sidebar was open can never silently approve a changed scope.
-		guard let fresh = resolvedBrokerRequest(for: environment, fresh: true),
-			fresh.status == .prepared,
-			fresh.scopeFingerprint == reviewedRequest.scopeFingerprint,
-			let proposal = fresh.proposal
-		else {
-			preparedRequestRefreshNonce &+= 1
-			preparedRequestErrors[environment] = "lpm.json or public scope inputs changed while this panel was open. Review the updated scope and click Save again."
-			return
-		}
-
-		let bindingId = UUID().uuidString.lowercased()
-		let bindingRecord: ProjectBindingsRecord.BindingRecord
-		let secretBytes: SecretBytes
-		var purgeValues: [SecretBytes] = []
-
-		switch proposal {
-		case .http(let httpProposal):
-			bindingRecord = httpProposal.makeBindingRecord(
-				id: bindingId,
-				key: key,
-				environment: environment,
-				rawSecretForPlaceholder: trimmed,
-				useMacTrustedCertificates: store.settings.useMacTrustedCertificates
-			)
-			secretBytes = Self.brokerSecretBytes(from: trimmed)
-			purgeValues.append(Self.brokerSecretBytes(from: trimmed))
-
-		case .postgresql(let pgProposal):
-			guard let pg = PostgresCredentialParser.parse(trimmed) else {
-				preparedRequestErrors[environment] = "Enter a valid PostgreSQL connection URL (postgresql://user:pass@host:5432/db)."
-				return
-			}
-			guard pg.ambiguousCharacters.isEmpty else {
-				preparedRequestErrors[environment] = "Hostname contains ambiguous characters. Use Change scope… to confirm it."
-				return
-			}
-			if pgProposal.readOnlyRoleExpected, pg.isSuperuserRole, preparedPgSuperuserOverrides[environment] != true {
-				preparedRequestErrors[environment] = "Confirm superuser role override or use a read-only role."
-				return
-			}
-			let syntax: ProjectBindingsRecord.PgUrlSyntax = switch pg.rawForm {
-			case .uri: .uri
-			case .keywordValue: .keywordValue
-			case .jdbc: .jdbc
-			}
-			let pgSpec = ProjectBindingsRecord.PostgresqlBinding(
-				host: pg.host,
-				port: pg.port,
-				database: pg.database,
-				user: pg.username,
-				provider: pg.provider,
-				mode: pg.connectionMode,
-				urlSyntax: syntax,
-				keptParams: pg.keptParameters,
-				upstreamAuth: pg.upstreamAuth,
-				requireChannelBinding: pg.requireChannelBinding,
-				requireAuth: pg.requireAuth,
-				plaintextLoopback: pg.plaintextLoopback,
-				trust: pg.trustPreset,
-				routingOptions: pg.routingOptions,
-				discreteKeys: nil
-			)
-			bindingRecord = ProjectBindingsRecord.BindingRecord(
-				id: bindingId,
-				generation: 1,
-				environment: environment,
-				key: key,
-				label: pg.targetLabel,
-				hiddenForm: pg.hiddenDisplayForm,
-				placeholderShape: "postgresql-stand-in",
-				credentialGroup: pg.credentialGroupKey,
-				state: .active,
-				policy: .init(),
-				spec: .postgresql(pgSpec)
-			)
-			secretBytes = Self.brokerSecretBytes(from: pg.password)
-			purgeValues.append(Self.brokerSecretBytes(from: pg.password))
-		}
-
-		let request = VaultBrokerConversionRequest(
-			vaultId: project.id,
-			projectLabel: project.name,
-			bindings: [bindingRecord],
-			secrets: [.init(bindingId: bindingId, secret: secretBytes)],
-			aliasKeysByEnvironment: [:],
-			purgeValues: purgeValues,
-			home: store.lpmHome
-		)
-
-		preparedRequestSavingEnv = environment
-		Task {
-			defer { preparedRequestSavingEnv = nil }
-			switch await store.convertToBrokered(request) {
-			case .success:
-				preparedSecretDrafts.removeValue(forKey: environment)
-				preparedPgSuperuserOverrides.removeValue(forKey: environment)
-				preparedPgLastTargets.removeValue(forKey: environment)
-				preparedRequestErrors.removeValue(forKey: environment)
-			case .failure(let err):
-				preparedRequestErrors[environment] = err.localizedDescription
-			}
-		}
-	}
-
-	private static func brokerSecretBytes(from string: String) -> SecretBytes {
-		let utf8 = Array(string.utf8)
-		return SecretBytes(count: utf8.count) { buf in
-			utf8.withUnsafeBytes { src in
-				guard let dstBase = buf.baseAddress, let srcBase = src.baseAddress, !utf8.isEmpty else { return }
-				dstBase.copyMemory(from: srcBase, byteCount: utf8.count)
-			}
-		}
 	}
 
 	private func sameValueMenu(_ draft: VaultKeyDraft?, cards: [String]) -> some View {

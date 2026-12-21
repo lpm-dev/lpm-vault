@@ -82,6 +82,38 @@ extension VaultStore {
 		}
 	}
 
+	/// Each key's route through LPM in `environment`, by key: its binding, the
+	/// lpm.json request for it, and the state they make together.
+	func brokerRoutes(in environment: String, of project: VaultProject) -> [String: VaultBrokerRoute] {
+		BrokerRoutes.routes(
+			in: environment,
+			project: project,
+			folder: projectFolder(for: project),
+			protection: protectionRecords[project.id],
+			bindings: brokerBindings(for: project.id),
+			schemaOverview: keyDescriptions[project.id]?.schema?.overview
+		)
+	}
+
+	/// The project's environments where lpm.json asks for a scope an approved binding doesn't have yet.
+	func environmentsWithPendingScopeChanges(of project: VaultProject) -> Set<String> {
+		BrokerRoutes.environmentsWithPendingChanges(
+			project: project,
+			folder: projectFolder(for: project),
+			protection: protectionRecords[project.id],
+			bindings: brokerBindings(for: project.id),
+			schemaOverview: keyDescriptions[project.id]?.schema?.overview
+		)
+	}
+
+	/// How many sessions of the project's environment the Agent has open, nil
+	/// while Vault hasn't heard from the Agent.
+	func activeSessionCount(projectId: String, environment: String) -> Int? {
+		agentSnapshot.map { snapshot in
+			snapshot.sessions.count { $0.vaultId == projectId && $0.environment == environment }
+		}
+	}
+
 	/// Resolves a key's protection badge solely from Vault's authoritative
 	/// `ProtectionRecord` and `ProjectBindingsRecord` (never from `lpm.json`).
 	func protectionBadge(

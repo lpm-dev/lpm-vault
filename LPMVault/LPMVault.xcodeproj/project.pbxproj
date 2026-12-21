@@ -22,6 +22,7 @@
 		085CD6308F8C164498EEA3D5 /* NetlifyPublishing.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8AE891AEC9FEED4DF4C84CF4 /* NetlifyPublishing.swift */; };
 		08E002A1A002B991E6261590 /* LPMHomeMove.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1FC73426F7524D4BED832C9C /* LPMHomeMove.swift */; };
 		08F37F300A8B755593460DB4 /* PublishSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = 47A81DE99D02A3D02E6022EE /* PublishSheet.swift */; };
+		0A99FCA0E3E49680C2365B48 /* BrokerScopeReviewSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5868AB0C69D683C8F82A9588 /* BrokerScopeReviewSheet.swift */; };
 		0AE7F8802E0EAB9364630CBC /* CloudVaultsSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2C8C7039C4F82A75ABAFDBB9 /* CloudVaultsSheet.swift */; };
 		0AFCB577C0C0EC92686FF9E8 /* LPMRelayCore.xcframework in Frameworks */ = {isa = PBXBuildFile; fileRef = 5CDE5429EF501D370C8CAC5F /* LPMRelayCore.xcframework */; };
 		0B08592D1D9F3834CB93FC92 /* ProjectEnvValueCheck.swift in Sources */ = {isa = PBXBuildFile; fileRef = 132B8BB771BBAB418793A322 /* ProjectEnvValueCheck.swift */; };
@@ -54,6 +55,7 @@
 		1E0033361AE8753811CEF32F /* RelayMain.swift in Sources */ = {isa = PBXBuildFile; fileRef = 165112483C726940F0DEE6A4 /* RelayMain.swift */; };
 		1E57F9952FCF2A218E053C7A /* EnvImportSource.swift in Sources */ = {isa = PBXBuildFile; fileRef = C92AD9FEEEB5692EB4CAD28D /* EnvImportSource.swift */; };
 		1F1703A5C68145FAB01857A6 /* VercelClientTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 38F25A372F8AAC1E6FD1C755 /* VercelClientTests.swift */; };
+		1F74679B9B581DB652147747 /* VaultAccessCell.swift in Sources */ = {isa = PBXBuildFile; fileRef = E0C07F3850F88D0D53882F28 /* VaultAccessCell.swift */; };
 		219330ADC46327384FBA61A1 /* GitHubConnector.swift in Sources */ = {isa = PBXBuildFile; fileRef = 556FDB4B6F03372C309D8A10 /* GitHubConnector.swift */; };
 		22DCA3EED52A65557FAAE649 /* ModelTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 10F9038EDB0DF8525A388573 /* ModelTests.swift */; };
 		235B145D124AB17033C2979E /* VaultCrypto.swift in Sources */ = {isa = PBXBuildFile; fileRef = EBF8259DCF0973664EDEE6EA /* VaultCrypto.swift */; };
@@ -174,6 +176,7 @@
 		62522422CCB8489CFDB9B1D7 /* VaultSettings.swift in Sources */ = {isa = PBXBuildFile; fileRef = 27E12D44BC93517A3B9AC6DB /* VaultSettings.swift */; };
 		62F686E49DE1FA689A89F65D /* VaultUnsavedWork.swift in Sources */ = {isa = PBXBuildFile; fileRef = 27CF35B91CFDCB52E6AEE84F /* VaultUnsavedWork.swift */; };
 		632EF4880D2F69CBBC5F2FDD /* SealedBox.swift in Sources */ = {isa = PBXBuildFile; fileRef = E83B41E1523E73F339BFA1DB /* SealedBox.swift */; };
+		6331250A14F4A82C11B35FE1 /* VaultBrokerRouteView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8485B2D495051C596672C64D /* VaultBrokerRouteView.swift */; };
 		64294FDDFFDE17A2759C5331 /* BackupExportSheetTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6DCCEA126A2BE5A2C2D3D664 /* BackupExportSheetTests.swift */; };
 		6464AE31A9D6A911024E3FBE /* ValueSearchParts.swift in Sources */ = {isa = PBXBuildFile; fileRef = BBD70938244F76B32C45866E /* ValueSearchParts.swift */; };
 		646C81D9ADF1290BAFEC80D9 /* VaultKeyEdit.swift in Sources */ = {isa = PBXBuildFile; fileRef = 621C09DBB341EAA1AA6C9DB1 /* VaultKeyEdit.swift */; };
@@ -196,6 +199,7 @@
 		7302132FAB90E538507C530F /* AccessibilityTree.swift in Sources */ = {isa = PBXBuildFile; fileRef = 011E191D4571C3B1A4F17C66 /* AccessibilityTree.swift */; };
 		732E2AB23F2282E6EB36EAB6 /* VaultHistoryParts.swift in Sources */ = {isa = PBXBuildFile; fileRef = 993E0246B284D7F1AC0DBCAC /* VaultHistoryParts.swift */; };
 		73F4687E43CED0430AA08426 /* HistoryRollbackFollow.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0D1D9301CA5C3AB00906CB6C /* HistoryRollbackFollow.swift */; };
+		75DEFDFEB19E6348C88335CB /* BrokerScope.swift in Sources */ = {isa = PBXBuildFile; fileRef = 53DA05B8426678B3C9401D5F /* BrokerScope.swift */; };
 		7627BBC2CFC099173303EE50 /* PublishDestinationForms.swift in Sources */ = {isa = PBXBuildFile; fileRef = 837EB7065CA0617259762054 /* PublishDestinationForms.swift */; };
 		7829BA57CC131D40EC2757CF /* VaultValueAccess.swift in Sources */ = {isa = PBXBuildFile; fileRef = E4B7DE3D0FC5BED4201860DA /* VaultValueAccess.swift */; };
 		78C7781885E4BF0A9545D9D3 /* VaultQuitGate.swift in Sources */ = {isa = PBXBuildFile; fileRef = E9ABBC723977DB2DE1BD38EC /* VaultQuitGate.swift */; };
@@ -379,6 +383,7 @@
 		E29DAAC7D6A7E21312899F6C /* ProjectEnvSchemaRule.swift in Sources */ = {isa = PBXBuildFile; fileRef = FF474A097A709D41D9734C82 /* ProjectEnvSchemaRule.swift */; };
 		E2C5F6C51F13DD357B21740F /* Round3BenchmarkTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4087411C6D51EB8AFBC77E53 /* Round3BenchmarkTests.swift */; };
 		E3F1E62A050644382ACA62A2 /* VaultSchemaPanel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3DFF55C39E6E2DA8FAA92C8C /* VaultSchemaPanel.swift */; };
+		E528F50A940B13D2471350D8 /* BrokerRoutes.swift in Sources */ = {isa = PBXBuildFile; fileRef = D67AF17DF26775C2DDED50E2 /* BrokerRoutes.swift */; };
 		E530B13712481B616390D169 /* KeyApprovalSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = CAE5A4A3721AD4F9A18CDD9A /* KeyApprovalSheet.swift */; };
 		E550CBF5396F86B284B97B94 /* MetadataWarningTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 758E847084D4401033C747AC /* MetadataWarningTests.swift */; };
 		E5941D88B010C15D47B3E4EC /* CloudflareTestSupport.swift in Sources */ = {isa = PBXBuildFile; fileRef = A574932C149C6A42AFC92B25 /* CloudflareTestSupport.swift */; };
@@ -636,6 +641,7 @@
 		505E0AF32CFE87DDD4E070A4 /* PlatformLogo.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PlatformLogo.swift; sourceTree = "<group>"; };
 		5341C27392F778A739AC74DA /* lpm-json-edit-input.json */ = {isa = PBXFileReference; lastKnownFileType = text.json; path = "lpm-json-edit-input.json"; sourceTree = "<group>"; };
 		537598A780D1FDFFB63DC4BF /* Round2BenchmarkTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Round2BenchmarkTests.swift; sourceTree = "<group>"; };
+		53DA05B8426678B3C9401D5F /* BrokerScope.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BrokerScope.swift; sourceTree = "<group>"; };
 		5471F56B8470AA2D08698F06 /* PlatformAuthorizationClient.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PlatformAuthorizationClient.swift; sourceTree = "<group>"; };
 		547D88A2D08665F045A7D27C /* EnvProjectImportService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EnvProjectImportService.swift; sourceTree = "<group>"; };
 		54B2B378136A9AF7AF30122D /* PublishPlanTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PublishPlanTests.swift; sourceTree = "<group>"; };
@@ -648,6 +654,7 @@
 		5681E4911FC5CC9A372890E6 /* WorkspaceHeaderAccessibilityTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WorkspaceHeaderAccessibilityTests.swift; sourceTree = "<group>"; };
 		56EDAD1416DB8AA9695355DA /* VaultQuitSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VaultQuitSheet.swift; sourceTree = "<group>"; };
 		57CB848FFEC1CAA584202946 /* PlatformAuthorizationEnvelope.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PlatformAuthorizationEnvelope.swift; sourceTree = "<group>"; };
+		5868AB0C69D683C8F82A9588 /* BrokerScopeReviewSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BrokerScopeReviewSheet.swift; sourceTree = "<group>"; };
 		58E4E4C897F8E4401D882AF6 /* SecureFileWriter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SecureFileWriter.swift; sourceTree = "<group>"; };
 		590AE059B00FEF459BB3496E /* QuitProtectionInteractionTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = QuitProtectionInteractionTests.swift; sourceTree = "<group>"; };
 		59A75EE1C2E8546FBE96B735 /* OverridesEngine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OverridesEngine.swift; sourceTree = "<group>"; };
@@ -735,6 +742,7 @@
 		83825F3745E80FDAF2139DF1 /* ProjectEnvSchemaClientPrefixes.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProjectEnvSchemaClientPrefixes.swift; sourceTree = "<group>"; };
 		84728C111810FE8A95A0E782 /* VaultSmartViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VaultSmartViews.swift; sourceTree = "<group>"; };
 		847843AEB9D50A3152274422 /* BackupExportTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BackupExportTests.swift; sourceTree = "<group>"; };
+		8485B2D495051C596672C64D /* VaultBrokerRouteView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VaultBrokerRouteView.swift; sourceTree = "<group>"; };
 		86A2CFC76C772E1EEFD41581 /* ProjectEnvSchemaFile.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProjectEnvSchemaFile.swift; sourceTree = "<group>"; };
 		86F43E0E40227FB457075755 /* ProjectSettingsTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProjectSettingsTests.swift; sourceTree = "<group>"; };
 		8781D80F04E7286497DDF325 /* NewVaultSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NewVaultSheet.swift; sourceTree = "<group>"; };
@@ -854,6 +862,7 @@
 		D4672E76D5FD3407AA244004 /* VaultHistoryText.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VaultHistoryText.swift; sourceTree = "<group>"; };
 		D487550C0437B4F55F50D03C /* VaultSchemaReviewSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VaultSchemaReviewSheet.swift; sourceTree = "<group>"; };
 		D5DF41B6F41349F6482E5225 /* VaultWindowSupport.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VaultWindowSupport.swift; sourceTree = "<group>"; };
+		D67AF17DF26775C2DDED50E2 /* BrokerRoutes.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BrokerRoutes.swift; sourceTree = "<group>"; };
 		D87985A7AD99B39946A848C4 /* VaultValueField.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VaultValueField.swift; sourceTree = "<group>"; };
 		D91F5FE5131039D7E549BDAF /* AuthCredentialBackend.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AuthCredentialBackend.swift; sourceTree = "<group>"; };
 		D9B4B1E110BB6BF664F8C0A7 /* PlatformTestSupport.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PlatformTestSupport.swift; sourceTree = "<group>"; };
@@ -869,6 +878,7 @@
 		DEC30A83182949D7DF4C548F /* RawTextStoreTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RawTextStoreTests.swift; sourceTree = "<group>"; };
 		DF425741AB4318D4F884CC2C /* EnvImportSheetTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EnvImportSheetTests.swift; sourceTree = "<group>"; };
 		DF5DAF608B7E928B4E9DA472 /* BackupKeyStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BackupKeyStore.swift; sourceTree = "<group>"; };
+		E0C07F3850F88D0D53882F28 /* VaultAccessCell.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VaultAccessCell.swift; sourceTree = "<group>"; };
 		E193FA88E1F59BB173A56569 /* LoopbackHTTP.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LoopbackHTTP.swift; sourceTree = "<group>"; };
 		E22643ECC7E5386112087259 /* RustSchemaEngine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RustSchemaEngine.swift; sourceTree = "<group>"; };
 		E2C68A33AA017623D0261817 /* VaultRawTextDraft.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VaultRawTextDraft.swift; sourceTree = "<group>"; };
@@ -995,6 +1005,7 @@
 				2A3CC0FD53508A708BD3D025 /* BackupExportSheet.swift */,
 				F0E999B9CC4924B87D495831 /* BackupRestoreSheet.swift */,
 				0DB5B67E6278A4FBAD80BBF5 /* BrokerConversionSheet.swift */,
+				5868AB0C69D683C8F82A9588 /* BrokerScopeReviewSheet.swift */,
 				2C8C7039C4F82A75ABAFDBB9 /* CloudVaultsSheet.swift */,
 				3D68AD6FA56F164F0BD68DAC /* ConnectCLISheet.swift */,
 				275BE1DCB4AC27367E4E71F9 /* ConnectCoolifySheet.swift */,
@@ -1014,7 +1025,9 @@
 				9441FBED8241DB5E18E4374A /* SyncConfirmationSheet.swift */,
 				BBD70938244F76B32C45866E /* ValueSearchParts.swift */,
 				BA2E2764E046CF17D089E269 /* ValueSearchSheet.swift */,
+				E0C07F3850F88D0D53882F28 /* VaultAccessCell.swift */,
 				2E315EA9B1D3C2727C30FB05 /* VaultBackupSettingsSection.swift */,
+				8485B2D495051C596672C64D /* VaultBrokerRouteView.swift */,
 				3DC9A097042E1E1F922653FF /* VaultCompanionBanner.swift */,
 				6EEE2F76EF77C5CDB0671F4D /* VaultConfigFileMenu.swift */,
 				0ED1EBE65DAC64E3E442E1A8 /* VaultConfirmDialog.swift */,
@@ -1156,6 +1169,8 @@
 				65D23AD07EDA3BCB4F2D8614 /* BrokerConversionEngine.swift */,
 				6C146C0DCAE02D329B714D0D /* BrokeredEngine.swift */,
 				2FA441A6C3DE6070DBE48669 /* BrokerRequests.swift */,
+				D67AF17DF26775C2DDED50E2 /* BrokerRoutes.swift */,
+				53DA05B8426678B3C9401D5F /* BrokerScope.swift */,
 				18050FB7AFFA7D22977E03A8 /* BrokerSuggestions.swift */,
 				A8A22CDD63D217B6CA6CA01B /* BrokerTaskCatalog.swift */,
 				18B46BFC626BB38E8EA48E68 /* CLIFiles.swift */,
@@ -1847,6 +1862,9 @@
 				E0E47E6D0EE2BC1EEDF50606 /* BrokerConversionSheet.swift in Sources */,
 				F8FDC907B8966D76E9D2425A /* BrokerKeychainBackend.swift in Sources */,
 				5029527C7B219853E22AD241 /* BrokerRequests.swift in Sources */,
+				E528F50A940B13D2471350D8 /* BrokerRoutes.swift in Sources */,
+				75DEFDFEB19E6348C88335CB /* BrokerScope.swift in Sources */,
+				0A99FCA0E3E49680C2365B48 /* BrokerScopeReviewSheet.swift in Sources */,
 				AF0B28E12387B81F3539FEE4 /* BrokerSuggestions.swift in Sources */,
 				DFB7C0C14E42FD51FEDEF085 /* BrokerTaskCatalog.swift in Sources */,
 				C9A42675BCCF179D3B719E93 /* BrokeredEngine.swift in Sources */,
@@ -1975,10 +1993,12 @@
 				F4F0E1CEEAB67D6393260AB9 /* ValueSearchModel.swift in Sources */,
 				6464AE31A9D6A911024E3FBE /* ValueSearchParts.swift in Sources */,
 				C39D903CFA100BC2A99D4699 /* ValueSearchSheet.swift in Sources */,
+				1F74679B9B581DB652147747 /* VaultAccessCell.swift in Sources */,
 				04C520D3876DE81AFCE34669 /* VaultAppearance.swift in Sources */,
 				50EDC5912703A874B60DA28E /* VaultBackup.swift in Sources */,
 				5DD9BE4B55AAD2B6211CDB20 /* VaultBackupReminder.swift in Sources */,
 				B71C27BF7C3D7E50FF8503F0 /* VaultBackupSettingsSection.swift in Sources */,
+				6331250A14F4A82C11B35FE1 /* VaultBrokerRouteView.swift in Sources */,
 				979C304D2034F831393D1530 /* VaultCaptureProtection.swift in Sources */,
 				B60336B2B462BAABF5722A5F /* VaultCompanionBanner.swift in Sources */,
 				9889B4FDC7392680C76BE40E /* VaultConfigFileMenu.swift in Sources */,

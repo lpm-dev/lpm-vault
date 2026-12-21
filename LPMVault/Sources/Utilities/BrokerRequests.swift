@@ -138,10 +138,7 @@ struct ResolvedBrokerRequest: Equatable, Sendable, Identifiable {
 	let missingInputs: [String]
 	let reason: String?
 	let diagnostic: String?
-	let compactSummary: String
 	let scopeFingerprint: String
-	let approvedSummary: String?
-	let proposedSummary: String?
 }
 
 enum BrokerRequests {
@@ -439,10 +436,7 @@ enum BrokerRequests {
 				missingInputs: [],
 				reason: nil,
 				diagnostic: diagnostic,
-				compactSummary: "Invalid broker request in lpm.json.",
-				scopeFingerprint: "invalid:\(diagnostic)",
-				approvedSummary: nil,
-				proposedSummary: nil
+				scopeFingerprint: "invalid:\(diagnostic)"
 			)
 		case .parsed(let envMap, let canonicalEnvs, let byEnv):
 			let canonicalEnv = resolveCanonicalEnvironment(
@@ -462,10 +456,7 @@ enum BrokerRequests {
 					missingInputs: [],
 					reason: nil,
 					diagnostic: diagnostic,
-					compactSummary: "Invalid broker request in lpm.json.",
-					scopeFingerprint: "invalid:\(diagnostic)",
-					approvedSummary: nil,
-					proposedSummary: nil
+					scopeFingerprint: "invalid:\(diagnostic)"
 				)
 			}
 			guard let entry = envEntries[key] else { return nil }
@@ -511,78 +502,6 @@ enum BrokerRequests {
 		}
 	}
 
-	static func compactApprovedSummary(for binding: ProjectBindingsRecord.BindingRecord) -> String {
-		let envLabel = BrokerTaskCatalog.reviewEnvironmentLabel(for: binding.environment)
-		switch binding.spec {
-		case .postgresql(let pg):
-			return "Through LPM · \(envLabel) · PostgreSQL · \(pg.database) on \(pg.host):\(pg.port) (role: \(pg.user))."
-		case .http(let http):
-			if canonicalPresetId(http.presetId) == "cloudflare",
-				case .allowList(let rules) = http.pathPolicy,
-				rules.count == 1,
-				rules[0].exact,
-				rules[0].methods.map({ $0.uppercased() }) == ["GET"],
-				let zoneId = BrokerTaskCatalog.extractCloudflareZoneId(fromPath: rules[0].pathPrefix)
-			{
-				return "Through LPM · \(envLabel) · Read DNS records for zone \(zoneId)."
-			}
-			let hostText = http.hosts.joined(separator: ", ")
-			switch http.pathPolicy {
-			case .allowList(let rules) where rules.count == 1:
-				let r = rules[0]
-				let methodText = r.methods.isEmpty ? "Any method" : r.methods.sorted().joined(separator: ", ")
-				let exactSuffix = r.exact ? "" : "/*"
-				return "Through LPM · \(envLabel) · \(methodText) \(r.pathPrefix)\(exactSuffix) on \(hostText)."
-			case .allowList(let rules) where rules.count > 1:
-				return "Through LPM · \(envLabel) · \(rules.count) allowed path rules on \(hostText)."
-			case .allowList:
-				return "Through LPM · \(envLabel) · Scoped access on \(hostText)."
-			case .denyList(let denied) where !denied.isEmpty:
-				return "Through LPM · \(envLabel) · All API calls allowed by this key · \(hostText) (denying \(denied.map(\.pathPrefix).joined(separator: ", ")))."
-			case .denyList:
-				return "Through LPM · \(envLabel) · All API calls allowed by this key · \(hostText)."
-			}
-		}
-	}
-
-	static func compactProposalSummary(
-		_ proposal: BrokerRequestProposal,
-		environment: String
-	) -> String {
-		let envLabel = BrokerTaskCatalog.reviewEnvironmentLabel(for: environment)
-		switch proposal {
-		case .postgresql(let pg):
-			if pg.readOnlyRoleExpected {
-				return "Through LPM · \(envLabel) · Connect with a read-only role."
-			}
-			return "Through LPM · \(envLabel) · Connect to PostgreSQL."
-		case .http(let http):
-			if http.presetId == "cloudflare" && http.actionId == BrokerTaskCatalog.cloudflareReadDnsActionId {
-				if let zoneId = http.cloudflareZoneId {
-					return "Through LPM · \(envLabel) · Read DNS records for zone \(zoneId)."
-				}
-				return "Through LPM · \(envLabel) · Read DNS records for this zone."
-			}
-			let hostText = http.hosts.joined(separator: ", ")
-			if let restrict = http.restrictTo {
-				let methodText = restrict.methods.isEmpty ? "Any method" : restrict.methods.sorted().joined(separator: ", ")
-				let exactSuffix = restrict.exact ? "" : "/*"
-				return "Through LPM · \(envLabel) · \(methodText) \(restrict.path)\(exactSuffix) on \(hostText)."
-			}
-			switch http.pathPolicy {
-			case .allowList(let rules) where rules.count == 1:
-				let r = rules[0]
-				let methodText = r.methods.isEmpty ? "Any method" : r.methods.sorted().joined(separator: ", ")
-				let exactSuffix = r.exact ? "" : "/*"
-				return "Through LPM · \(envLabel) · \(methodText) \(r.pathPrefix)\(exactSuffix) on \(hostText)."
-			case .denyList(let denied) where !denied.isEmpty:
-				return "Through LPM · \(envLabel) · All API calls allowed by this key · \(hostText)."
-			default:
-				return "Through LPM · \(envLabel) · All API calls allowed by this key · \(hostText)."
-			}
-		}
-	}
-
 	// MARK: - Internal parsing and evaluation
 
 	private static func evaluateEntry(
@@ -608,10 +527,7 @@ enum BrokerRequests {
 				missingInputs: [],
 				reason: nil,
 				diagnostic: diagnostic,
-				compactSummary: "Invalid broker request in lpm.json.",
-				scopeFingerprint: "invalid:\(diagnostic)",
-				approvedSummary: activeBinding.map(compactApprovedSummary(for:)),
-				proposedSummary: nil
+				scopeFingerprint: "invalid:\(diagnostic)"
 			)
 
 		case .customHttp(let hosts, let placement, let restrictTo, let reason):
@@ -676,14 +592,10 @@ enum BrokerRequests {
 					missingInputs: [],
 					reason: reason,
 					diagnostic: diag,
-					compactSummary: "Invalid broker request in lpm.json.",
-					scopeFingerprint: "invalid:\(diag)",
-					approvedSummary: activeBinding.map(compactApprovedSummary(for:)),
-					proposedSummary: nil
+					scopeFingerprint: "invalid:\(diag)"
 				)
 			}
 
-			let envLabel = BrokerTaskCatalog.reviewEnvironmentLabel(for: canonicalEnv)
 			if preset.requiresTenantHost && tenantHost == nil {
 				let diag = "Provide the exact project hostname for \(preset.displayName) before saving."
 				return ResolvedBrokerRequest(
@@ -696,10 +608,7 @@ enum BrokerRequests {
 					missingInputs: ["host"],
 					reason: reason,
 					diagnostic: diag,
-					compactSummary: "Through LPM · \(envLabel) · \(preset.displayName) needs your project hostname.",
-					scopeFingerprint: "missing:host:\(preset.id):\(actionId)",
-					approvedSummary: activeBinding.map(compactApprovedSummary(for:)),
-					proposedSummary: nil
+					scopeFingerprint: "missing:host:\(preset.id):\(actionId)"
 				)
 			}
 			let hosts = tenantHost.map { [$0] } ?? preset.defaultHosts
@@ -733,10 +642,7 @@ enum BrokerRequests {
 						missingInputs: ["CLOUDFLARE_ZONE_ID"],
 						reason: reason,
 						diagnostic: "Enter a public 32-character Cloudflare Zone ID to review scope.",
-						compactSummary: "Through LPM · \(envLabel) · Read DNS records (Zone ID required).",
-						scopeFingerprint: "missing:CLOUDFLARE_ZONE_ID:\(preset.id):\(actionId)",
-						approvedSummary: activeBinding.map(compactApprovedSummary(for:)),
-						proposedSummary: nil
+						scopeFingerprint: "missing:CLOUDFLARE_ZONE_ID:\(preset.id):\(actionId)"
 					)
 				}
 				let pathPolicy = ProjectBindingsRecord.HttpPathPolicy.allowList(allowed: [
@@ -814,8 +720,6 @@ enum BrokerRequests {
 		reason: String?,
 		activeBinding: ProjectBindingsRecord.BindingRecord?
 	) -> ResolvedBrokerRequest {
-		let proposedSummary = compactProposalSummary(proposal, environment: canonicalEnv)
-		let approvedSummary = activeBinding.map(compactApprovedSummary(for:))
 		let status: BrokerRequestEvaluationStatus
 		if let activeBinding {
 			status = matchesApprovedBinding(activeBinding, proposal: proposal) ? .active : .pendingScopeChange
@@ -832,10 +736,7 @@ enum BrokerRequests {
 			missingInputs: [],
 			reason: reason,
 			diagnostic: nil,
-			compactSummary: proposedSummary,
-			scopeFingerprint: fingerprint(for: proposal, environment: canonicalEnv),
-			approvedSummary: approvedSummary,
-			proposedSummary: proposedSummary
+			scopeFingerprint: fingerprint(for: proposal, environment: canonicalEnv)
 		)
 	}
 
