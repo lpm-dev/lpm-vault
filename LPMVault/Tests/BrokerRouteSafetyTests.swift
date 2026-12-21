@@ -224,6 +224,30 @@ extension SheetInteractionTests {
 			#expect(try await !host.text().contains("cf_route_secret_v1"))
 		}
 
+		@Test("a revealed credential is masked again with the project's other values, when their time is up")
+		func revealMaskedWithOtherValues() async throws {
+			let timer = ManualTimer(clock: LockedTime(0))
+			let made = try await BrokerRouteFixture.make(timer: timer)
+			defer { made.cleanUp() }
+			let host = SheetTestHost(inspector(made, environment: "live", key: "CLOUDFLARE_API_TOKEN"), size: NSSize(width: 300, height: 900))
+			defer { host.window.close() }
+			#expect(try await host.waitForText("Token stored"))
+			try await host.click("Reveal")
+			#expect(try await host.waitForText("cf_route_secret_v1"))
+			// A protected project's shown values are masked again 30 seconds after they're shown.
+			#expect(try await waitUntil { await timer.requests.contains(.seconds(30)) })
+
+			timer.clock.value += 29
+			await timer.advance()
+			try await quietPeriod()
+			#expect(try await host.text().contains("cf_route_secret_v1"), "The credential stays shown while the project's values do")
+
+			timer.clock.value += 1
+			await timer.advance()
+			#expect(try await host.waitForTextToDisappear("cf_route_secret_v1"))
+			await timer.finish()
+		}
+
 		@Test("hiding values while a reveal is still reading keeps the credential hidden")
 		func hideDuringPendingReveal() async throws {
 			let made = try await BrokerRouteFixture.make()

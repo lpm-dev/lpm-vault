@@ -41,7 +41,6 @@ struct VaultBrokerRouteSection: View {
 	@State private var revealRequest = 0
 	@State private var isRevealing = false
 	@State private var revealError: String?
-	@State private var hideRevealed: Task<Void, Never>?
 	@State private var isReplacing = false
 	@State private var replacementDraft = ""
 	@State private var isSavingReplacement = false
@@ -788,12 +787,6 @@ struct VaultBrokerRouteSection: View {
 				switch result {
 				case .success(let secret):
 					revealedSecret = secret.withUnsafeBytes { String(decoding: $0, as: UTF8.self) }
-					hideRevealed?.cancel()
-					hideRevealed = Task {
-						try? await Task.sleep(for: .seconds(30))
-						guard !Task.isCancelled else { return }
-						hideSecret()
-					}
 				case .failure(let error):
 					revealError = error.localizedDescription
 				}
@@ -803,8 +796,6 @@ struct VaultBrokerRouteSection: View {
 
 	private func hideSecret() {
 		revealRequest &+= 1
-		hideRevealed?.cancel()
-		hideRevealed = nil
 		revealedSecret = nil
 	}
 

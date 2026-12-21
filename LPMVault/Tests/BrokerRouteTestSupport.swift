@@ -106,6 +106,7 @@ enum BrokerRouteFixture {
 	}
 
 	/// The store with the project loaded, protected, and its two bindings converted.
+	/// With `timer`, the store's timers run on it instead of the real clock.
 	@MainActor
 	static func make(
 		lpmJSON: String = lpmJSON,
@@ -113,7 +114,8 @@ enum BrokerRouteFixture {
 		extraValues: [String: [String: String]] = [:],
 		postgresDiscreteKeys: ProjectBindingsRecord.PgDiscreteKeys? = nil,
 		protects: Bool = true,
-		agent: SessionsAgentManager = SessionsAgentManager()
+		agent: SessionsAgentManager = SessionsAgentManager(),
+		timer: ManualTimer? = nil
 	) async throws -> Made {
 		let folder = FileManager.default.temporaryDirectory.appendingPathComponent("lpm-vault-route-\(UUID().uuidString)")
 		try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
@@ -140,6 +142,10 @@ enum BrokerRouteFixture {
 			biometricService: biometric,
 			apiService: MockAPIService(),
 			preferences: defaults,
+			autoLockSleep: { duration in
+				if let timer { try await timer.sleep(duration) } else { try await Task.sleep(for: duration) }
+			},
+			autoLockNow: { timer?.clock.value ?? ProcessInfo.processInfo.systemUptime },
 			settings: VaultSettings(defaults: defaults)
 		)
 		store.agentManageClient = agent
