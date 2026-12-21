@@ -35,6 +35,18 @@ struct BrokerRequestHttpProposal: Equatable, Sendable {
 
 	/// Builds a `ProjectBindingsRecord.BindingRecord` for saving this proposal
 	/// in `environment` for `key`.
+	/// How an HTTP binding reads where its value would: its stand-in's start and its hosts, two at
+	/// most before a count, with hidden characters taken out and at most 256 bytes long. Every binding,
+	/// new, edited or with a scope approved, reads this way.
+	static func hiddenForm(previewPrefix: String, hosts: [String]) -> String {
+		let sanitizedHosts = hosts.map { BrokerDisplaySanitizer.sanitize($0) }
+		let hostSummary = sanitizedHosts.count <= 2
+			? sanitizedHosts.joined(separator: ", ")
+			: "\(sanitizedHosts[0]) +\(sanitizedHosts.count - 1)"
+		let raw = "\(BrokerDisplaySanitizer.sanitize(previewPrefix))*** → \(hostSummary)"
+		return BrokerDisplaySanitizer.truncateUTF8(raw, maxBytes: 256)
+	}
+
 	func makeBindingRecord(
 		id: String = UUID().uuidString,
 		key: String,
@@ -43,9 +55,7 @@ struct BrokerRequestHttpProposal: Equatable, Sendable {
 		useMacTrustedCertificates: Bool = false,
 		customPlaceholderPrefix: String = "lpm_"
 	) -> ProjectBindingsRecord.BindingRecord {
-		let preset = presetId.flatMap { pid in
-			ApiKeyProviderCatalog.presets.first { $0.id == pid || $0.rustPresetId == pid }
-		}
+		let preset = ApiKeyProviderCatalog.preset(for: presetId)
 		let resolved: (placeholder: ProjectBindingsRecord.HttpPlaceholderKind, previewPrefix: String)
 		if let preset {
 			resolved = preset.resolvedPlaceholder(for: rawSecretForPlaceholder)
@@ -61,10 +71,7 @@ struct BrokerRequestHttpProposal: Equatable, Sendable {
 			upstreamTrust: useMacTrustedCertificates ? .systemTrustedCerts : .bundledRoots,
 			isAdminClass: isAdminClass
 		)
-		let hostSummary = hosts.count <= 2
-			? hosts.joined(separator: ", ")
-			: "\(hosts[0]) +\(hosts.count - 1)"
-		let hiddenForm = "\(resolved.previewPrefix)*** → \(hostSummary)"
+		let hiddenForm = Self.hiddenForm(previewPrefix: resolved.previewPrefix, hosts: hosts)
 		return ProjectBindingsRecord.BindingRecord(
 			id: id,
 			generation: 1,
@@ -139,6 +146,9 @@ struct ResolvedBrokerRequest: Equatable, Sendable, Identifiable {
 	let reason: String?
 	let diagnostic: String?
 	let scopeFingerprint: String
+	/// Whether the request is lpm.json's brokerRequests as a whole, or one environment of it, that
+	/// can't be read: it says nothing about any key, so only a key already going through LPM notes it.
+	var isDocumentLevel = false
 }
 
 enum BrokerRequests {
@@ -299,8 +309,19 @@ enum BrokerRequests {
 		readFolder(folder, bypassCache: true)
 	}
 
+	#if DEBUG
+	nonisolated(unsafe) private static var readCounts: [String: Int] = [:]
+
+	/// How many times `folder`'s lpm.json was looked up on disk, for tests that check a fast path reads less.
+	/// Counted per folder, so tests running at the same time don't count each other's lookups.
+	static func folderReads(of folder: String) -> Int { cacheLock.withLock { readCounts[folder, default: 0] } }
+	#endif
+
 	private static func readFolder(_ folder: String, bypassCache: Bool) -> ParsedDocument {
 		guard !folder.isEmpty else { return .absent }
+		#if DEBUG
+		cacheLock.withLock { readCounts[folder, default: 0] += 1 }
+		#endif
 		let path = (folder as NSString).appendingPathComponent("lpm.json")
 		let fd = Darwin.open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
 		guard fd >= 0 else { return .absent }
@@ -436,7 +457,8 @@ enum BrokerRequests {
 				missingInputs: [],
 				reason: nil,
 				diagnostic: diagnostic,
-				scopeFingerprint: "invalid:\(diagnostic)"
+				scopeFingerprint: "invalid:\(diagnostic)",
+				isDocumentLevel: true
 			)
 		case .parsed(let envMap, let canonicalEnvs, let byEnv):
 			let canonicalEnv = resolveCanonicalEnvironment(
@@ -456,7 +478,8 @@ enum BrokerRequests {
 					missingInputs: [],
 					reason: nil,
 					diagnostic: diagnostic,
-					scopeFingerprint: "invalid:\(diagnostic)"
+					scopeFingerprint: "invalid:\(diagnostic)",
+					isDocumentLevel: true
 				)
 			}
 			guard let entry = envEntries[key] else { return nil }
@@ -580,7 +603,7 @@ enum BrokerRequests {
 				)
 			}
 
-			guard let preset = ApiKeyProviderCatalog.presets.first(where: { $0.id == presetId || $0.rustPresetId == presetId }) else {
+			guard let preset = ApiKeyProviderCatalog.preset(for: presetId) else {
 				let diag = "brokerRequests.\(canonicalEnv).\(key): unsupported preset \"\(presetId)\""
 				return ResolvedBrokerRequest(
 					canonicalEnvironment: canonicalEnv,
@@ -1225,7 +1248,7 @@ enum BrokerRequests {
 	private static func canonicalPresetId(_ raw: String?) -> String? {
 		guard let raw else { return nil }
 		if raw == BrokerTaskCatalog.postgresqlProviderId { return raw }
-		if let preset = ApiKeyProviderCatalog.presets.first(where: { $0.id == raw || $0.rustPresetId == raw }) {
+		if let preset = ApiKeyProviderCatalog.preset(for: raw) {
 			return preset.id
 		}
 		return raw
@@ -1286,23 +1309,29 @@ enum BrokerRequests {
 		guard let number = raw as? NSNumber else { return nil }
 		if CFGetTypeID(number) == CFBooleanGetTypeID() { return nil }
 		let d = number.doubleValue
-		guard d.isFinite, floor(d) == d, d >= 0, d <= Double(Int.max) else { return nil }
-		return Int(d)
+		// Double(Int.max) rounds up past Int's range, so only an exact conversion is safe.
+		guard d.isFinite, d >= 0, let exact = Int(exactly: d) else { return nil }
+		return exact
 	}
 
 	private static func normalizedPlacementStrings(_ placements: [ProjectBindingsRecord.HttpPlacement]) -> [String] {
-		placements.map { p in
-			switch p {
-			case .authorizationBearer: "Authorization: Bearer"
-			case .rawAuthorization: "Authorization"
-			case .authorizationScheme(let scheme): "Authorization: \(scheme)"
-			case .header(let name): "Header: \(name.lowercased())"
-			case .basicUsername: "HTTP Basic (username)"
-			case .basicPassword: "HTTP Basic (password)"
-			case .queryParam(let name, _): "Query: \(name)"
-			case .websocketJsonField(let prefix, _, _): "WebSocket JSON (\(prefix))"
-			}
-		}.sorted()
+		placements.map(placementKey).sorted()
+	}
+
+	/// A placement with every field that limits where the credential goes, so
+	/// two placements compare equal only when they put it in the same places.
+	static func placementKey(_ placement: ProjectBindingsRecord.HttpPlacement) -> String {
+		switch placement {
+		case .authorizationBearer: "bearer"
+		case .rawAuthorization: "authorization"
+		case .authorizationScheme(let scheme): "scheme:\(scheme.lowercased())"
+		case .header(let name): "header:\(name.lowercased())"
+		case .basicUsername: "basic-username"
+		case .basicPassword(let username): "basic-password:\(username.map { "user=\($0)" } ?? "any-user")"
+		case .queryParam(let name, let pathPrefix): "query:\(name)|\(pathPrefix.map { "under=\($0)" } ?? "any-path")"
+		case .websocketJsonField(let pathPrefix, let events, let fieldPath):
+			"websocket:\(pathPrefix)|events=\(events.sorted().joined(separator: ","))|field=\(fieldPath.joined(separator: "."))"
+		}
 	}
 
 	private static func normalizedPathPolicyKey(_ policy: ProjectBindingsRecord.HttpPathPolicy) -> String {
@@ -1318,7 +1347,7 @@ enum BrokerRequests {
 	}
 
 	private static func formatRule(_ rule: ProjectBindingsRecord.HttpPathRule) -> String {
-		let methods = rule.methods.map { $0.uppercased() }.sorted().joined(separator: ",")
+		let methods = Set(rule.methods.map { $0.uppercased() }).sorted().joined(separator: ",")
 		return "\(methods)|\(rule.pathPrefix)|\(rule.exact ? "exact" : "prefix")"
 	}
 

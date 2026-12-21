@@ -65,11 +65,12 @@ struct VaultInspectorView: View {
 	/// A key stays editable while any environment has it, a broker binding owns it,
 	/// `lpm.json` declares a rule or `brokerRequests` entry for it, or the draft adds it somewhere.
 	private func isEditable(_ key: String) -> Bool {
-		let hasBrokerRequest: Bool = {
+		// Asked last: lpm.json is the only answer that reads a file.
+		var hasBrokerRequest: Bool {
 			let doc = BrokerRequests.loadFromFolder(store.projectFolder(for: project))
 			guard case .parsed(_, _, let byEnv) = doc else { return false }
 			return byEnv.values.contains { $0[key] != nil }
-		}()
+		}
 		return project.environments.values.contains { $0[key] != nil }
 			|| store.brokerBindings(for: project.id).contains { binding in
 				binding.key == key || {
@@ -79,9 +80,9 @@ struct VaultInspectorView: View {
 					return false
 				}()
 			}
-			|| hasBrokerRequest
 			|| (try? store.keyDescriptions[project.id]?.rules.get().keys.contains(key)) == true
 			|| store.keyDrafts.draft(VaultKeyDraft.ID(projectID: project.id, key: key)).map { !$0.isOrphaned } == true
+			|| hasBrokerRequest
 	}
 
 	private var emptySelection: some View {
@@ -215,6 +216,7 @@ private struct VaultKeyEditor: View {
 		let checks = valueChecks(edits, newKey: newKey, input: checkInput)
 		let gateInput = writeGateInput(draft, descriptions: descriptions)
 		let suggestionFolder = store.projectFolder(for: project)
+		let requests = brokerRequests()
 		let suggestionRulePublic: Bool? = {
 			guard case .loaded(let savedOverview, _)? = descriptions?.schema else { return nil }
 			return (currentPreview?.rules ?? savedOverview).rule(for: newKey)?.isPublic
@@ -222,16 +224,16 @@ private struct VaultKeyEditor: View {
 		VStack(spacing: 0) {
 			ScrollView {
 				VStack(alignment: .leading, spacing: 0) {
-					header(draft, issue: issue, saved: saved, configuredCount: configuredCount, cards: cards)
+					header(draft, issue: issue, saved: saved, configuredCount: configuredCount, cards: cards, requests: requests)
 					nameSection(draft, issue: issue, saved: saved, descriptions: descriptions)
 					VaultHairline()
-					valuesSection(draft, cards: cards, checks: checks)
+					valuesSection(draft, cards: cards, checks: checks, requests: requests)
 					VaultHairline()
-					if showsStoredOnThisMac(draft) {
-						storedOnThisMacSection(checks)
+					if showsStoredOnThisMac(draft, requests: requests) {
+						storedOnThisMacSection(checks, requests: requests)
 						VaultHairline()
 					}
-					suggestedConversionSection()
+					suggestedConversionSection(requests: requests)
 					rulesSection(checks)
 					descriptionSection(draft, descriptions: descriptions)
 					VaultHairline()
@@ -395,7 +397,8 @@ private struct VaultKeyEditor: View {
 	/// Every inspector's header: what it shows and what acts on all of it on
 	/// the first line, with closing last; the name, renamed in place with the
 	/// pencil beside it; then where its values are kept.
-	private func header(_ draft: VaultKeyDraft?, issue: VaultKeyEditError?, saved: [String], configuredCount: Int, cards: [String]) -> some View {
+	private func header(_ draft: VaultKeyDraft?, issue: VaultKeyEditError?, saved: [String], configuredCount: Int, cards: [String],
+		requests: [String: ResolvedBrokerRequest]) -> some View {
 		VStack(alignment: .leading, spacing: 0) {
 			HStack(spacing: 4) {
 				Text("KEY").vaultSectionLabel()
@@ -412,12 +415,15 @@ private struct VaultKeyEditor: View {
 				.frame(maxWidth: .infinity, alignment: .leading)
 				.padding(.top, 4)
 			let activeEnv = singleEnvironment ?? store.selectedEnvironment
-			let preparedHere = isPrepared(in: activeEnv)
+			// In All Keys the badge speaks for the key, not the environment last shown: prepared only while nothing stores it.
+			let preparedHere = singleEnvironment != nil
+				? isPrepared(in: activeEnv, requests: requests)
+				: configuredCount == 0 && environments.contains { isPrepared(in: $0, requests: requests) }
 			HStack(spacing: 5) {
 				Image(systemName: "lock.fill")
 					.font(.system(size: 9, weight: .semibold))
 					.accessibilityHidden(true)
-				Text(configuredCount == 0 && (singleEnvironment.map { _ in preparedHere } ?? environments.contains { isPrepared(in: $0) })
+				Text(configuredCount == 0 && preparedHere
 					? "Not stored yet · prepared in lpm.json"
 					: "Encrypted · \(configuredCount == 1 ? "in 1 env" : "in \(configuredCount) envs")")
 					.font(.system(size: 11.5))
@@ -587,8 +593,9 @@ private struct VaultKeyEditor: View {
 		.padding(.bottom, renamed || issue != nil ? 14 : 0)
 	}
 
-	private func valuesSection(_ draft: VaultKeyDraft?, cards: [String], checks: VaultValueCheckPresentation) -> some View {
-		let routes = routeEnvironments(draft)
+	private func valuesSection(_ draft: VaultKeyDraft?, cards: [String], checks: VaultValueCheckPresentation,
+		requests: [String: ResolvedBrokerRequest]) -> some View {
+		let routes = routeEnvironments(draft, requests: requests)
 		let addable = environments.filter { env in
 			project.value(for: key, in: env) == nil
 				&& draft?.values[env] == nil
@@ -618,8 +625,8 @@ private struct VaultKeyEditor: View {
 						if project.value(for: key, in: environment) != nil,
 							store.binding(for: key, in: environment, projectId: project.id) == nil
 						{
-							if resolvedBrokerRequest(for: environment) != nil {
-								route(in: environment)
+							if let request = requests[environment] {
+								route(in: environment, request: request)
 							} else if store.isProjectProtected(project.id),
 								store.protectionBadge(for: key, in: environment, projectId: project.id) == .hidden,
 								let brokerSheetOpener
@@ -637,8 +644,11 @@ private struct VaultKeyEditor: View {
 				}
 			}
 			ForEach(routes, id: \.self) { environment in
-				route(in: environment)
-					.padding(.top, environment == routes.first && cards.isEmpty ? 0 : 6)
+				// Two routes, as All Keys shows for a key in two environments, keep a line between them.
+				if environment != routes.first || !cards.isEmpty {
+					VaultHairline().padding(.vertical, 4)
+				}
+				route(in: environment, request: requests[environment])
 			}
 			addRows(addable, draft: draft, checks: checks)
 		}
@@ -648,40 +658,43 @@ private struct VaultKeyEditor: View {
 
 	/// The environments shown whose key goes, or is asked to go, through LPM
 	/// without an ordinary value: each draws its route in place of a value card.
-	private func routeEnvironments(_ draft: VaultKeyDraft?) -> [String] {
+	private func routeEnvironments(_ draft: VaultKeyDraft?, requests: [String: ResolvedBrokerRequest]) -> [String] {
 		(singleEnvironment.map { [$0] } ?? environments).filter { env in
 			project.value(for: key, in: env) == nil
 				&& draft?.values[env] == nil
-				&& (store.binding(for: key, in: env, projectId: project.id) != nil || resolvedBrokerRequest(for: env) != nil)
+				&& (store.binding(for: key, in: env, projectId: project.id) != nil || requests[env] != nil)
 		}
 	}
 
 	/// Whether lpm.json asks for the key in `environment` while nothing is stored there for it yet.
-	private func isPrepared(in environment: String) -> Bool {
+	private func isPrepared(in environment: String, requests: [String: ResolvedBrokerRequest]) -> Bool {
 		project.value(for: key, in: environment) == nil
 			&& store.binding(for: key, in: environment, projectId: project.id) == nil
-			&& resolvedBrokerRequest(for: environment).map { $0.status != .invalid } == true
+			&& requests[environment].map { $0.status != .invalid } == true
 	}
 
 	/// Where a route stands in for the value, "Stored on this Mac" would only
 	/// repeat it, so it shows only to say what the route doesn't.
-	private func showsStoredOnThisMac(_ draft: VaultKeyDraft?) -> Bool {
-		guard routeEnvironments(draft).contains(singleEnvironment ?? store.selectedEnvironment) else { return true }
+	private func showsStoredOnThisMac(_ draft: VaultKeyDraft?, requests: [String: ResolvedBrokerRequest]) -> Bool {
+		guard routeEnvironments(draft, requests: requests).contains(singleEnvironment ?? store.selectedEnvironment) else { return true }
 		let summary = storedOnThisMacSummary()
 		return summary.fallbackNote != nil || summary.overrideNote != nil
 	}
 
-	private func route(in environment: String) -> some View {
+	private func route(in environment: String, request: ResolvedBrokerRequest?) -> some View {
 		VaultBrokerRouteSection(
 			store: store,
 			project: project,
 			key: key,
 			environment: environment,
+			request: request,
 			environmentColor: environments.firstIndex(of: environment).map(VaultPalette.environment) ?? VaultPalette.textFaint,
 			onOpenBrokerSheet: brokerSheetOpener,
 			onAddValue: { add(environment) },
 			agentRegistration: agentRegistration
 		)
+		// A new binding for the key starts over: nothing revealed or typed for the old one carries over to it.
+		.id(store.binding(for: key, in: environment, projectId: project.id)?.id)
 	}
 
 	/// Opens the broker sheet for a target, through the workspace's sheet or, where there's only the
@@ -691,18 +704,26 @@ private struct VaultKeyEditor: View {
 		return onSendThroughLPM.map { send in { target in send(target.key, target.environment) } }
 	}
 
-	private func resolvedBrokerRequest(for environment: String) -> ResolvedBrokerRequest? {
+	/// lpm.json's request for the key in each environment, from one read of it a render. When
+	/// brokerRequests as a whole can't be read, that says nothing about this key, so it shows
+	/// only where the key already goes through LPM.
+	private func brokerRequests() -> [String: ResolvedBrokerRequest] {
 		let folder = store.projectFolder(for: project)
-		guard !folder.isEmpty else { return nil }
-		return BrokerRequests.resolve(
-			key: key,
-			inEnvironment: environment,
-			project: project,
-			folder: folder,
-			protection: store.protectionRecords[project.id],
-			brokeredBindings: store.brokerBindings(for: project.id),
-			schemaOverview: store.keyDescriptions[project.id]?.schema?.overview
-		)
+		guard !folder.isEmpty else { return [:] }
+		let document = BrokerRequests.loadFromFolder(folder)
+		if case .absent = document { return [:] }
+		let protection = store.protectionRecords[project.id]
+		let bindings = store.brokerBindings(for: project.id)
+		let schemaOverview = store.keyDescriptions[project.id]?.schema?.overview
+		var requests: [String: ResolvedBrokerRequest] = [:]
+		for environment in environments {
+			guard let request = BrokerRequests.evaluate(document: document, key: key, environment: environment, project: project,
+				protection: protection, brokeredBindings: bindings, schemaOverview: schemaOverview)
+			else { continue }
+			if request.isDocumentLevel, store.binding(for: key, in: environment, projectId: project.id) == nil { continue }
+			requests[environment] = request
+		}
+		return requests
 	}
 
 	private func sameValueMenu(_ draft: VaultKeyDraft?, cards: [String]) -> some View {
@@ -1098,7 +1119,7 @@ private struct VaultKeyEditor: View {
 
 	/// Effective-value breakdown for what is stored locally on this Mac.
 	@ViewBuilder
-	private func storedOnThisMacSection(_ checks: VaultValueCheckPresentation) -> some View {
+	private func storedOnThisMacSection(_ checks: VaultValueCheckPresentation, requests: [String: ResolvedBrokerRequest]) -> some View {
 		let summary = storedOnThisMacSummary()
 		let activeEnv = summary.environment
 		VStack(alignment: .leading, spacing: 8) {
@@ -1135,7 +1156,7 @@ private struct VaultKeyEditor: View {
 					.foregroundStyle(VaultPalette.textTertiary)
 				if summary.setupStatus == .missing,
 					project.environments[activeEnv] != nil,
-					resolvedBrokerRequest(for: activeEnv) == nil
+					requests[activeEnv] == nil
 				{
 					Button("Add value in \(activeEnv)") {
 						onAddElsewhere(key, activeEnv)
@@ -1161,10 +1182,10 @@ private struct VaultKeyEditor: View {
 	/// Displays a preset-ID-only Through LPM conversion suggestion clearly
 	/// distinct from an active Through LPM binding, without auto-applying.
 	@ViewBuilder
-	private func suggestedConversionSection() -> some View {
+	private func suggestedConversionSection(requests: [String: ResolvedBrokerRequest]) -> some View {
 		let activeEnv = singleEnvironment ?? store.selectedEnvironment
 		let hasActiveBinding = store.binding(for: checkedKey, in: activeEnv, projectId: project.id) != nil
-		let hasDeclarativeRequest = resolvedBrokerRequest(for: activeEnv) != nil
+		let hasDeclarativeRequest = requests[activeEnv] != nil
 		if !hasActiveBinding, !hasDeclarativeRequest, let suggestion = brokerSuggestion {
 			VStack(alignment: .leading, spacing: 6) {
 				HStack(spacing: 6) {

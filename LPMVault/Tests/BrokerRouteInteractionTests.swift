@@ -104,7 +104,7 @@ extension SheetInteractionTests {
 
 			#expect(try await host.waitForText("Save & allow"))
 			let text = try await host.text()
-			for expected in ["Not stored yet · prepared in lpm.json", "Prepared Through LPM", "Route, .env.dev, Not open yet",
+			for expected in ["Not stored yet · prepared in lpm.json", "Prepared · Through LPM", "Route, .env.dev, Not open yet",
 				"Get a stand-in in place of the key.", "Holds the real key and adds it to allowed requests.", "api.openai.com",
 				"All API calls this key can make", "Broad", "Dev only",
 				"Saving stores the key in Vault and opens this route. Nothing else can use the key."]
@@ -196,8 +196,8 @@ extension SheetInteractionTests {
 			func row(_ key: String) -> String? {
 				AccessibilityTree.elements(in: host.view).first { $0.label?.hasPrefix("\(key),") == true }?.label
 			}
-			#expect(row("CLOUDFLARE_API_TOKEN")?.contains("through lpm to api.cloudflare.com, change pending") == true)
-			#expect(row("DATABASE_URL")?.contains("through lpm to db-a.example:5432") == true)
+			#expect(row("CLOUDFLARE_API_TOKEN")?.contains("through LPM to api.cloudflare.com, change pending") == true)
+			#expect(row("DATABASE_URL")?.contains("through LPM to db-a.example:5432") == true)
 			#expect(row("CLOUDFLARE_ZONE_ID")?.contains("public") == true)
 			#expect(row("DB_POOL_MAX_CONNECTIONS")?.contains("hidden") == true)
 			let live = AccessibilityTree.elements(in: host.view).first { $0.label == ".env.live" && $0.value != nil }
@@ -207,7 +207,7 @@ extension SheetInteractionTests {
 
 			_ = try await host.clickSidebarEnvironment(".env.dev")
 			#expect(try await host.waitForText("1 needs a key"))
-			#expect(row("OPENAI_API_KEY")?.contains("through lpm to api.openai.com, not open yet") == true)
+			#expect(row("OPENAI_API_KEY")?.contains("through LPM to api.openai.com, not open yet") == true)
 			#expect(try await host.text().contains("Not set"))
 		}
 	}

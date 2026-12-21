@@ -559,6 +559,15 @@ final class SheetTestHost<V: View> {
 		field.delegate?.controlTextDidChange?(Notification(name: NSControl.textDidChangeNotification, object: field))
 	}
 
+	/// Replaces the text of the field being edited with `text`, as more
+	/// keystrokes do, without the focus moving, which `typeText` moves back.
+	func keepTyping(_ text: String) throws {
+		let editor = try #require(window.firstResponder as? NSTextView, "No field is being edited")
+		let field = try #require(editor.delegate as? NSTextField, "The editor isn't a field's")
+		editor.insertText(text, replacementRange: NSRange(location: 0, length: editor.string.utf16.count))
+		field.delegate?.controlTextDidChange?(Notification(name: NSControl.textDidChangeNotification, object: field))
+	}
+
 	/// Types `text` into the field showing `placeholder` one character at a
 	/// time, letting the view update after each, as a person typing does.
 	func typeCharacters(_ text: String, placeholder: String) async throws {

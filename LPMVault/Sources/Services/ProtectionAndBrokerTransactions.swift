@@ -812,6 +812,14 @@ extension SharedKeychainStore {
 			}
 
 			let original = existing.record.bindings[index]
+			// The caller edited the binding as it stood then; a newer one, changed since by the CLI or
+			// another window, would otherwise take back fields from the older copy.
+			guard original.generation == binding.generation else {
+				throw KeychainStoreError.brokered(
+					code: "brokered.binding_changed",
+					message: "This binding changed since it was opened. Look at it again before saving."
+				)
+			}
 			var replacement = original
 			replacement.label = binding.label
 			replacement.hiddenForm = binding.hiddenForm

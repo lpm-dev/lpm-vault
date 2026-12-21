@@ -1903,7 +1903,17 @@ struct VaultWorkspaceView: View {
 
 	private func contentView(_ project: VaultProject, snapshot: VaultWorkspaceSnapshot) -> some View {
 		let environments = store.orderedEnvironmentNames(for: project)
-		let routes = Dictionary(environments.map { ($0, store.brokerRoutes(in: $0, of: project)) }, uniquingKeysWith: { first, _ in first })
+		// A table shows one environment's routes; All Keys only needs, for each environment, the keys lpm.json asks for that it doesn't hold.
+		let routes: [String: VaultBrokerRoute] = if case .environment = mode {
+			store.brokerRoutes(in: store.selectedEnvironment, of: project)
+		} else {
+			[:]
+		}
+		let unstored: [String: Set<String>] = if case .matrix = mode {
+			store.unstoredBrokerKeys(in: environments, of: project)
+		} else {
+			[store.selectedEnvironment: Set(routes.filter { $0.value.isUnstored }.keys)]
+		}
 		return VaultContentView(
 			project: project,
 			snapshot: snapshot,
@@ -2027,8 +2037,8 @@ struct VaultWorkspaceView: View {
 				return map
 			}(),
 			revealedBrokerValuesByEnvironment: revealedBrokerValuesByEnvironment,
-			preparedBrokerKeysByEnvironment: routes.mapValues { Set($0.filter { $0.value.isUnstored }.keys) },
-			brokerRoutes: routes[store.selectedEnvironment] ?? [:],
+			preparedBrokerKeysByEnvironment: unstored,
+			brokerRoutes: routes,
 			showsAccessColumn: store.isProjectProtected(project.id),
 			onSendThroughLPM: store.isProjectProtected(project.id) ? { key, env in
 				brokerConversionTarget = BrokerConversionTarget(

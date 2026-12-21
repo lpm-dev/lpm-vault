@@ -214,7 +214,7 @@ enum BrokerSuggestions {
 				source: source
 			)
 		}
-		guard let preset = ApiKeyProviderCatalog.presets.first(where: { $0.id == presetId || $0.rustPresetId == presetId }) else {
+		guard let preset = ApiKeyProviderCatalog.preset(for: presetId) else {
 			return nil
 		}
 		let resolvedAction = actionId.map { BrokerTaskCatalog.action(id: $0, forProviderId: preset.id) }

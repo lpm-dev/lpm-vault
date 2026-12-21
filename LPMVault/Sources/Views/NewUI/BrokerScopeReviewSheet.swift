@@ -10,16 +10,21 @@ struct BrokerScopeReviewSheet: View {
 
 	@Environment(\.dismiss) private var dismiss
 
-	/// The zone the person confirms, prefilled with the proposal's.
-	@State private var zoneInput = ""
-	@State private var startedZone = false
+	/// Whether the zone typed is lpm.json's. It confirms, never replaces:
+	/// a different zone is set with Change scope….
+	@State private var zoneIsConfirmed = false
 	@State private var showsDetails = false
 	@State private var isApproving = false
 	@State private var isRemoving = false
 	@State private var confirmsRemoval = false
 	@State private var error: String?
-	/// Bumped to read lpm.json again after Approve found it changed.
-	@State private var refreshCount = 0
+	/// lpm.json's request as last read: when the sheet opens, when Vault comes back to the front
+	/// from wherever lpm.json was edited, when the binding changes, and when Approve finds it changed.
+	@State private var lookup: Lookup?
+
+	private struct Lookup {
+		let request: ResolvedBrokerRequest?
+	}
 
 	private static let labelWidth: CGFloat = 104
 
@@ -29,9 +34,8 @@ struct BrokerScopeReviewSheet: View {
 	}
 
 	var body: some View {
-		let _ = refreshCount
 		let binding = binding
-		let request = binding.flatMap { _ in resolvedRequest() }
+		let request = binding.flatMap { _ in lookup.map(\.request) ?? resolvedRequest() }
 		let review = binding.flatMap { binding in request.flatMap { Review(binding: binding, request: $0) } }
 		VStack(alignment: .leading, spacing: 0) {
 			header
@@ -39,7 +43,7 @@ struct BrokerScopeReviewSheet: View {
 			ScrollView {
 				VStack(alignment: .leading, spacing: 16) {
 					if let review {
-						content(review)
+						content(review, zoneSource: zoneSource(of: review))
 					} else {
 						Text(binding == nil
 							? "This binding no longer exists."
@@ -53,6 +57,7 @@ struct BrokerScopeReviewSheet: View {
 				.padding(20)
 				.frame(maxWidth: .infinity, alignment: .leading)
 			}
+			.vaultBottomFade()
 			VaultSheetFooter {
 				if binding != nil {
 					VaultBarButton(title: "Remove Binding…", destructive: true, disabled: isApproving || isRemoving) {
@@ -77,7 +82,9 @@ struct BrokerScopeReviewSheet: View {
 		}
 		.frame(width: 640, height: 640)
 		.background(VaultPalette.content)
-		.onAppear(perform: startZone)
+		.onAppear { if lookup == nil { lookUp() } }
+		.onChange(of: binding?.generation) { lookUp() }
+		.onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in lookUp() }
 		.vaultConfirmation(isPresented: $confirmsRemoval) {
 			VaultConfirmation(
 				symbol: "trash",
@@ -94,6 +101,7 @@ struct BrokerScopeReviewSheet: View {
 				Text("Approve scope change")
 					.font(.system(size: 16, weight: .semibold))
 					.foregroundStyle(VaultPalette.textPrimary)
+					.accessibilityAddTraits(.isHeader)
 				Text("\(target.key.escapingDirectionControls) · \(project.name.escapingDirectionControls) · \(VaultProject.displayName(for: target.environment))")
 					.font(.system(size: 12))
 					.foregroundStyle(VaultPalette.textTertiary)
@@ -109,8 +117,8 @@ struct BrokerScopeReviewSheet: View {
 	}
 
 	@ViewBuilder
-	private func content(_ review: Review) -> some View {
-		Text(review.change.explanation(key: target.key, zoneSource: zoneSource(of: review)))
+	private func content(_ review: Review, zoneSource: String?) -> some View {
+		Text(review.change.explanation(key: target.key, zoneSource: zoneSource))
 			.font(.system(size: 12.5))
 			.foregroundStyle(VaultPalette.textSecondary)
 			.fixedSize(horizontal: false, vertical: true)
@@ -125,7 +133,8 @@ struct BrokerScopeReviewSheet: View {
 			VaultInlineWarning(text: blocker)
 		}
 		if review.confirmsZone {
-			zoneConfirmation(review)
+			ZoneConfirmation(approvedZone: review.change.approved.zone, proposedZone: review.change.proposed.zone,
+				zoneSource: zoneSource, isConfirmed: $zoneIsConfirmed, onEdit: { if error != nil { error = nil } })
 		}
 		statusLine(review)
 		details(review)
@@ -179,19 +188,18 @@ struct BrokerScopeReviewSheet: View {
 	private func cell(_ lines: [ComparisonRow.Line], row: ComparisonRow, side: Side) -> some View {
 		VStack(alignment: .leading, spacing: 3) {
 			ForEach(Array(lines.enumerated()), id: \.offset) { _, line in
-				Text(line.text.escapingDirectionControls)
-					.font(line.isCode ? VaultTypography.tabular(11.5, row.changed && side == .proposed ? .medium : .regular)
-						: .system(size: 12, weight: row.changed && side == .proposed ? .medium : .regular))
-					.strikethrough(row.changed && side == .approved)
-					.foregroundStyle(!row.changed ? VaultPalette.textPrimary
-						: (side == .approved ? VaultPalette.textTertiary : VaultPalette.orangeTintText))
-					.textSelection(.enabled)
-					// A zone, host or path stays on one line, a little smaller if it must, and reads whole on hover and to VoiceOver.
-					.lineLimit(line.isCode ? 1 : nil)
-					.minimumScaleFactor(line.isCode ? 0.75 : 1)
-					.truncationMode(.middle)
-					.fixedSize(horizontal: false, vertical: !line.isCode)
-					.help(line.isCode ? line.text : "")
+				let emphasized = row.changed && side == .proposed
+				let color = !row.changed ? VaultPalette.textPrimary : (side == .approved ? VaultPalette.textTertiary : VaultPalette.orangeTintText)
+				if line.isCode {
+					VaultWholeText(text: line.text, size: 11.5, weight: emphasized ? .medium : .regular, color: color,
+						struckThrough: row.changed && side == .approved)
+				} else {
+					Text(line.text)
+						.font(.system(size: 12, weight: emphasized ? .medium : .regular))
+						.strikethrough(row.changed && side == .approved)
+						.foregroundStyle(color)
+						.fixedSize(horizontal: false, vertical: true)
+				}
 			}
 		}
 		.padding(.horizontal, 12)
@@ -203,6 +211,10 @@ struct BrokerScopeReviewSheet: View {
 		struct Line: Equatable {
 			let text: String
 			var isCode = false
+			/// What VoiceOver reads, when it's more than the screen shows, as a path's whole zone.
+			var spoken: String?
+
+			var spokenText: String { spoken ?? text }
 		}
 
 		let title: String
@@ -212,12 +224,13 @@ struct BrokerScopeReviewSheet: View {
 
 		var id: String { title }
 
+		/// The row as VoiceOver reads it: both sides whenever they read differently, changed or not.
 		var spokenLabel: String {
-			let approvedText = approved.map(\.text).joined(separator: ", ")
-			let proposedText = proposed.map(\.text).joined(separator: ", ")
-			return changed
-				? "\(title), changed: approved now \(approvedText); proposed \(proposedText)"
-				: "\(title): \(approvedText)"
+			let approvedText = approved.map(\.spokenText).joined(separator: ", ")
+			let proposedText = proposed.map(\.spokenText).joined(separator: ", ")
+			if changed { return "\(title), changed: approved now \(approvedText); proposed \(proposedText)" }
+			if approvedText != proposedText { return "\(title): approved now \(approvedText); proposed \(proposedText)" }
+			return "\(title): \(approvedText)"
 		}
 	}
 
@@ -261,53 +274,25 @@ struct BrokerScopeReviewSheet: View {
 		case .service:
 			return [.init(text: scope.service ?? (scope.kind == .postgresql ? "PostgreSQL" : "Custom HTTP service"))]
 		case .destination:
-			if scope.kind == .postgresql { return scope.server.map { [.init(text: $0, isCode: true)] } ?? [] }
-			return scope.hosts.map { .init(text: $0, isCode: true) }
+			return scope.destinations.map { .init(text: $0, isCode: true) }
 		case .zone:
 			return scope.zone.map { [.init(text: $0, isCode: true)] } ?? []
 		case .database:
-			return scope.database.map { [.init(text: $0, isCode: true)] } ?? []
+			return scope.database.map { [.init(text: $0.escapingInvisibleCharacters, isCode: true)] } ?? []
 		case .role:
-			return scope.role.map { [.init(text: $0, isCode: true)] } ?? []
+			return scope.role.map { [.init(text: $0.escapingInvisibleCharacters, isCode: true)] } ?? []
 		case .permissions:
-			return scope.permissionLines.enumerated().map { index, text in
-				.init(text: text, isCode: index == 1 && scope.access.isSinglePath)
+			let whole = scope.permissionLines(shortensZone: false)
+			return zip(scope.permissionLines(), whole).map { shown, spoken in
+				.init(text: shown.text, isCode: shown.isPath, spoken: spoken.text == shown.text ? nil : spoken.text)
 			}
 		}
 	}
 
 	// MARK: - Zone
 
-	private func zoneConfirmation(_ review: Review) -> some View {
-		let normalized = BrokerTaskCatalog.normalizedCloudflareZoneId(zoneInput)
-		return VStack(alignment: .leading, spacing: 6) {
-			Text("CONFIRM CLOUDFLARE ZONE").vaultSectionLabel()
-			TextField(vaultPrompt: "32-character Cloudflare Zone ID", text: Binding(
-				get: { zoneInput },
-				set: { zoneInput = $0; error = nil }
-			))
-			.textFieldStyle(.plain)
-			.font(VaultTypography.tabular(12))
-			.padding(.horizontal, 10)
-			.frame(height: 32)
-			.vaultInputBox(invalid: !zoneInput.isEmpty && normalized == nil)
-			.accessibilityIdentifier("broker-review-zone")
-			if !zoneInput.isEmpty, normalized == nil {
-				VaultInlineWarning(text: "Enter a valid 32-character hexadecimal Cloudflare Zone ID (0–9, a–f).")
-			} else if let source = zoneSource(of: review), normalized == review.change.proposed.zone {
-				Text("Prefilled from public CLOUDFLARE_ZONE_ID in \(VaultProject.displayName(for: source)).")
-					.font(.system(size: 11.5))
-					.foregroundStyle(VaultPalette.textTertiary)
-			} else if normalized == review.change.approved.zone {
-				Text("This is the zone already approved, so there’s nothing to change.")
-					.font(.system(size: 11.5))
-					.foregroundStyle(VaultPalette.textTertiary)
-			}
-		}
-	}
-
 	private func zoneConfirmed(_ review: Review) -> Bool {
-		!review.confirmsZone || BrokerTaskCatalog.normalizedCloudflareZoneId(zoneInput) == review.change.proposed.zone
+		!review.confirmsZone || zoneIsConfirmed
 	}
 
 	/// The environment whose public CLOUDFLARE_ZONE_ID gave the proposed zone, if it did.
@@ -325,32 +310,29 @@ struct BrokerScopeReviewSheet: View {
 		return source
 	}
 
-	private func startZone() {
-		guard !startedZone, let binding, let request = resolvedRequest(), let review = Review(binding: binding, request: request) else { return }
-		startedZone = true
-		zoneInput = review.change.proposed.zone ?? ""
-	}
-
 	// MARK: - Status and details
 
+	/// What stays as it is, which wraps rather than cut a stand-in short.
 	private func statusLine(_ review: Review) -> some View {
 		let sessions = store.activeSessionCount(projectId: project.id, environment: target.environment)
+		let sessionsText = sessions.map { $0 == 0 ? "No active sessions" : $0.counted("active session") }
+		var words = sessionsText.map { Text($0) }
+		if case .http = review.binding.spec {
+			let stays = Text("Stays the same: stored token, stand-in ")
+				+ Text(VaultBrokerRouteSection.standIn(of: review.binding).escapingInvisibleCharacters)
+					.font(VaultTypography.tabular(11.5))
+					.foregroundColor(VaultPalette.textSecondary)
+			words = words.map { $0 + Text(" · ") + stays } ?? stays
+		}
 		return HStack(alignment: .firstTextBaseline, spacing: 8) {
 			VaultKeyProtectionBadge(kind: .throughLPM)
-			if let sessions {
-				Text(sessions == 0 ? "No active sessions" : sessions.counted("active session"))
-			}
-			if case .http = review.binding.spec {
-				if sessions != nil { Text("·").accessibilityHidden(true) }
-				Text("Stays the same: stored token, stand-in")
-				Text(VaultBrokerRouteSection.standIn(of: review.binding).escapingDirectionControls)
-					.font(VaultTypography.tabular(11.5))
-					.foregroundStyle(VaultPalette.textSecondary)
+			if let words {
+				words
+					.fixedSize(horizontal: false, vertical: true)
 			}
 		}
 		.font(.system(size: 12))
 		.foregroundStyle(VaultPalette.textTertiary)
-		.lineLimit(1)
 		.accessibilityElement(children: .combine)
 	}
 
@@ -381,7 +363,9 @@ struct BrokerScopeReviewSheet: View {
 			if showsDetails {
 				VStack(alignment: .leading, spacing: 8) {
 					detail("Binding", review.binding.label)
-					detail("Allowed hosts", review.change.proposed.hosts.joined(separator: "\n"), code: true)
+					if review.change.proposed.kind == .http, !review.change.proposed.destinations.isEmpty {
+						detail("Allowed hosts", review.change.proposed.destinations.joined(separator: "\n"), code: true)
+					}
 					if let paths = review.proposedPaths { detail("Allowed paths", paths, code: true) }
 					if let placement = review.change.proposed.placement { detail("Credential placement", placement) }
 				}
@@ -399,7 +383,7 @@ struct BrokerScopeReviewSheet: View {
 				.font(.system(size: 11.5))
 				.foregroundStyle(VaultPalette.textTertiary)
 				.frame(width: 130, alignment: .leading)
-			Text(value.escapingDirectionControls)
+			Text(value.escapingInvisibleCharacters)
 				.font(code ? VaultTypography.tabular(11.5) : .system(size: 11.5))
 				.foregroundStyle(VaultPalette.textPrimary)
 				.textSelection(.enabled)
@@ -411,10 +395,13 @@ struct BrokerScopeReviewSheet: View {
 
 	// MARK: - Actions
 
+	private func lookUp() {
+		lookup = Lookup(request: resolvedRequest())
+	}
+
 	private func resolvedRequest(fresh: Bool = false) -> ResolvedBrokerRequest? {
 		let folder = store.projectFolder(for: project)
 		guard !folder.isEmpty else { return nil }
-		let zone = BrokerTaskCatalog.normalizedCloudflareZoneId(zoneInput)
 		return BrokerRequests.resolve(
 			key: target.key,
 			inEnvironment: target.environment,
@@ -423,7 +410,6 @@ struct BrokerScopeReviewSheet: View {
 			protection: store.protectionRecords[project.id],
 			brokeredBindings: store.brokerBindings(for: project.id),
 			schemaOverview: store.keyDescriptions[project.id]?.schema?.overview,
-			overrideCloudflareZoneId: zone,
 			fresh: fresh
 		)
 	}
@@ -433,14 +419,15 @@ struct BrokerScopeReviewSheet: View {
 	private func approve(_ review: Review) {
 		guard !isApproving, review.canApprove, zoneConfirmed(review) else { return }
 		error = nil
+		let fresh = resolvedRequest(fresh: true)
 		guard let current = binding,
 			BrokerScope(binding: current) == review.change.approved,
-			let fresh = resolvedRequest(fresh: true),
+			let fresh,
 			fresh.status == .pendingScopeChange,
 			fresh.scopeFingerprint == review.request.scopeFingerprint,
 			let updated = review.approvedBinding(from: current)
 		else {
-			refreshCount &+= 1
+			lookup = Lookup(request: fresh)
 			error = "lpm.json or the approved scope changed while this sheet was open. Review the change again before approving."
 			return
 		}
@@ -463,6 +450,58 @@ struct BrokerScopeReviewSheet: View {
 			switch await store.removeBrokeredBinding(vaultId: project.id, bindingId: binding.id) {
 			case .success: dismiss()
 			case .failure(let failure): error = failure.localizedDescription
+			}
+		}
+	}
+
+	/// The zone to confirm, prefilled with lpm.json's. It keeps what's typed to itself,
+	/// so a keystroke redraws the field and its warning, not the review around it.
+	private struct ZoneConfirmation: View {
+		let approvedZone: String?
+		let proposedZone: String?
+		let zoneSource: String?
+		@Binding var isConfirmed: Bool
+		let onEdit: () -> Void
+		@State private var text: String
+
+		init(approvedZone: String?, proposedZone: String?, zoneSource: String?, isConfirmed: Binding<Bool>, onEdit: @escaping () -> Void) {
+			self.approvedZone = approvedZone
+			self.proposedZone = proposedZone
+			self.zoneSource = zoneSource
+			_isConfirmed = isConfirmed
+			self.onEdit = onEdit
+			_text = State(initialValue: proposedZone ?? "")
+		}
+
+		var body: some View {
+			let normalized = BrokerTaskCatalog.normalizedCloudflareZoneId(text)
+			VStack(alignment: .leading, spacing: 6) {
+				Text("CONFIRM CLOUDFLARE ZONE").vaultSectionLabel()
+					.accessibilityAddTraits(.isHeader)
+				TextField(vaultPrompt: "32-character Cloudflare Zone ID", text: $text)
+					.textFieldStyle(.plain)
+					.font(VaultTypography.tabular(12))
+					.padding(.horizontal, 10)
+					.frame(height: 32)
+					.vaultInputBox(invalid: !text.isEmpty && normalized == nil)
+					.accessibilityIdentifier("broker-review-zone")
+				if !text.isEmpty, normalized == nil {
+					VaultInlineWarning(text: "Enter a valid 32-character hexadecimal Cloudflare Zone ID (0–9, a–f).")
+				} else if normalized == proposedZone {
+					if let zoneSource {
+						Text("Prefilled from public CLOUDFLARE_ZONE_ID in \(VaultProject.displayName(for: zoneSource)).")
+							.font(.system(size: 11.5))
+							.foregroundStyle(VaultPalette.textTertiary)
+					}
+				} else if normalized == approvedZone {
+					VaultInlineWarning(text: "This is the zone already approved. Confirm the zone lpm.json asks for to approve the change.")
+				} else if normalized != nil {
+					VaultInlineWarning(text: "This zone doesn’t match the zone lpm.json asks for. To use a different zone, set it with Change scope….")
+				}
+			}
+			.onChange(of: text) { onEdit() }
+			.onChange(of: proposedZone != nil && normalized == proposedZone, initial: true) { _, confirmed in
+				if isConfirmed != confirmed { isConfirmed = confirmed }
 			}
 		}
 	}
@@ -513,9 +552,7 @@ struct BrokerScopeReviewSheet: View {
 		/// `current` with the proposed scope, keeping its credential, stand-in and state.
 		func approvedBinding(from current: ProjectBindingsRecord.BindingRecord) -> ProjectBindingsRecord.BindingRecord? {
 			guard canApprove, case .http(let proposed) = proposal, case .http(var spec) = current.spec else { return nil }
-			let preset = proposed.presetId.flatMap { id in
-				ApiKeyProviderCatalog.presets.first { $0.id == id || $0.rustPresetId == id }
-			}
+			let preset = ApiKeyProviderCatalog.preset(for: proposed.presetId)
 			spec.hosts = proposed.hosts
 			spec.placements = proposed.placements
 			spec.pathPolicy = proposed.pathPolicy
@@ -525,15 +562,8 @@ struct BrokerScopeReviewSheet: View {
 			var updated = current
 			updated.spec = .http(spec)
 			updated.label = proposed.bindingLabel
-			updated.hiddenForm = BrokerConversionSheet.makeHttpHiddenForm(prefix: current.placeholderShape, hosts: proposed.hosts)
+			updated.hiddenForm = BrokerRequestHttpProposal.hiddenForm(previewPrefix: current.placeholderShape, hosts: proposed.hosts)
 			return updated
 		}
-	}
-}
-
-private extension BrokerScope.Access {
-	var isSinglePath: Bool {
-		if case .rule = self { return true }
-		return false
 	}
 }

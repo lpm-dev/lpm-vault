@@ -14,6 +14,8 @@ struct VaultBrokerRouteSection: View {
 	let project: VaultProject
 	let key: String
 	let environment: String
+	/// lpm.json's request for the key here, as the inspector read it this render.
+	let request: ResolvedBrokerRequest?
 	let environmentColor: Color
 	/// Opens the broker sheet to set up, change or review the scope; nil where there's no sheet to open.
 	var onOpenBrokerSheet: ((BrokerConversionTarget) -> Void)?
@@ -35,6 +37,8 @@ struct VaultBrokerRouteSection: View {
 	@State private var helperError: String?
 
 	@State private var revealedSecret: String?
+	/// Moves with every hide, so a reveal still reading when values were hidden shows nothing.
+	@State private var revealRequest = 0
 	@State private var isRevealing = false
 	@State private var revealError: String?
 	@State private var hideRevealed: Task<Void, Never>?
@@ -45,9 +49,9 @@ struct VaultBrokerRouteSection: View {
 	@State private var replaceConfirmation: String?
 
 	var body: some View {
-		let _ = refreshCount
 		let binding = store.binding(for: key, in: environment, projectId: project.id)
-		let request = resolvedRequest()
+		// The inspector's read serves until a typed zone, or lpm.json changing under Save, asks for another.
+		let request = zoneInput.isEmpty && refreshCount == 0 ? self.request : resolvedRequest()
 		Group {
 			if let binding {
 				approvedRoute(binding, request: request)
@@ -64,15 +68,21 @@ struct VaultBrokerRouteSection: View {
 		.task(id: "\(project.id)/\(environment)/\(key)") {
 			await refreshHelperStatus()
 			if store.binding(for: key, in: environment, projectId: project.id) != nil {
-				await store.refreshAgentState(suppressUnavailableError: true)
+				await store.refreshAgentStateUnlessRefreshing()
 			}
 		}
 		.onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
 			Task {
 				await refreshHelperStatus()
 				if store.binding(for: key, in: environment, projectId: project.id) != nil {
-					await store.refreshAgentState(suppressUnavailableError: true)
+					await store.refreshAgentStateUnlessRefreshing()
 				}
+			}
+		}
+		.onChange(of: [saveError, replaceError, revealError, helperError].compactMap { $0 }) { old, new in
+			// A problem appearing after a save, replace or reveal is said as it appears, where it can't be seen from the focused control.
+			if let added = new.first(where: { !old.contains($0) }) {
+				AccessibilityNotification.Announcement(added).post()
 			}
 		}
 		.onReceive(NotificationCenter.default.publisher(for: NSApplication.didResignActiveNotification)) { _ in
@@ -81,6 +91,9 @@ struct VaultBrokerRouteSection: View {
 		.onChange(of: store.valueAccess.hideGeneration) { _, _ in
 			hideSecret()
 			clearDrafts()
+		}
+		.onChange(of: store.binding(for: key, in: environment, projectId: project.id)?.generation) { _, _ in
+			hideSecret()
 		}
 		.onDisappear {
 			hideSecret()
@@ -107,7 +120,8 @@ struct VaultBrokerRouteSection: View {
 					credentialDetail(binding)
 				}
 				VaultRouteStop(symbol: scope.kind == .postgresql ? "cylinder.split.1x2" : "globe",
-					title: scope.destinationText ?? "No destination", isAddress: scope.destinationText != nil) {
+					title: scope.destinations.first ?? "No destination", moreTitles: Array(scope.destinations.dropFirst()),
+					isAddress: !scope.destinations.isEmpty, role: "Destination") {
 					scopeLines(scope)
 					if let request, request.status == .pendingScopeChange, let proposal = request.proposal {
 						pendingChange(BrokerScopeChange(approved: scope, proposed: BrokerScope(proposal: proposal, environment: environment)),
@@ -136,21 +150,30 @@ struct VaultBrokerRouteSection: View {
 
 	@ViewBuilder
 	private func appStopDetail(_ binding: ProjectBindingsRecord.BindingRecord) -> some View {
-		let sessions = store.activeSessionCount(projectId: project.id, environment: environment)
+		// A route that's off has no stand-in out, so no sessions use it.
+		let sessions = binding.state == .disabled ? nil : store.activeSessionCount(projectId: project.id, environment: environment)
 		let sessionsText = sessions.map { $0 == 0 ? "No active sessions" : $0.counted("active session") }
 		if case .postgresql = binding.spec {
 			VaultRouteDetail(text: ["Gets a local connection URL in place of this one", sessionsText].compactMap { $0 }.joined(separator: " · "))
 		} else {
-			HStack(alignment: .firstTextBaseline, spacing: 5) {
-				Text("Stand-in")
-				Text(Self.standIn(of: binding).escapingDirectionControls)
+			let standIn = HStack(alignment: .firstTextBaseline, spacing: 5) {
+				Text("Stand-in").fixedSize()
+				Text(Self.standIn(of: binding).escapingInvisibleCharacters)
 					.font(VaultTypography.tabular(11.5))
 					.foregroundStyle(VaultPalette.textSecondary)
-					.lineLimit(1)
-					.truncationMode(.middle)
-				if let sessionsText {
-					Text("·").accessibilityHidden(true)
-					Text(sessionsText).lineLimit(1)
+					.fixedSize()
+			}
+			ViewThatFits(in: .horizontal) {
+				HStack(alignment: .firstTextBaseline, spacing: 5) {
+					standIn
+					if let sessionsText {
+						Text("·").accessibilityHidden(true)
+						Text(sessionsText).fixedSize()
+					}
+				}
+				VStack(alignment: .leading, spacing: 2) {
+					standIn
+					if let sessionsText { Text(sessionsText) }
 				}
 			}
 			.font(.system(size: 11.5))
@@ -176,11 +199,11 @@ struct VaultBrokerRouteSection: View {
 			}
 		}
 		if let revealedSecret {
+			// Whole, in the code font, where every character reads unambiguously; not selectable, since the
+			// system's Copy would take it past the clipboard's clearing and concealment.
 			Text(revealedSecret)
-				.font(VaultTypography.tabular(11.5))
+				.font(VaultTypography.code(11.5))
 				.foregroundStyle(VaultPalette.textPrimary)
-				.textSelection(.enabled)
-				.lineLimit(3)
 				.fixedSize(horizontal: false, vertical: true)
 				.accessibilityIdentifier("broker-revealed-secret-\(environment)")
 		}
@@ -203,7 +226,7 @@ struct VaultBrokerRouteSection: View {
 	private func credentialButtons(_ binding: ProjectBindingsRecord.BindingRecord, isPostgres: Bool) -> some View {
 		VaultBarButton(
 			title: revealedSecret == nil ? (isPostgres ? "Reveal password" : "Reveal") : (isPostgres ? "Hide password" : "Hide"),
-			disabled: !store.isUnlocked || isRevealing,
+			disabled: !store.canUseLocalSecrets || isRevealing,
 			height: 24
 		) { toggleReveal(binding) }
 		.accessibilityIdentifier("broker-reveal-\(environment)")
@@ -259,19 +282,25 @@ struct VaultBrokerRouteSection: View {
 	/// What the scope allows, its zone, and where it applies, as the destination stop lists them.
 	@ViewBuilder
 	private func scopeLines(_ scope: BrokerScope, allows: String? = nil, showsZone: Bool = true) -> some View {
-		HStack(alignment: .firstTextBaseline, spacing: 6) {
-			Text(allows ?? scope.allowsText)
-				.font(.system(size: 11.5))
-				.foregroundStyle(VaultPalette.textSecondary)
-				.fixedSize(horizontal: false, vertical: true)
-			if scope.isBroad && allows == nil {
-				VaultTagBadge(text: "Broad", foreground: VaultPalette.orangeTintText, background: VaultPalette.orangeTint, size: 10)
-					.help("LPM adds the key to every call it can make")
+		let allowsLine = Text(allows ?? scope.allowsText)
+			.font(.system(size: 11.5))
+			.foregroundStyle(VaultPalette.textSecondary)
+		if scope.isBroad && allows == nil {
+			let broad = VaultTagBadge(text: "Broad", foreground: VaultPalette.orangeTintText, background: VaultPalette.orangeTint, size: 10)
+				.help("LPM adds the key to every call it can make")
+			ViewThatFits(in: .horizontal) {
+				HStack(alignment: .firstTextBaseline, spacing: 6) { allowsLine.fixedSize(); broad }
+				VStack(alignment: .leading, spacing: 4) { allowsLine.fixedSize(horizontal: false, vertical: true); broad }
 			}
+			.accessibilityElement(children: .combine)
+		} else {
+			allowsLine.fixedSize(horizontal: false, vertical: true)
 		}
-		.accessibilityElement(children: .combine)
 		if showsZone, let zone = scope.zone {
 			VaultRouteZone(zone: zone)
+		}
+		if let placement = scope.placementText {
+			VaultRouteDetail(text: placement)
 		}
 		VaultRouteDetail(text: scope.environmentText)
 	}
@@ -290,14 +319,7 @@ struct VaultBrokerRouteSection: View {
 					.fixedSize(horizontal: false, vertical: true)
 			}
 			if let value = change.proposedValue {
-				// A zone or a host reads whole on one line, a little smaller if it must, never broken mid-word.
-				Text(value.escapingDirectionControls)
-					.font(VaultTypography.tabular(11))
-					.foregroundStyle(VaultPalette.textPrimary)
-					.lineLimit(change.fields.count == 1 ? 1 : 3)
-					.minimumScaleFactor(0.8)
-					.truncationMode(.middle)
-					.help(value)
+				VaultWholeText(text: value, size: 11)
 			}
 			if onOpenBrokerSheet != nil {
 				ViewThatFits(in: .horizontal) {
@@ -384,23 +406,34 @@ struct VaultBrokerRouteSection: View {
 					}
 					setupBlockers
 				}
+				let destinations = preparedDestinations(request, parsed: parsed)
 				VaultRouteStop(symbol: isPostgres ? "cylinder.split.1x2" : "globe",
-					title: preparedDestination(request, parsed: parsed), isAddress: preparedDestinationIsAddress(request, parsed: parsed)) {
+					title: destinations.first ?? "No destination yet", moreTitles: Array(destinations.dropFirst()),
+					isAddress: preparedDestinationIsAddress(request, parsed: parsed), role: "Destination") {
 					preparedScopeDetail(request, scope: scope, parsed: parsed)
 				}
 			}
 			VaultHairline()
 			if let saveError { VaultRouteDetail(text: saveError, tone: .problem) }
-			VaultBarButton(
-				title: isSaving ? "Saving…" : "Save & allow",
-				filled: true,
-				disabled: !canSave(request, parsed: parsed),
-				height: 28,
-				fillsWidth: true
-			) {
-				save(reviewed: request, secret: secretDraft)
+			HStack(spacing: 8) {
+				VaultBarButton(
+					title: isSaving ? "Saving…" : "Save & allow",
+					filled: true,
+					disabled: !canSave(request, parsed: parsed),
+					height: 28,
+					fillsWidth: true
+				) {
+					save(reviewed: request, secret: secretDraft)
+				}
+				.accessibilityIdentifier("prepared-broker-save-\(environment)")
+				// Throws the pasted key away, which otherwise stays until saved or hidden.
+				if !secretDraft.isEmpty {
+					VaultBarButton(title: "Cancel", disabled: isSaving, height: 28) {
+						clearDrafts()
+						saveError = nil
+					}
+				}
 			}
-			.accessibilityIdentifier("prepared-broker-save-\(environment)")
 			VaultRouteDetail(text: "Saving stores the key in Vault and opens this route. Nothing else can use the key.")
 		}
 	}
@@ -465,17 +498,22 @@ struct VaultBrokerRouteSection: View {
 		}
 	}
 
-	private func preparedDestination(_ request: ResolvedBrokerRequest, parsed: ParsedPostgresCredential?) -> String {
+	/// Every place a prepared key would go, listed whole, since saving approves them all.
+	private func preparedDestinations(_ request: ResolvedBrokerRequest, parsed: ParsedPostgresCredential?) -> [String] {
 		if case .postgresql = request.proposal {
-			return parsed.map { "\($0.host):\($0.port)" } ?? "Your PostgreSQL database"
+			return [parsed.map(Self.server) ?? "Your PostgreSQL database"]
 		}
-		if let destination = request.proposal.flatMap({ BrokerScope(proposal: $0, environment: environment).destinationText }) {
-			return destination
+		if let proposal = request.proposal {
+			return BrokerScope(proposal: proposal, environment: environment).destinations
 		}
 		if let preset = Self.preset(for: request.presetId) {
-			return preset.requiresTenantHost ? "Your \(preset.displayName) project" : (preset.defaultHosts.first ?? preset.displayName)
+			return preset.requiresTenantHost ? ["Your \(preset.displayName) project"] : preset.defaultHosts
 		}
-		return "No destination yet"
+		return []
+	}
+
+	private static func server(_ parsed: ParsedPostgresCredential) -> String {
+		"\(parsed.host):\(parsed.port)".escapingInvisibleCharacters
 	}
 
 	private func preparedDestinationIsAddress(_ request: ResolvedBrokerRequest, parsed: ParsedPostgresCredential?) -> Bool {
@@ -503,11 +541,8 @@ struct VaultBrokerRouteSection: View {
 		if scope == nil {
 			VaultRouteDetail(text: "\(BrokerTaskCatalog.reviewEnvironmentLabel(for: environment)) only")
 		}
-		if let parsed, parsed.isSuperuserRole, Self.expectsReadOnlyRole(request) {
-			VaultRouteDetail(text: "Role \(parsed.username.escapingDirectionControls) looks like a superuser role rather than a read-only role.", tone: .caution)
-			Toggle("Proceed with \(parsed.username.escapingDirectionControls) anyway", isOn: $allowsSuperuser)
-				.toggleStyle(.checkbox)
-				.font(.system(size: 11.5))
+		if let parsed {
+			postgresCautions(parsed, request: request)
 		}
 		if let reason = request.reason {
 			VaultRouteDetail(text: "lpm.json: \(reason.escapingDirectionControls)", tone: .quiet)
@@ -517,14 +552,36 @@ struct VaultBrokerRouteSection: View {
 		}
 	}
 
+	/// What a database URL needs before it's saved here: a superuser role confirmed, or a CA certificate
+	/// that only the broker sheet can take.
+	@ViewBuilder
+	private func postgresCautions(_ parsed: ParsedPostgresCredential, request: ResolvedBrokerRequest) -> some View {
+		if let certificate = parsed.sslRootCertPath {
+			VaultRouteDetail(text: "This URL names its own CA certificate (sslrootcert=\(certificate.escapingInvisibleCharacters)). Set it up with Change scope…, where you add the certificate.", tone: .caution)
+		}
+		if parsed.isSuperuserRole, Self.expectsReadOnlyRole(request) {
+			VaultRouteDetail(text: "Role \(parsed.username.escapingInvisibleCharacters) looks like a superuser role rather than a read-only role.", tone: .caution)
+			Toggle("Proceed with \(parsed.username.escapingInvisibleCharacters) anyway", isOn: $allowsSuperuser)
+				.toggleStyle(.checkbox)
+				.font(.system(size: 11.5))
+		}
+	}
+
+	/// Whether a database URL can be saved from here: readable, with a plain host, no CA certificate of its
+	/// own, and a superuser role confirmed where a read-only one was asked for.
+	private func canSavePostgres(_ parsed: ParsedPostgresCredential?, proposal: BrokerRequestPostgresProposal) -> Bool {
+		guard let parsed, parsed.ambiguousCharacters.isEmpty, parsed.sslRootCertPath == nil else { return false }
+		return !(proposal.readOnlyRoleExpected && parsed.isSuperuserRole && !allowsSuperuser)
+	}
+
 	/// A database scope's line once a URL names the server: the role it connects as, and whether that needs confirming.
 	private func postgresAllows(_ request: ResolvedBrokerRequest, parsed: ParsedPostgresCredential?) -> String? {
 		guard case .postgresql(let proposal) = request.proposal, let parsed else { return nil }
-		let target = "Database \(parsed.database) · role \(parsed.username)"
+		let target = "Database \(parsed.database.escapingInvisibleCharacters) · role \(parsed.username.escapingInvisibleCharacters)"
 		if parsed.isSuperuserRole && proposal.readOnlyRoleExpected {
 			return allowsSuperuser
 				? "Connect with superuser role (override) · \(target)"
-				: "Superuser role (\(parsed.username)) requires confirmation before saving."
+				: "Superuser role (\(parsed.username.escapingInvisibleCharacters)) requires confirmation before saving."
 		}
 		return "\(BrokerScope(proposal: .postgresql(proposal), environment: environment).allowsText) · \(target)"
 	}
@@ -560,8 +617,7 @@ struct VaultBrokerRouteSection: View {
 		case .http:
 			return true
 		case .postgresql(let pg):
-			guard let parsed, parsed.ambiguousCharacters.isEmpty else { return false }
-			return !(pg.readOnlyRoleExpected && parsed.isSuperuserRole && !allowsSuperuser)
+			return canSavePostgres(parsed, proposal: pg)
 		}
 	}
 
@@ -570,6 +626,11 @@ struct VaultBrokerRouteSection: View {
 	private func requestOffer(_ request: ResolvedBrokerRequest) -> some View {
 		let scope = request.proposal.map { BrokerScope(proposal: $0, environment: environment) }
 		let value = project.value(for: key, in: environment) ?? ""
+		let storedPostgres: ParsedPostgresCredential? = if case .postgresql = request.proposal {
+			PostgresCredentialParser.parse(value.trimmingCharacters(in: .whitespacesAndNewlines))
+		} else {
+			nil
+		}
 		return VStack(alignment: .leading, spacing: 6) {
 			HStack(alignment: .firstTextBaseline, spacing: 6) {
 				Image(systemName: "shield.lefthalf.filled")
@@ -584,45 +645,72 @@ struct VaultBrokerRouteSection: View {
 			if request.status == .invalid {
 				VaultRouteDetail(text: (request.diagnostic ?? "lpm.json’s request for this key can’t be used.").escapingDirectionControls, tone: .problem)
 			} else if let scope {
-				VaultRouteDetail(text: [scope.destinationText, scope.allowsText].compactMap { $0 }.joined(separator: " · "), tone: .secondary)
+				// Enabling approves this whole scope for the stored value, so it shows all of it first.
+				switch scope.kind {
+				case .http:
+					ForEach(Array(scope.destinations.enumerated()), id: \.offset) { _, destination in
+						VaultWholeText(text: destination, size: 12, weight: .medium)
+					}
+					scopeLines(scope)
+				case .postgresql:
+					if let storedPostgres {
+						VaultWholeText(text: Self.server(storedPostgres), size: 12, weight: .medium)
+						scopeLines(scope, allows: postgresAllows(request, parsed: storedPostgres))
+						postgresCautions(storedPostgres, request: request)
+					} else {
+						VaultRouteDetail(text: "The stored value isn’t a PostgreSQL URL Vault can read. Set it up with Change scope….", tone: .caution)
+					}
+				}
 			} else if let diagnostic = request.diagnostic {
 				VaultRouteDetail(text: diagnostic.escapingDirectionControls, tone: .caution)
 			}
 			if let saveError { VaultRouteDetail(text: saveError, tone: .problem) }
-			HStack(spacing: 10) {
-				if !isProtected {
-					VaultBarButton(title: store.isUpdatingProtection ? "Turning On…" : "Turn On Secret Hiding",
-						disabled: store.isUpdatingProtection, height: 24) {
-						Task { _ = await store.setProjectHidingEnabled(true, for: project) }
-					}
-				} else if helperBlocks {
-					VaultBarButton(title: isEnablingHelper ? "Enabling…" : "Enable Helper", disabled: isEnablingHelper, height: 24) {
-						enableHelper()
-					}
-				} else if request.status == .prepared {
-					VaultBarButton(title: isSaving ? "Enabling…" : "Enable Through LPM", filled: true,
-						disabled: isSaving || value.isEmpty || !store.isUnlocked, height: 24) {
-						save(reviewed: request, secret: value)
-					}
-					.accessibilityIdentifier("prepared-enable-through-lpm-\(environment)")
-				}
-				if request.status != .invalid, let onOpenBrokerSheet {
-					Button("Change scope…") {
-						onOpenBrokerSheet(BrokerConversionTarget(projectId: project.id, environment: environment, key: key,
-							prefilledProposal: request.proposal))
-					}
-					.buttonStyle(.plain)
-					.font(.system(size: 11.5, weight: .medium))
-					.foregroundStyle(VaultPalette.accentForeground)
-					.vaultPointingHand()
-				}
+			ViewThatFits(in: .horizontal) {
+				HStack(spacing: 10) { offerActions(request, value: value, stored: storedPostgres) }
+				VStack(alignment: .leading, spacing: 6) { offerActions(request, value: value, stored: storedPostgres) }
 			}
 			.padding(.top, 2)
 		}
 		.padding(10)
 		.frame(maxWidth: .infinity, alignment: .leading)
-		.background(RoundedRectangle(cornerRadius: 8).fill(VaultPalette.accent.opacity(0.06)))
-		.overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(VaultPalette.border, lineWidth: 1))
+		.background(RoundedRectangle(cornerRadius: 8).fill(VaultPalette.accentTint))
+		.overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(VaultPalette.accentTintEdge, lineWidth: 1))
+	}
+
+	@ViewBuilder
+	private func offerActions(_ request: ResolvedBrokerRequest, value: String, stored: ParsedPostgresCredential?) -> some View {
+		if !isProtected {
+			VaultBarButton(title: store.isUpdatingProtection ? "Turning On…" : "Turn On Secret Hiding",
+				disabled: store.isUpdatingProtection, height: 24) {
+				Task { _ = await store.setProjectHidingEnabled(true, for: project) }
+			}
+		} else if helperBlocks {
+			VaultBarButton(title: isEnablingHelper ? "Enabling…" : "Enable Helper", disabled: isEnablingHelper, height: 24) {
+				enableHelper()
+			}
+		} else if request.status == .prepared {
+			VaultBarButton(title: isSaving ? "Enabling…" : "Enable Through LPM", filled: true,
+				disabled: isSaving || value.isEmpty || !store.isUnlocked || !canEnable(request, stored: stored), height: 24) {
+				save(reviewed: request, secret: value)
+			}
+			.accessibilityIdentifier("prepared-enable-through-lpm-\(environment)")
+		}
+		if request.status != .invalid, let onOpenBrokerSheet {
+			Button("Change scope…") {
+				onOpenBrokerSheet(BrokerConversionTarget(projectId: project.id, environment: environment, key: key,
+					prefilledProposal: request.proposal))
+			}
+			.buttonStyle(.plain)
+			.font(.system(size: 11.5, weight: .medium))
+			.foregroundStyle(VaultPalette.accentForeground)
+			.fixedSize()
+			.vaultPointingHand()
+		}
+	}
+
+	private func canEnable(_ request: ResolvedBrokerRequest, stored: ParsedPostgresCredential?) -> Bool {
+		if case .postgresql(let proposal) = request.proposal { return canSavePostgres(stored, proposal: proposal) }
+		return true
 	}
 
 	private func invalidRequest(_ request: ResolvedBrokerRequest) -> some View {
@@ -682,33 +770,45 @@ struct VaultBrokerRouteSection: View {
 		}
 	}
 
+	/// Reveals the credential once the person approves as any reveal asks, and shows it only while
+	/// nothing hid values, and the binding stayed the one revealed, as it was read.
 	private func toggleReveal(_ binding: ProjectBindingsRecord.BindingRecord) {
 		if revealedSecret != nil {
 			hideSecret()
 			return
 		}
-		guard store.isUnlocked, !isRevealing else { return }
-		isRevealing = true
-		revealError = nil
-		Task {
-			defer { isRevealing = false }
-			switch await store.revealBrokeredCredential(vaultId: project.id, bindingId: binding.id) {
-			case .success(let secret):
-				guard store.isUnlocked else { return }
-				revealedSecret = secret.withUnsafeBytes { String(decoding: $0, as: UTF8.self) }
-				hideRevealed?.cancel()
-				hideRevealed = Task {
-					try? await Task.sleep(for: .seconds(30))
-					guard !Task.isCancelled else { return }
-					hideSecret()
+		guard store.canUseLocalSecrets, !isRevealing else { return }
+		store.valueAccess.reveal {
+			let request = revealRequest
+			let hideGeneration = store.valueAccess.hideGeneration
+			isRevealing = true
+			revealError = nil
+			Task {
+				defer { isRevealing = false }
+				let result = await store.revealBrokeredCredential(vaultId: project.id, bindingId: binding.id)
+				guard request == revealRequest,
+					hideGeneration == store.valueAccess.hideGeneration,
+					store.canUseLocalSecrets,
+					store.binding(for: key, in: environment, projectId: project.id)?.generation == binding.generation
+				else { return }
+				switch result {
+				case .success(let secret):
+					revealedSecret = secret.withUnsafeBytes { String(decoding: $0, as: UTF8.self) }
+					hideRevealed?.cancel()
+					hideRevealed = Task {
+						try? await Task.sleep(for: .seconds(30))
+						guard !Task.isCancelled else { return }
+						hideSecret()
+					}
+				case .failure(let error):
+					revealError = error.localizedDescription
 				}
-			case .failure(let error):
-				revealError = error.localizedDescription
 			}
 		}
 	}
 
 	private func hideSecret() {
+		revealRequest &+= 1
 		hideRevealed?.cancel()
 		hideRevealed = nil
 		revealedSecret = nil
@@ -739,12 +839,19 @@ struct VaultBrokerRouteSection: View {
 				replaceError = "Enter a valid PostgreSQL connection URL (postgresql://user:pass@host:5432/db)."
 				return
 			}
+			// Anything that changes where or how LPM connects, not just the server, database and role,
+			// is a new scope, which the sheet reviews before anything is stored.
 			let sameTarget = parsed.host.lowercased() == pg.host.lowercased()
 				&& parsed.port == pg.port
 				&& parsed.database == pg.database
 				&& parsed.username == pg.user
+				&& parsed.routingOptions == pg.routingOptions
+				&& parsed.keptParameters == pg.keptParams
+				&& parsed.requireChannelBinding == pg.requireChannelBinding
+				&& parsed.requireAuth == pg.requireAuth
+				&& parsed.sslRootCertPath == nil
+				&& parsed.ambiguousCharacters.isEmpty
 			guard sameTarget else {
-				// A new server, database or role is a new scope, which the sheet reviews before anything is stored.
 				onOpenBrokerSheet?(BrokerConversionTarget(
 					projectId: project.id,
 					environment: environment,
@@ -816,6 +923,10 @@ struct VaultBrokerRouteSection: View {
 				saveError = "Hostname contains ambiguous characters. Use Change scope… to confirm it."
 				return
 			}
+			guard pg.sslRootCertPath == nil else {
+				saveError = "This URL names its own CA certificate. Set it up with Change scope…, where you add the certificate."
+				return
+			}
 			if pgProposal.readOnlyRoleExpected, pg.isSuperuserRole, !allowsSuperuser {
 				saveError = "Confirm superuser role override or use a read-only role."
 				return
@@ -880,8 +991,7 @@ struct VaultBrokerRouteSection: View {
 	}
 
 	private static func preset(for presetId: String?) -> ApiKeyProviderPreset? {
-		guard let presetId else { return nil }
-		return ApiKeyProviderCatalog.presets.first { $0.id == presetId || $0.rustPresetId == presetId }
+		ApiKeyProviderCatalog.preset(for: presetId)
 	}
 }
 
@@ -992,8 +1102,12 @@ struct VaultRouteLine: Shape {
 struct VaultRouteStop<Content: View>: View {
 	let symbol: String
 	let title: String
-	/// Whether the title is an address, set in tabular figures.
+	/// Further addresses under the title, as a route to several hosts lists them all.
+	var moreTitles: [String] = []
+	/// Whether the title is an address, set in tabular figures and never cut short.
 	var isAddress = false
+	/// What the stop is, which VoiceOver says before its title, as "Destination: api.example.com".
+	var role: String?
 	var tileEdge: Color = VaultPalette.border
 	/// The line on to the next stop; nil for the last.
 	var line: VaultRouteLine.Style?
@@ -1006,7 +1120,7 @@ struct VaultRouteStop<Content: View>: View {
 					.font(.system(size: 12, weight: .medium))
 					.foregroundStyle(VaultPalette.textSecondary)
 					.frame(width: 28, height: 28)
-					.background(RoundedRectangle(cornerRadius: 8).fill(VaultPalette.card))
+					.background(RoundedRectangle(cornerRadius: 8).fill(VaultPalette.control))
 					.overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(tileEdge, lineWidth: 1))
 				if let line {
 					VaultRouteLine()
@@ -1020,13 +1134,23 @@ struct VaultRouteStop<Content: View>: View {
 			.frame(maxHeight: .infinity, alignment: .top)
 			.accessibilityHidden(true)
 			VStack(alignment: .leading, spacing: 5) {
-				Text(title.escapingDirectionControls)
-					.font(isAddress ? VaultTypography.tabular(12.5, .medium) : .system(size: 12.5, weight: .semibold))
-					.foregroundStyle(VaultPalette.textPrimary)
-					.lineLimit(2)
-					.truncationMode(.middle)
-					.fixedSize(horizontal: false, vertical: true)
-					.accessibilityAddTraits(.isHeader)
+				Group {
+					if isAddress {
+						VStack(alignment: .leading, spacing: 2) {
+							ForEach(Array(([title] + moreTitles).enumerated()), id: \.offset) { _, address in
+								VaultWholeText(text: address, size: 12.5, weight: .medium)
+							}
+						}
+					} else {
+						Text(title.escapingDirectionControls)
+							.font(.system(size: 12.5, weight: .semibold))
+							.foregroundStyle(VaultPalette.textPrimary)
+							.fixedSize(horizontal: false, vertical: true)
+					}
+				}
+				.accessibilityElement(children: .ignore)
+				.accessibilityLabel(spokenTitle)
+				.accessibilityAddTraits(.isHeader)
 				content
 			}
 			.padding(.top, 5)
@@ -1035,6 +1159,14 @@ struct VaultRouteStop<Content: View>: View {
 		}
 		.fixedSize(horizontal: false, vertical: true)
 		.accessibilityElement(children: .contain)
+	}
+}
+
+extension VaultRouteStop {
+	/// The stop's title as VoiceOver reads it: every address, after what the stop is.
+	fileprivate var spokenTitle: String {
+		let titles = ([title] + moreTitles).map(\.escapingInvisibleCharacters).joined(separator: ", ")
+		return role.map { "\($0): \(titles)" } ?? titles
 	}
 }
 
@@ -1100,7 +1232,10 @@ struct VaultRouteBlocker<Actions: View>: View {
 				.font(.system(size: 11))
 				.foregroundStyle(VaultPalette.textSecondary)
 				.fixedSize(horizontal: false, vertical: true)
-			HStack(spacing: 6) { actions }
+			ViewThatFits(in: .horizontal) {
+				HStack(spacing: 6) { actions }
+				VStack(alignment: .leading, spacing: 6) { actions }
+			}
 			if let error { VaultRouteDetail(text: error, tone: .problem) }
 		}
 		.padding(8)
@@ -1127,6 +1262,34 @@ struct VaultPreparedRouteBadge: View {
 		.background(RoundedRectangle(cornerRadius: 5).fill(VaultPalette.accentTint))
 		.help("Prepared in lpm.json: your app gets a stand-in once the key is saved.")
 		.accessibilityElement(children: .ignore)
-		.accessibilityLabel("Prepared Through LPM: your app gets a stand-in once the key is saved.")
+		.accessibilityLabel("Prepared · Through LPM: your app gets a stand-in once the key is saved.")
+	}
+}
+
+/// Text a person approves, such as a host, zone or path: whole on one line where it fits, a size
+/// smaller where that fits, and wrapped otherwise, but never cut short, so two that differ only in
+/// the middle never read the same. Its hidden characters read escaped.
+struct VaultWholeText: View {
+	let text: String
+	var size: CGFloat = 11.5
+	var weight: Font.Weight = .regular
+	var color: Color = VaultPalette.textPrimary
+	var struckThrough = false
+
+	var body: some View {
+		let shown = text.escapingInvisibleCharacters
+		ViewThatFits(in: .horizontal) {
+			line(shown, size: size).fixedSize()
+			line(shown, size: size - 1.5).fixedSize()
+			line(shown, size: size - 1.5).fixedSize(horizontal: false, vertical: true)
+		}
+		.frame(maxWidth: .infinity, alignment: .leading)
+	}
+
+	private func line(_ shown: String, size: CGFloat) -> some View {
+		Text(shown)
+			.font(VaultTypography.tabular(size, weight))
+			.foregroundStyle(color)
+			.strikethrough(struckThrough)
 	}
 }

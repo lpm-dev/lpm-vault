@@ -202,32 +202,33 @@ struct VaultContentView: View {
 	/// inspector, its other actions, and a new key. The second is about what
 	/// is on screen: how it is filtered or shown, and the actions on those values.
 	private func header(_ derived: VaultContentDerivation) -> some View {
-		VStack(alignment: .leading, spacing: 12) {
+		let identity = identity(derived)
+		return VStack(alignment: .leading, spacing: 12) {
 			ViewThatFits(in: .horizontal) {
 				HStack(spacing: 10) {
-					headerIdentity(derived, showsApproval: true)
+					headerIdentity(identity, showsApproval: true)
 					Spacer(minLength: 8)
 					projectButtons
 				}
 				// A narrow header keeps one row, giving up Project Settings' title,
 				// then the CLI approval, which Project Settings still shows, then the counts.
 				HStack(spacing: 10) {
-					headerIdentity(derived, showsApproval: true)
+					headerIdentity(identity, showsApproval: true)
 					Spacer(minLength: 8)
 					projectButtons(compact: true)
 				}
 				HStack(spacing: 10) {
-					headerIdentity(derived, showsApproval: false)
+					headerIdentity(identity, showsApproval: false)
 					Spacer(minLength: 8)
 					projectButtons(compact: true)
 				}
 				HStack(spacing: 10) {
-					headerIdentity(derived, showsApproval: false, showsCounts: false)
+					headerIdentity(identity, showsApproval: false, showsCounts: false)
 					Spacer(minLength: 8)
 					projectButtons(compact: true)
 				}
 				VStack(alignment: .leading, spacing: 10) {
-					headerIdentity(derived, showsApproval: false)
+					headerIdentity(identity, showsApproval: false)
 					projectButtons(compact: true).frame(maxWidth: .infinity, alignment: .trailing)
 				}
 			}
@@ -384,9 +385,10 @@ struct VaultContentView: View {
 				"\(derived.allKeys.count.counted("key")) · \(project.secretCount.counted("value")) · \(environments.count.counted("env"))")
 		}
 		// Every key the table lists; how many of those lpm.json declares it doesn't set, apart from
-		// the keys it asks to send through LPM that need a key pasted; and scope changes to review.
-		let needsKey = brokerRoutes.values.count { $0.state == .needsKey && $0.isUnstored }
-		let pending = brokerRoutes.values.count { $0.state == .changePending }
+		// the keys it asks to send through LPM that need a key pasted, which only the table lists; and
+		// scope changes to review, one per binding, however many keys a database binding fills.
+		let needsKey = showsRawText ? 0 : brokerRoutes.values.count { $0.state == .needsKey }
+		let pending = Set(brokerRoutes.values.compactMap { $0.hasPendingChange ? $0.binding?.id : nil }).count
 		let unset = max(0, derived.environmentUnsetCount - needsKey)
 		var counts = [derived.environmentKeyCount.counted("key")]
 		if unset > 0 { counts.append("\(unset) not set") }
@@ -395,8 +397,8 @@ struct VaultContentView: View {
 		return (VaultProject.displayName(for: selectedEnvironment), counts.joined(separator: " · "))
 	}
 
-	private func headerIdentity(_ derived: VaultContentDerivation, showsApproval: Bool, showsCounts: Bool = true) -> some View {
-		let (title, counts) = identity(derived)
+	private func headerIdentity(_ identity: (title: String, counts: String), showsApproval: Bool, showsCounts: Bool = true) -> some View {
+		let (title, counts) = identity
 		// CLI approval is a setting the project's card and Project Settings show; the header names
 		// it only when it needs fixing, as a fact about the project that opens where it's fixed.
 		let namesApproval = showsApproval && cliAccessContradicts
@@ -712,8 +714,11 @@ struct VaultContentView: View {
 			rawEnvironment(raw)
 		} else {
 			GeometryReader { geometry in
-				let layout = VaultTableColumnLayout(columns: showsAccessColumn ? [.key, .value, .access, .actions] : [.key, .value, .actions],
-					available: geometry.size.width - VaultMetrics.paneDividerHitWidth, requested: columnWidths.environment.requested,
+				let available = geometry.size.width - VaultMetrics.paneDividerHitWidth
+				// Where every column can't keep its minimum, the Access column gives way to the badges beside each key.
+				let showsAccess = showsAccessColumn && available >= VaultTableColumnLayout.minimumWidth(of: [.key, .value, .access, .actions])
+				let layout = VaultTableColumnLayout(columns: showsAccess ? [.key, .value, .access, .actions] : [.key, .value, .actions],
+					available: available, requested: columnWidths.environment.requested,
 					keyWidth: VaultTableColumnLayout.keyWidth(for: derived.environmentKeys, publicKeys: shownPublicKeys, marks: 0))
 				let tableWidth = max(geometry.size.width, layout.totalWidth + VaultMetrics.paneDividerHitWidth)
 				ScrollView([.horizontal, .vertical]) {
@@ -728,6 +733,7 @@ struct VaultContentView: View {
 									let brokeredHiddenForm = brokeredHiddenFormsByEnvironment[selectedEnvironment]?[key]
 									let revealedBrokerValue = revealedBrokerValuesByEnvironment[selectedEnvironment]?[key]
 									let isPreparedBroker = preparedBrokerKeysByEnvironment[selectedEnvironment]?.contains(key) == true
+									let badge = protectionBadge(key, selectedEnvironment)
 									VaultEnvironmentRow(
 										key: key,
 										value: stored,
@@ -740,10 +746,8 @@ struct VaultContentView: View {
 										isRevealed: isShown(key),
 										isPublic: shownPublicKeys.contains(key),
 										isEdited: editedKeys.contains(key),
-										protectionBadge: protectionBadge(key, selectedEnvironment),
-										access: showsAccessColumn
-											? VaultKeyAccess(route: brokerRoutes[key], badge: protectionBadge(key, selectedEnvironment))
-											: nil,
+										protectionBadge: badge,
+										access: showsAccess ? VaultKeyAccess(route: brokerRoutes[key], badge: badge) : nil,
 										problem: valueChecks.reason(for: key, in: selectedEnvironment),
 										defaultValue: valueChecks.defaultValue(of: key, in: selectedEnvironment),
 										isRequired: stored == nil && brokeredHiddenForm == nil && valueChecks.isRequiredAndUnset(key, in: selectedEnvironment),
@@ -1628,6 +1632,7 @@ private struct VaultEnvironmentRow: View {
 							Image(systemName: VaultSmartView.missing.symbol)
 								.font(.system(size: 10.5, weight: .semibold))
 								.foregroundStyle(VaultSmartView.missing.tint)
+								.accessibilityHidden(true)
 							Text("Not set")
 								.font(.system(size: 11.5, weight: .medium))
 								.foregroundStyle(VaultPalette.orangeTintText)
@@ -1724,7 +1729,7 @@ private struct VaultEnvironmentRow: View {
 			if let defaultValue {
 				parts.append("default \(defaultValue)")
 			} else if value == nil {
-				parts.append(isRequired ? "required, no value" : "no value")
+				parts.append(isRequired ? "required, no value" : (isPreparedBrokerKey && access != nil ? "not set" : "no value"))
 			} else {
 				parts.append("value \(isRevealed ? "shown" : "hidden")")
 			}

@@ -208,6 +208,11 @@ struct VaultTableColumnLayout {
     return min(maximumOffset, max(0, min(aligned, columnStart - key)))
   }
 
+  /// The narrowest `columns` all get, each at its minimum and the key column at the fitted minimum.
+  static func minimumWidth(of columns: [VaultTableColumn]) -> CGFloat {
+    columns.reduce(CGFloat.zero) { $0 + ($1 == .key ? fittedKeyMinimum : $1.minimumWidth) }
+  }
+
   /// The narrowest a fitted key column gets, wide enough for a typical key and
   /// its status glyphs; the table scrolls rather than cut keys shorter. A
   /// person can still drag it down to the key column's minimum.

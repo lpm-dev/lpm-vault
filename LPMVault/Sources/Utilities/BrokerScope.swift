@@ -20,10 +20,11 @@ struct BrokerScope: Equatable, Sendable {
 		case permissions
 	}
 
-	/// Which requests the credential is added to.
+	/// Which requests the credential is added to. Rules are in one order and
+	/// their methods named once, so two accesses compare as matching does.
 	enum Access: Equatable, Sendable {
-		/// Every call the key itself can make, except to the paths listed.
-		case everything(except: [String])
+		/// Every call the key itself can make, except those the rules deny.
+		case everything(except: [ProjectBindingsRecord.HttpPathRule])
 		/// One allow-listed path.
 		case rule(ProjectBindingsRecord.HttpPathRule)
 		/// Several allow-listed paths.
@@ -36,7 +37,9 @@ struct BrokerScope: Equatable, Sendable {
 
 	let kind: Kind
 	let environment: String
-	/// The provider a preset names, such as "Cloudflare"; nil for a custom service or a database.
+	/// The preset the scope was made with, by the id matching compares; nil for a custom service or a database.
+	let presetId: String?
+	/// The provider a preset names, such as "Cloudflare"; nil for a custom service, a database, or a preset Vault doesn't know.
 	let service: String?
 	/// The hosts an HTTP credential is sent to, lowercased.
 	let hosts: [String]
@@ -66,6 +69,7 @@ extension BrokerScope {
 			self.init(
 				kind: .postgresql,
 				environment: binding.environment,
+				presetId: nil,
 				service: nil,
 				hosts: [],
 				server: "\(pg.host):\(pg.port)",
@@ -82,6 +86,7 @@ extension BrokerScope {
 			self.init(
 				kind: .http,
 				environment: binding.environment,
+				presetId: preset?.id ?? http.presetId,
 				service: preset?.displayName,
 				hosts: http.hosts.map { $0.lowercased() },
 				server: nil,
@@ -101,6 +106,7 @@ extension BrokerScope {
 			self.init(
 				kind: .postgresql,
 				environment: environment,
+				presetId: nil,
 				service: nil,
 				hosts: [],
 				server: nil,
@@ -117,6 +123,7 @@ extension BrokerScope {
 			self.init(
 				kind: .http,
 				environment: environment,
+				presetId: preset?.id ?? http.presetId,
 				service: preset?.displayName,
 				hosts: http.hosts.map { $0.lowercased() },
 				server: nil,
@@ -130,18 +137,25 @@ extension BrokerScope {
 		}
 	}
 
-	/// The fields `proposed` changes, in review order. A change of kind is the
-	/// only change named, since the other fields then don't compare.
+	/// The fields `proposed` changes, in review order, by the same rules as
+	/// matching a request to its binding, so a change is pending exactly when
+	/// there's one to name. A change of kind is the only change named, since
+	/// the other fields then don't compare; a database proposal names no server,
+	/// database or role until a URL does, so leaving one out changes nothing.
 	func changes(to proposed: BrokerScope) -> [Field] {
 		guard kind == proposed.kind else { return [.kind] }
 		var fields: [Field] = []
-		if service != proposed.service { fields.append(.service) }
-		if hosts.sorted() != proposed.hosts.sorted() || server != proposed.server { fields.append(.destination) }
+		if presetId != proposed.presetId { fields.append(.service) }
+		if hosts.sorted() != proposed.hosts.sorted() || Self.differs(server, proposed.server) { fields.append(.destination) }
 		if zone != proposed.zone { fields.append(.zone) }
-		if database != proposed.database { fields.append(.database) }
-		if role != proposed.role { fields.append(.role) }
+		if Self.differs(database, proposed.database) { fields.append(.database) }
+		if Self.differs(role, proposed.role) { fields.append(.role) }
 		if permissionsKey != proposed.permissionsKey || placement != proposed.placement { fields.append(.permissions) }
 		return fields
+	}
+
+	private static func differs(_ approved: String?, _ proposed: String?) -> Bool {
+		proposed != nil && approved != proposed
 	}
 
 	/// The permissions with the zone taken out, so a new zone reads as one change, not two.
@@ -154,8 +168,7 @@ extension BrokerScope {
 	private static let cloudflareDnsTask = "Read DNS records"
 
 	private static func preset(for presetId: String?) -> ApiKeyProviderPreset? {
-		guard let presetId else { return nil }
-		return ApiKeyProviderCatalog.presets.first { $0.id == presetId || $0.rustPresetId == presetId }
+		ApiKeyProviderCatalog.preset(for: presetId)
 	}
 
 	/// The zone of a Cloudflare credential locked to exact GETs of one zone's DNS records.
@@ -172,41 +185,59 @@ extension BrokerScope {
 	private static func access(for policy: ProjectBindingsRecord.HttpPathPolicy) -> Access {
 		switch policy {
 		case .denyList(let denied):
-			return .everything(except: denied.map(\.pathPrefix))
-		case .allowList(let rules):
+			return .everything(except: normalized(denied))
+		case .allowList(let allowed):
+			let rules = normalized(allowed)
 			switch rules.count {
 			case 0: return .nothing
-			case 1: return .rule(normalized(rules[0]))
-			default: return .rules(rules.map(normalized))
+			case 1: return .rule(rules[0])
+			default: return .rules(rules)
 			}
 		}
 	}
 
-	private static func normalized(_ rule: ProjectBindingsRecord.HttpPathRule) -> ProjectBindingsRecord.HttpPathRule {
-		ProjectBindingsRecord.HttpPathRule(
-			methods: Array(Set(rule.methods.map { $0.uppercased() })).sorted(),
-			pathPrefix: rule.pathPrefix,
-			exact: rule.exact
-		)
+	/// Rules with each method named once, in one order, as matching orders them.
+	private static func normalized(_ rules: [ProjectBindingsRecord.HttpPathRule]) -> [ProjectBindingsRecord.HttpPathRule] {
+		rules.map { rule in
+			ProjectBindingsRecord.HttpPathRule(
+				methods: Set(rule.methods.map { $0.uppercased() }).sorted(),
+				pathPrefix: rule.pathPrefix,
+				exact: rule.exact
+			)
+		}
+		.sorted { ($0.pathPrefix, $0.exact ? 1 : 0, $0.methods.joined(separator: ",")) < ($1.pathPrefix, $1.exact ? 1 : 0, $1.methods.joined(separator: ",")) }
 	}
 
 	private static func placementLabel(_ placements: [ProjectBindingsRecord.HttpPlacement]) -> String? {
-		placements.isEmpty ? nil : placements.map(\.displayLabel).joined(separator: ", ")
+		guard !placements.isEmpty else { return nil }
+		return placements.sorted { BrokerRequests.placementKey($0) < BrokerRequests.placementKey($1) }
+			.map(\.displayLabel).joined(separator: ", ")
 	}
 }
 
 // MARK: - Wording
 
+// Every string that came from lpm.json or a binding reads with its hidden and
+// reordering characters escaped, so what a person approves reads as what it is.
 extension BrokerScope {
-	/// Where the credential goes: its hosts, two at most before a count, or its database server.
+	/// Where the credential goes, in short: its hosts, two at most before a count, or its database server.
 	var destinationText: String? {
+		let destinations = self.destinations
+		guard let first = destinations.first else { return nil }
+		return destinations.count <= 2 ? destinations.joined(separator: ", ") : "\(first) +\(destinations.count - 1)"
+	}
+
+	/// Every host the credential goes to, or its database server: all of them, for a scope about to be approved.
+	var destinations: [String] {
 		switch kind {
-		case .postgresql:
-			return server
-		case .http:
-			guard let first = hosts.first else { return nil }
-			return hosts.count <= 2 ? hosts.joined(separator: ", ") : "\(first) +\(hosts.count - 1)"
+		case .postgresql: server.map { [$0.escapingInvisibleCharacters] } ?? []
+		case .http: hosts.map(\.escapingInvisibleCharacters)
 		}
+	}
+
+	/// Where the credential goes in each request, for a route's destination.
+	var placementText: String? {
+		placement.map { "Sent as \($0.escapingInvisibleCharacters)" }
 	}
 
 	/// What the credential may do, in one line: "Read DNS records · GET only",
@@ -215,11 +246,12 @@ extension BrokerScope {
 		switch access {
 		case .database:
 			if let task { return task }
-			return [database.map { "Database \($0)" }, role.map { "role \($0)" }].compactMap { $0 }.joined(separator: " · ")
+			return [database.map { "Database \($0.escapingInvisibleCharacters)" }, role.map { "role \($0.escapingInvisibleCharacters)" }]
+				.compactMap { $0 }.joined(separator: " · ")
 		case .everything(let except):
 			return except.isEmpty
 				? Self.everythingText
-				: "\(Self.everythingText), except \(except.joined(separator: ", "))"
+				: "\(Self.everythingText), except \(except.map { ruleText($0) }.joined(separator: ", "))"
 		case .rule(let rule):
 			let methods = Self.methodsText(rule.methods)
 			if let task { return "\(task) · \(methods)" }
@@ -236,32 +268,46 @@ extension BrokerScope {
 		"\(BrokerTaskCatalog.reviewEnvironmentLabel(for: environment)) only"
 	}
 
-	/// The scope's permissions as a review lists them: what may be sent, the
-	/// path when there's one, and where the credential goes in the request.
-	var permissionLines: [String] {
-		var lines: [String] = []
+	/// The scope's permissions as a review lists them: what may be sent, each
+	/// path, and where the credential goes in the request. `shortensZone`
+	/// shortens a Cloudflare zone in a path to its start, as the screen shows
+	/// it beside the zone's own row; VoiceOver hears paths whole.
+	func permissionLines(shortensZone: Bool = true) -> [PermissionLine] {
+		var lines: [PermissionLine] = []
 		switch access {
 		case .database:
-			lines.append(task ?? "Permissions come from the database role")
+			lines.append(.init(text: task ?? "Permissions come from the database role"))
 		case .everything:
-			lines.append(allowsText)
+			lines.append(.init(text: allowsText))
 		case .rule(let rule):
-			lines.append("\(Self.methodsText(rule.methods)) · \(rule.exact ? "exact path" : "path prefix")")
-			lines.append(pathText(rule))
+			lines.append(.init(text: "\(Self.methodsText(rule.methods)) · \(rule.exact ? "exact path" : "path prefix")"))
+			lines.append(.init(text: pathText(rule, shortensZone: shortensZone), isPath: true))
 		case .rules(let rules):
-			lines.append("\(rules.count) allowed paths")
-			lines.append(contentsOf: rules.map { "\(Self.methodsText($0.methods)) \(pathText($0))" })
+			lines.append(.init(text: "\(rules.count) allowed paths"))
+			lines.append(contentsOf: rules.map { .init(text: ruleText($0, shortensZone: shortensZone), isPath: true) })
 		case .nothing:
-			lines.append(allowsText)
+			lines.append(.init(text: allowsText))
 		}
-		if let placement { lines.append(placement) }
+		if let placement { lines.append(.init(text: placement.escapingInvisibleCharacters)) }
 		return lines
 	}
 
-	/// A rule's path, a prefix ending in `/*`, with the zone shortened.
-	func pathText(_ rule: ProjectBindingsRecord.HttpPathRule) -> String {
-		var path = rule.pathPrefix
-		if let zone { path = path.replacingOccurrences(of: zone, with: Self.leadingZone(zone)) }
+	/// A line of a review's permissions, and whether it's a path, set as code.
+	struct PermissionLine: Equatable, Sendable {
+		let text: String
+		var isPath = false
+	}
+
+	/// A rule as one line: its methods, if limited, and its path.
+	func ruleText(_ rule: ProjectBindingsRecord.HttpPathRule, shortensZone: Bool = true) -> String {
+		let path = pathText(rule, shortensZone: shortensZone)
+		return rule.methods.isEmpty ? path : "\(rule.methods.joined(separator: ", ")) \(path)"
+	}
+
+	/// A rule's path, a prefix ending in `/*`, with the zone shortened unless asked not to.
+	func pathText(_ rule: ProjectBindingsRecord.HttpPathRule, shortensZone: Bool = true) -> String {
+		var path = rule.pathPrefix.escapingInvisibleCharacters
+		if shortensZone, let zone { path = path.replacingOccurrences(of: zone, with: Self.leadingZone(zone)) }
 		if rule.exact { return path }
 		return path.hasSuffix("/") ? "\(path)*" : "\(path)/*"
 	}
@@ -303,6 +349,12 @@ struct BrokerScopeChange: Equatable, Sendable {
 			return proposed.kind == .postgresql
 				? "lpm.json now asks for a database connection, while this key goes through LPM as an API key. Remove the binding, then set it up again."
 				: "lpm.json now asks for an API key, while this key goes through LPM as a database connection. Remove the binding, then set it up again."
+		}
+		if fields.contains(.service) {
+			// A binding keeps the provider it was set up for, whose stand-in and rules it was made with.
+			let from = approved.service ?? "a custom service"
+			let to = proposed.service ?? "a custom service"
+			return "lpm.json now asks for a different service, \(to) instead of \(from). Remove the binding, then set it up again for \(to)."
 		}
 		return nil
 	}
@@ -379,17 +431,19 @@ extension BrokerScope.Field {
 }
 
 extension ProjectBindingsRecord.HttpPlacement {
-	/// Where the credential goes in a request, as a review names it.
+	/// Where the credential goes in a request, as a review names it, with
+	/// every limit on it, since each one narrows where the key can go.
 	var displayLabel: String {
 		switch self {
 		case .authorizationBearer: "Authorization: Bearer"
 		case .rawAuthorization: "Authorization"
 		case .authorizationScheme(let scheme): "Authorization: \(scheme)"
 		case .basicUsername: "HTTP Basic (username)"
-		case .basicPassword: "HTTP Basic (password)"
+		case .basicPassword(let username): username.map { "HTTP Basic (password, user \($0))" } ?? "HTTP Basic (password)"
 		case .header(let name): "Header: \(name)"
-		case .queryParam(let name, _): "Query: \(name)"
-		case .websocketJsonField: "WebSocket JSON field"
+		case .queryParam(let name, let pathPrefix): pathPrefix.map { "Query: \(name), only under \($0)" } ?? "Query: \(name)"
+		case .websocketJsonField(let pathPrefix, let events, let fieldPath):
+			"WebSocket field \(fieldPath.joined(separator: ".")) on \(pathPrefix) for \(events.joined(separator: ", "))"
 		}
 	}
 }

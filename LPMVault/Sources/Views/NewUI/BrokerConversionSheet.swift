@@ -1909,10 +1909,7 @@ struct BrokerConversionSheet: View {
 	}
 
 	nonisolated static func makeHttpHiddenForm(prefix: String, hosts: [String]) -> String {
-		let sanitizedPrefix = BrokerDisplaySanitizer.sanitize(prefix)
-		let sanitizedHosts = hosts.map { BrokerDisplaySanitizer.sanitize($0) }
-		let raw = "\(sanitizedPrefix)*** → \(sanitizedHosts.joined(separator: ", "))"
-		return BrokerDisplaySanitizer.truncateUTF8(raw, maxBytes: 256)
+		BrokerRequestHttpProposal.hiddenForm(previewPrefix: prefix, hosts: hosts)
 	}
 
 	private func resolvePgTrust(existing: ProjectBindingsRecord.PgUpstreamTrust? = nil) -> ProjectBindingsRecord.PgUpstreamTrust {

@@ -45,7 +45,7 @@ enum VaultPalette {
 	static let accentTint = adaptive(light: 0xEEEDFD, dark: 0x2B2946)
 	static let accentTintHover = adaptive(light: 0xE3E2FC, dark: 0x343158)
 	/// The edge of an accent-tinted control, and the line of a route that isn't open yet.
-	static let accentTintEdge = adaptive(light: 0xC4C2F5, dark: 0x45427A)
+	static let accentTintEdge = adaptive(light: 0xB3B0F0, dark: 0x5E5AA8)
 	static let accentText = adaptive(light: 0x2E2C8A, dark: 0xD5D4FF)
 	static let accentDeep = adaptive(light: 0x4B48D6, dark: 0xB9B8FF)
 	/// The ring around a control that has keyboard focus.

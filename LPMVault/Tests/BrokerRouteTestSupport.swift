@@ -88,6 +88,8 @@ enum BrokerRouteFixture {
 		let project: VaultProject
 		let folder: URL
 		let agent: SessionsAgentManager
+		let biometric: MockBiometricService
+		let brokerBackend: GatedBrokerBackend
 
 		/// Reads the projects back as unlocking does, which a workspace needs before a sidebar click reloads its project.
 		@MainActor
@@ -105,29 +107,37 @@ enum BrokerRouteFixture {
 
 	/// The store with the project loaded, protected, and its two bindings converted.
 	@MainActor
-	static func make(lpmJSON: String = lpmJSON, approvedZone: String = zoneA, agent: SessionsAgentManager = SessionsAgentManager()) async throws -> Made {
+	static func make(
+		lpmJSON: String = lpmJSON,
+		approvedZone: String = zoneA,
+		extraValues: [String: [String: String]] = [:],
+		postgresDiscreteKeys: ProjectBindingsRecord.PgDiscreteKeys? = nil,
+		protects: Bool = true,
+		agent: SessionsAgentManager = SessionsAgentManager()
+	) async throws -> Made {
 		let folder = FileManager.default.temporaryDirectory.appendingPathComponent("lpm-vault-route-\(UUID().uuidString)")
 		try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
 		try lpmJSON.write(to: folder.appendingPathComponent("lpm.json"), atomically: true, encoding: .utf8)
-		let project = VaultProject(
-			id: projectID,
-			name: "Brokerage Demo",
-			path: folder.path,
-			environments: [
-				"dev": ["DB_POOL_MAX_CONNECTIONS": "6"],
-				"live": ["CLOUDFLARE_ZONE_ID": zoneB, "DB_POOL_MAX_CONNECTIONS": "12"],
-			]
-		)
+		var environments = [
+			"dev": ["DB_POOL_MAX_CONNECTIONS": "6"],
+			"live": ["CLOUDFLARE_ZONE_ID": zoneB, "DB_POOL_MAX_CONNECTIONS": "12"],
+		]
+		for (environment, values) in extraValues {
+			environments[environment, default: [:]].merge(values) { _, extra in extra }
+		}
+		let project = VaultProject(id: projectID, name: "Brokerage Demo", path: folder.path, environments: environments)
 		let suiteName = "dev.lpm.vault.route.\(UUID().uuidString)"
 		let defaults = try #require(UserDefaults(suiteName: suiteName))
 		defaults.removePersistentDomain(forName: suiteName)
-		let service = KeychainService(testingService: suiteName, backend: InMemoryKeychainBackend(), brokerBackend: TestBrokerKeychainBackend())
+		let brokerBackend = GatedBrokerBackend()
+		let service = KeychainService(testingService: suiteName, backend: InMemoryKeychainBackend(), brokerBackend: brokerBackend)
 		guard case .success = service.createEnvironments(vaultId: project.id, projectName: project.name, projectPath: project.path,
 			environments: project.environments, source: VaultHistorySource(.set))
 		else { throw KeychainError.encodingFailed }
+		let biometric = MockBiometricService()
 		let store = VaultStore(
 			keychainService: service,
-			biometricService: MockBiometricService(),
+			biometricService: biometric,
 			apiService: MockAPIService(),
 			preferences: defaults,
 			settings: VaultSettings(defaults: defaults)
@@ -138,24 +148,28 @@ enum BrokerRouteFixture {
 		// Selected as a test does, without a user's open, which would start the auto-lock and reload the project.
 		store.selectedProjectId = project.id
 		store.selectedEnvironment = "live"
-		_ = await store.setProjectHidingEnabled(true, for: project)
-		_ = await store.setKeysPublic(["CLOUDFLARE_ZONE_ID"], in: "live", for: project)
-		let parsed = try #require(PostgresCredentialParser.parse("postgresql://reader:pg_route_password@db-a.example:5432/app"))
-		let result = await store.convertToBrokered(VaultBrokerConversionRequest(
-			vaultId: project.id,
-			projectLabel: project.name,
-			bindings: [cloudflareBinding(zone: approvedZone), postgresBinding(parsed)],
-			secrets: [
-				.init(bindingId: cloudflareBindingID, secret: SecretBytes(utf8: "cf_route_secret_v1")),
-				.init(bindingId: postgresBindingID, secret: SecretBytes(utf8: parsed.password)),
-			],
-			home: store.lpmHome
-		))
-		guard case .success = result else {
-			Issue.record("Converting the fixture's bindings failed: \(result)")
-			throw CancellationError()
+		// Bindings need secret hiding, so an unprotected project has none.
+		if protects {
+			_ = await store.setProjectHidingEnabled(true, for: project)
+			_ = await store.setKeysPublic(["CLOUDFLARE_ZONE_ID"], in: "live", for: project)
+			let parsed = try #require(PostgresCredentialParser.parse("postgresql://reader:pg_route_password@db-a.example:5432/app"))
+			let result = await store.convertToBrokered(VaultBrokerConversionRequest(
+				vaultId: project.id,
+				projectLabel: project.name,
+				bindings: [cloudflareBinding(zone: approvedZone), postgresBinding(parsed, discreteKeys: postgresDiscreteKeys)],
+				secrets: [
+					.init(bindingId: cloudflareBindingID, secret: SecretBytes(utf8: "cf_route_secret_v1")),
+					.init(bindingId: postgresBindingID, secret: SecretBytes(utf8: parsed.password)),
+				],
+				home: store.lpmHome
+			))
+			guard case .success = result else {
+				Issue.record("Converting the fixture's bindings failed: \(result)")
+				throw CancellationError()
+			}
 		}
-		return Made(store: store, project: try #require(store.projects.first { $0.id == project.id }), folder: folder, agent: agent)
+		return Made(store: store, project: try #require(store.projects.first { $0.id == project.id }), folder: folder, agent: agent,
+			biometric: biometric, brokerBackend: brokerBackend)
 	}
 
 	static func cloudflareBinding(zone: String, admin: Bool = false) -> ProjectBindingsRecord.BindingRecord {
@@ -182,7 +196,9 @@ enum BrokerRouteFixture {
 		)
 	}
 
-	static func postgresBinding(_ parsed: ParsedPostgresCredential) -> ProjectBindingsRecord.BindingRecord {
+	static func postgresBinding(_ parsed: ParsedPostgresCredential, discreteKeys: ProjectBindingsRecord.PgDiscreteKeys? = nil)
+		-> ProjectBindingsRecord.BindingRecord
+	{
 		ProjectBindingsRecord.BindingRecord(
 			id: postgresBindingID,
 			generation: 1,
@@ -201,7 +217,7 @@ enum BrokerRouteFixture {
 				user: parsed.username,
 				provider: parsed.provider,
 				mode: parsed.connectionMode,
-				urlSyntax: .uri,
+				urlSyntax: discreteKeys == nil ? .uri : .discreteVars,
 				keptParams: parsed.keptParameters,
 				upstreamAuth: parsed.upstreamAuth,
 				requireChannelBinding: parsed.requireChannelBinding,
@@ -209,7 +225,7 @@ enum BrokerRouteFixture {
 				plaintextLoopback: parsed.plaintextLoopback,
 				trust: .bundledRoots,
 				routingOptions: parsed.routingOptions,
-				discreteKeys: nil
+				discreteKeys: discreteKeys
 			))
 		)
 	}
@@ -220,5 +236,76 @@ struct EnabledHelperController: AgentServiceControlling {
 	var status: AgentRegistrationStatus { .enabled }
 	func register() throws {}
 	func unregister() throws {}
+	func openLoginItemsSettings() {}
+}
+
+/// A broker Keychain that counts credential reads and can hold one until the test lets it go,
+/// so a test can act while a reveal is still reading.
+final class GatedBrokerBackend: BrokerKeychainItemBackend, @unchecked Sendable {
+	private let inner = TestBrokerKeychainBackend()
+	private let lock = NSLock()
+	private var gate: DispatchSemaphore?
+	private var reads = 0
+	private var held = false
+
+	/// How many credentials were read.
+	var secretReads: Int { lock.withLock { reads } }
+	/// Whether a credential read is waiting at the gate.
+	var isHoldingRead: Bool { lock.withLock { held } }
+
+	/// Holds every credential read from now until `release()`.
+	func holdReads() { lock.withLock { gate = DispatchSemaphore(value: 0) } }
+
+	func release() {
+		let waiting = lock.withLock { () -> DispatchSemaphore? in
+			defer { gate = nil }
+			return gate
+		}
+		waiting?.signal()
+	}
+
+	func read(account: String) throws -> Data? { try inner.read(account: account) }
+
+	func readSecret(account: String) throws -> SecretBytes? {
+		let waiting = lock.withLock { () -> DispatchSemaphore? in
+			reads += 1
+			held = gate != nil
+			return gate
+		}
+		waiting?.wait()
+		lock.withLock { held = false }
+		return try inner.readSecret(account: account)
+	}
+
+	func write(account: String, data: Data, access: VaultCliAccess) throws { try inner.write(account: account, data: data, access: access) }
+	func writeSecret(account: String, secret: SecretBytes, access: VaultCliAccess) throws {
+		try inner.writeSecret(account: account, secret: secret, access: access)
+	}
+	func delete(account: String) throws -> Bool { try inner.delete(account: account) }
+	func listing() throws -> [String: Result<VaultCliAccess, KeychainStoreError>] { try inner.listing() }
+	func cliAccess(account: String) throws -> VaultCliAccess { try inner.cliAccess(account: account) }
+	@discardableResult
+	func setCliAccess(account: String, access: VaultCliAccess) throws -> VaultCliAccess {
+		try inner.setCliAccess(account: account, access: access)
+	}
+	func setCliAccessIfPresent(account: String, access: VaultCliAccess) throws -> Bool {
+		try inner.setCliAccessIfPresent(account: account, access: access)
+	}
+	func probe(account: String, openAccounts: [String]) -> KeychainProbeOutcome {
+		inner.probe(account: account, openAccounts: openAccounts)
+	}
+}
+
+/// A background helper whose status the test sets.
+final class SettableHelperController: AgentServiceControlling, @unchecked Sendable {
+	private let lock = NSLock()
+	private var current: AgentRegistrationStatus
+
+	init(_ status: AgentRegistrationStatus) { current = status }
+
+	var status: AgentRegistrationStatus { lock.withLock { current } }
+	func set(_ status: AgentRegistrationStatus) { lock.withLock { current = status } }
+	func register() throws { lock.withLock { current = .enabled } }
+	func unregister() throws { lock.withLock { current = .notRegistered } }
 	func openLoginItemsSettings() {}
 }

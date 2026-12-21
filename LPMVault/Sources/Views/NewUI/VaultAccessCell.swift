@@ -10,7 +10,7 @@ struct VaultKeyAccess: Equatable {
 	}
 
 	/// Something about the access that needs a look.
-	enum Note: Equatable {
+	enum Note: Hashable {
 		case changePending
 		case held
 		case off
@@ -63,7 +63,8 @@ struct VaultKeyAccess: Equatable {
 	var destination: String?
 	/// Whether the route is open: LPM adds the key to allowed requests now.
 	var isOpen = false
-	var note: Note?
+	/// What needs a look, most pressing first: a held key with a change pending says both.
+	var notes: [Note] = []
 
 	/// The access of `key` given its route, if it has one, and its protection badge.
 	init(route: VaultBrokerRoute?, badge: VaultKeyProtectionBadgeKind?) {
@@ -72,29 +73,30 @@ struct VaultKeyAccess: Equatable {
 			self.init(kind: badge == .throughLPM ? .throughLPM : base)
 			return
 		}
+		let pending: [Note] = route.hasPendingChange ? [.changePending] : []
 		switch route.state {
 		case .open:
 			self.init(kind: .throughLPM, destination: route.destination, isOpen: true)
 		case .changePending:
-			self.init(kind: .throughLPM, destination: route.destination, isOpen: true, note: .changePending)
+			self.init(kind: .throughLPM, destination: route.destination, isOpen: true, notes: pending)
 		case .held:
-			self.init(kind: .throughLPM, destination: route.destination, note: .held)
+			self.init(kind: .throughLPM, destination: route.destination, notes: [.held] + pending)
 		case .off:
-			self.init(kind: .throughLPM, destination: route.destination, note: .off)
+			self.init(kind: .throughLPM, destination: route.destination, notes: [.off])
 		case .needsKey:
 			self.init(kind: .throughLPM, destination: route.destination)
 		case .requested:
-			self.init(kind: base, note: .requested)
+			self.init(kind: base, notes: [.requested])
 		case .invalid:
-			self.init(kind: route.storesValue ? base : .throughLPM, note: .invalid)
+			self.init(kind: route.storesValue ? base : .throughLPM, notes: [.invalid])
 		}
 	}
 
-	init(kind: Kind, destination: String? = nil, isOpen: Bool = false, note: Note? = nil) {
+	init(kind: Kind, destination: String? = nil, isOpen: Bool = false, notes: [Note] = []) {
 		self.kind = kind
 		self.destination = destination
 		self.isOpen = isOpen
-		self.note = note
+		self.notes = notes
 	}
 
 	var title: String {
@@ -113,30 +115,50 @@ struct VaultKeyAccess: Equatable {
 		}
 	}
 
+	/// As VoiceOver reads it in a row: "through LPM to api.example.com, change pending", keeping LPM's capitals.
 	var spokenText: String {
-		var text = title.lowercased()
+		var text = switch kind {
+		case .hidden: "hidden"
+		case .publicValue: "public"
+		case .throughLPM: "through LPM"
+		}
 		if let destination { text += " to \(destination)" }
-		if kind == .throughLPM, !isOpen, note == nil { text += ", not open yet" }
-		if let note { text += ", \(note.title.lowercased())" }
+		if kind == .throughLPM, !isOpen, notes.isEmpty { text += ", not open yet" }
+		for note in notes { text += ", \(note.title.lowercased())" }
 		return text
 	}
 }
 
-/// The Access column's cell: the access, its destination, and any note, giving
-/// up the access's name, then the destination, as the column narrows.
+/// The Access column's cell: the access, its destination, and any notes. As the
+/// column narrows it gives up the access's name, then shortens the destination
+/// in its middle; the notes always show whole.
 struct VaultAccessCell: View {
 	let access: VaultKeyAccess
 
+	private static let noteFont = NSFont.systemFont(ofSize: 10.5, weight: .semibold)
+
+	/// The narrowest the cell gets with its symbol and its widest note whole, inside the column's insets.
+	static var narrowestWidth: CGFloat {
+		let widest = [VaultKeyAccess.Note.changePending, .held, .off, .requested, .invalid]
+			.map { ceil(($0.title as NSString).size(withAttributes: [.font: noteFont]).width) + 12 }
+			.max() ?? 0
+		return 24 + 14 + 6 + widest
+	}
+
 	var body: some View {
-		ViewThatFits(in: .horizontal) {
-			content(showsTitle: true, showsDestination: true)
-			content(showsTitle: false, showsDestination: true)
-			content(showsTitle: true, showsDestination: false)
-			content(showsTitle: false, showsDestination: false)
+		Group {
+			if access.kind == .throughLPM, let destination = access.destination {
+				ViewThatFits(in: .horizontal) {
+					line(title: true, destination: destination).fixedSize()
+					line(title: false, destination: destination).fixedSize()
+					line(title: false, destination: destination)
+				}
+			} else {
+				line(title: true, destination: nil)
+			}
 		}
 		.frame(maxWidth: .infinity, alignment: .leading)
-		.clipped()
-		.help(access.note?.help ?? helpText)
+		.help(access.notes.first?.help ?? helpText)
 		.accessibilityElement(children: .ignore)
 		.accessibilityLabel("Access: \(access.spokenText)")
 	}
@@ -159,32 +181,36 @@ struct VaultAccessCell: View {
 		}
 	}
 
-	private func content(showsTitle: Bool, showsDestination: Bool) -> some View {
+	/// One way to lay the cell out. Without `fixedSize` around it, its words
+	/// shorten to fit, the destination in its middle, while the notes keep their size.
+	private func line(title: Bool, destination: String?) -> some View {
 		HStack(spacing: 6) {
 			Image(systemName: access.symbol)
 				.font(.system(size: 11, weight: .semibold))
 				.foregroundStyle(symbolColor)
 				.frame(width: 14)
-			if showsTitle || access.kind != .throughLPM || access.destination == nil {
+			if title {
 				Text(access.title)
 					.font(.system(size: 12))
 					.foregroundStyle(VaultPalette.textSecondary)
+					.lineLimit(1)
+					.layoutPriority(destination == nil ? 1 : 0)
 			}
-			if showsDestination, let destination = access.destination {
-				if showsTitle {
+			if let destination {
+				if title {
 					Image(systemName: "arrow.right")
 						.font(.system(size: 9, weight: .semibold))
 						.foregroundStyle(VaultPalette.textFaint)
 				}
-				Text(destination.escapingDirectionControls)
+				Text(destination)
 					.font(VaultTypography.tabular(12))
 					.foregroundStyle(VaultPalette.textSecondary)
+					.lineLimit(1)
+					.truncationMode(.middle)
 			}
-			if let note = access.note {
+			ForEach(access.notes, id: \.self) { note in
 				VaultTagBadge(text: note.title, foreground: note.foreground, background: note.background, size: 10.5)
 			}
 		}
-		.lineLimit(1)
-		.fixedSize()
 	}
 }

@@ -58,7 +58,7 @@ struct BrokerRouteTests {
 		#expect(scope.allowsText == "Read DNS records · GET only")
 		#expect(scope.environmentText == "Live only")
 		#expect(!scope.isBroad)
-		#expect(scope.permissionLines == ["GET only · exact path", "/client/v4/zones/01234567…/dns_records", "Authorization: Bearer"])
+		#expect(scope.permissionLines().map(\.text) == ["GET only · exact path", "/client/v4/zones/01234567…/dns_records", "Authorization: Bearer"])
 		#expect(BrokerScope.shortZone(Self.zoneA) == "01234567…89abcdef")
 	}
 
@@ -80,15 +80,15 @@ struct BrokerRouteTests {
 	@Test("a path prefix reads with a trailing wildcard, and many hosts collapse to a count")
 	func prefixesAndHosts() {
 		let scope = BrokerScope(
-			kind: .http, environment: "dev", service: nil, hosts: ["a.example", "b.example", "c.example"], server: nil, database: nil,
+			kind: .http, environment: "dev", presetId: nil, service: nil, hosts: ["a.example", "b.example", "c.example"], server: nil, database: nil,
 			role: nil, zone: nil, task: nil, access: .rule(.init(methods: [], pathPrefix: "/v1", exact: false)), placement: nil)
 		#expect(scope.allowsText == "Any method · /v1/*")
 		#expect(scope.pathText(.init(pathPrefix: "/v1/", exact: false)) == "/v1/*")
 		#expect(scope.destinationText == "a.example +2")
 		let denying = BrokerScope(
-			kind: .http, environment: "dev", service: nil, hosts: ["a.example"], server: nil, database: nil, role: nil, zone: nil,
-			task: nil, access: .everything(except: ["/admin"]), placement: nil)
-		#expect(denying.allowsText == "All API calls this key can make, except /admin")
+			kind: .http, environment: "dev", presetId: nil, service: nil, hosts: ["a.example"], server: nil, database: nil, role: nil, zone: nil,
+			task: nil, access: .everything(except: [.init(methods: ["DELETE"], pathPrefix: "/admin", exact: false)]), placement: nil)
+		#expect(denying.allowsText == "All API calls this key can make, except DELETE /admin/*")
 		#expect(denying.isBroad)
 	}
 
@@ -230,21 +230,21 @@ struct BrokerRouteTests {
 
 	@Test("the Access column says who gets the value, where LPM sends it, and what needs a look")
 	func access() {
-		func route(_ state: VaultBrokerRoute.State, storesValue: Bool = false) -> VaultBrokerRoute {
-			VaultBrokerRoute(state: state, destination: "api.example.com", storesValue: storesValue, binding: nil, request: nil)
+		func route(_ state: VaultBrokerRoute.State, storesValue: Bool = false, pending: Bool = false) -> VaultBrokerRoute {
+			VaultBrokerRoute(state: state, hasPendingChange: pending, destination: "api.example.com", storesValue: storesValue, binding: nil, request: nil)
 		}
 		#expect(VaultKeyAccess(route: nil, badge: .hidden) == VaultKeyAccess(kind: .hidden))
 		#expect(VaultKeyAccess(route: nil, badge: .publicValue).spokenText == "public")
 		let open = VaultKeyAccess(route: route(.open), badge: .throughLPM)
-		#expect(open.isOpen && open.note == nil)
-		#expect(open.spokenText == "through lpm to api.example.com")
-		#expect(VaultKeyAccess(route: route(.changePending), badge: .throughLPM).spokenText == "through lpm to api.example.com, change pending")
-		#expect(VaultKeyAccess(route: route(.needsKey), badge: .hidden).spokenText == "through lpm to api.example.com, not open yet")
+		#expect(open.isOpen && open.notes.isEmpty)
+		#expect(open.spokenText == "through LPM to api.example.com")
+		#expect(VaultKeyAccess(route: route(.changePending, pending: true), badge: .throughLPM).spokenText == "through LPM to api.example.com, change pending")
+		#expect(VaultKeyAccess(route: route(.needsKey), badge: .hidden).spokenText == "through LPM to api.example.com, not open yet")
 		let requested = VaultKeyAccess(route: route(.requested, storesValue: true), badge: .publicValue)
-		#expect(requested.kind == .publicValue && requested.note == .requested)
+		#expect(requested.kind == .publicValue && requested.notes == [.requested])
 		#expect(VaultKeyAccess(route: route(.invalid(diagnostic: "bad"), storesValue: true), badge: .hidden).kind == .hidden)
 		#expect(VaultKeyAccess(route: route(.invalid(diagnostic: "bad")), badge: .hidden).kind == .throughLPM)
-		#expect(VaultKeyAccess(route: route(.held(reason: "x")), badge: .throughLPM).note == .held)
+		#expect(VaultKeyAccess(route: route(.held(reason: "x")), badge: .throughLPM).notes == [.held])
 	}
 
 	@Test("the Access column's width is saved by name and read back")
