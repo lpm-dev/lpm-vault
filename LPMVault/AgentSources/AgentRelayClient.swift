@@ -42,6 +42,10 @@ final class AgentRelayClient: @unchecked Sendable {
 		disconnect()
 	}
 
+	var isConnected: Bool {
+		lock.withLock { connection != nil }
+	}
+
 	func disconnect() {
 		let conn: xpc_connection_t? = lock.withLock {
 			let existing = connection

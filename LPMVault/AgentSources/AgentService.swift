@@ -123,6 +123,16 @@ final class AgentService: @unchecked Sendable {
 	private var transactionHeld = false
 	private var seenAlertIds: Set<String> = []
 	private var lastPersistedState: Data?
+	private var stateMutationGeneration: UInt64 = 1
+	private var lastPersistedGeneration: UInt64 = 0
+	private var lastMaintenanceGeneration: UInt64 = 0
+	private var lastSnapshotHadActiveState = false
+	private var lastSnapshotCounts: (windows: Int, sessions: Int, lockedCacheProjects: Int, alerts: Int) = (0, 0, 0, 0)
+	private var relayHasActiveSessions = false
+	private var relayDrainPollsRemaining = 0
+	private static let relayPostCloseDrainPolls = 3
+	private var maintenanceCoreTickCount = 0
+	private var persistentStateExportCount = 0
 	private var cachedProjects: [String: CachedProjectState] = [:]
 	private struct CacheEpochToken: Equatable {
 		let global: UInt64
@@ -141,8 +151,8 @@ final class AgentService: @unchecked Sendable {
 		self.agentVersion = agentVersion
 		self.core = try AgentCoreEngine()
 		self.keychain = keychain
-		self.approvals = AgentApprovalCoordinator(core: core)
 		self.listeners = AgentListenerManager()
+		self.approvals = AgentApprovalCoordinator(core: core)
 		self.relayClient = AgentRelayClient(
 			onUnixDial: { [weak listeners] sessionId, bindingId, socketPath in
 				listeners?.dialAllowlistedUnixSocket(sessionId: sessionId, bindingId: bindingId, socketPath: socketPath) ?? -1
@@ -151,7 +161,40 @@ final class AgentService: @unchecked Sendable {
 				self?.regrantSessionsAfterRelayRestart()
 			}
 		)
+		self.approvals.setOnCoreStateMutated { [weak self] in
+			self?.markCoreStateMutated()
+		}
 		loadPersistentStateFromKeychain()
+	}
+
+	var maintenanceCoreTickCountForTesting: Int {
+		stateLock.withLock { maintenanceCoreTickCount }
+	}
+
+	var persistentStateExportCountForTesting: Int {
+		stateLock.withLock { persistentStateExportCount }
+	}
+
+	func flushPersistenceForTesting() {
+		persistQueue.sync {}
+	}
+
+	private func markCoreStateMutated(relaySessionActive: Bool? = nil, scheduleRelayDrain: Bool = false) {
+		stateLock.withLock {
+			stateMutationGeneration &+= 1
+			if let relaySessionActive {
+				if relayHasActiveSessions && !relaySessionActive {
+					relayDrainPollsRemaining = max(relayDrainPollsRemaining, Self.relayPostCloseDrainPolls)
+				}
+				relayHasActiveSessions = relaySessionActive
+				if relaySessionActive {
+					relayDrainPollsRemaining = max(relayDrainPollsRemaining, Self.relayPostCloseDrainPolls)
+				}
+			}
+			if scheduleRelayDrain {
+				relayDrainPollsRemaining = max(relayDrainPollsRemaining, Self.relayPostCloseDrainPolls)
+			}
+		}
 	}
 
 	func start() {
@@ -261,13 +304,14 @@ final class AgentService: @unchecked Sendable {
 				// `cancel_session_queries`, `session_log`, `notice`) to `fastQueue` so
 				// they are never starved behind 115s Touch ID prompts.
 				let boxedEvent = SendableXPCObject(raw: event)
-				if self.isFastControlCLIMessage(event) {
+				let classified = self.classifyCLIMessage(event)
+				if classified?.isFastControl == true {
 					self.fastQueue.async {
-						self.handlePeerMessage(boxedEvent.raw, on: boxedPeer.raw, state: peerState)
+						self.handlePeerMessage(boxedEvent.raw, on: boxedPeer.raw, state: peerState, predecodedRoot: classified?.root)
 					}
 				} else {
 					self.blockingWorkerOps.addOperation {
-						self.handlePeerMessage(boxedEvent.raw, on: boxedPeer.raw, state: peerState)
+						self.handlePeerMessage(boxedEvent.raw, on: boxedPeer.raw, state: peerState, predecodedRoot: classified?.root)
 					}
 				}
 			}
@@ -285,48 +329,70 @@ final class AgentService: @unchecked Sendable {
 		"notice",
 	]
 
+	private struct ClassifiedCLIMessage: @unchecked Sendable {
+		let root: [String: Any]
+		let isFastControl: Bool
+	}
+
 	/// Fails closed toward `blockingWorkerOps`: only small, explicitly verified
 	/// non-blocking control RPCs run on `fastQueue`, so sorted-key or large
 	/// `keychain_batch` / `open_session` messages can never bypass the bounded worker queue.
-	private func isFastControlCLIMessage(_ message: xpc_object_t) -> Bool {
+	/// Returns the decoded JSON dictionary so `handlePeerMessage` avoids parsing it twice.
+	private func classifyCLIMessage(_ message: xpc_object_t) -> ClassifiedCLIMessage? {
 		var length = 0
 		guard let ptr = xpc_dictionary_get_data(message, Self.payloadKey, &length),
 			length > 0,
 			length <= 4096
 		else {
-			return false
+			return nil
 		}
 		let payload = Data(bytesNoCopy: UnsafeMutableRawPointer(mutating: ptr), count: length, deallocator: .none)
 		guard let obj = try? JSONSerialization.jsonObject(with: payload) as? [String: Any],
 			let reqType = obj["type"] as? String
 		else {
-			return false
+			return nil
 		}
-		return Self.fastControlMessageTypes.contains(reqType)
+		return ClassifiedCLIMessage(
+			root: obj,
+			isFastControl: Self.fastControlMessageTypes.contains(reqType)
+		)
+	}
+
+	func classifyCLIMessageForTesting(_ message: xpc_object_t) -> (type: String, isFastControl: Bool)? {
+		guard let classified = classifyCLIMessage(message),
+			let reqType = classified.root["type"] as? String
+		else { return nil }
+		return (reqType, classified.isFastControl)
 	}
 
 	private func handlePeerMessage(
 		_ message: xpc_object_t,
 		on peer: xpc_connection_t,
-		state: PeerConnectionState
+		state: PeerConnectionState,
+		predecodedRoot: [String: Any]? = nil
 	) {
-		var length = 0
-		guard let ptr = xpc_dictionary_get_data(message, Self.payloadKey, &length),
-			length > 0,
-			length <= Self.maxWirePayloadBytes
-		else {
-			sendReply(to: message, on: peer, json: makeHelloErrorResponse(code: "helper_incompatible", message: "Empty or oversized broker payload."))
-			return
-		}
-		let payload = Data(bytes: ptr, count: length)
-		guard let root = try? JSONSerialization.jsonObject(with: payload) as? [String: Any] else {
-			sendReply(to: message, on: peer, json: makeHelloErrorResponse(code: "helper_incompatible", message: "Malformed JSON payload."))
-			return
-		}
-
-		if state.isManageChannel {
-			handleManageChannelMessage(root, rawPayload: payload, message: message, on: peer, state: state)
-			return
+		let root: [String: Any]
+		if !state.isManageChannel, let predecodedRoot {
+			root = predecodedRoot
+		} else {
+			var length = 0
+			guard let ptr = xpc_dictionary_get_data(message, Self.payloadKey, &length),
+				length > 0,
+				length <= Self.maxWirePayloadBytes
+			else {
+				sendReply(to: message, on: peer, json: makeHelloErrorResponse(code: "helper_incompatible", message: "Empty or oversized broker payload."))
+				return
+			}
+			let payload = Data(bytes: ptr, count: length)
+			guard let parsed = try? JSONSerialization.jsonObject(with: payload) as? [String: Any] else {
+				sendReply(to: message, on: peer, json: makeHelloErrorResponse(code: "helper_incompatible", message: "Malformed JSON payload."))
+				return
+			}
+			if state.isManageChannel {
+				handleManageChannelMessage(parsed, rawPayload: payload, message: message, on: peer, state: state)
+				return
+			}
+			root = parsed
 		}
 
 		let identity = state.resolveIdentity(for: peer)
@@ -525,8 +591,9 @@ final class AgentService: @unchecked Sendable {
 		let nowMs = Self.nowMs()
 		do {
 			let effData = try core.handleManage(json: rawPayload, nowMs: nowMs)
+			markCoreStateMutated()
 			if let eff = try? JSONSerialization.jsonObject(with: effData) as? [String: Any] {
-				applyCoreEffects(eff)
+				_ = applyCoreEffects(eff)
 				pruneStaleApprovalContexts(nowMs: nowMs)
 				if let responseObj = eff["response"] as? [String: Any] {
 					sendReply(to: message, on: peer, json: responseObj)
@@ -1172,6 +1239,7 @@ final class AgentService: @unchecked Sendable {
 			)
 		}
 
+		markCoreStateMutated()
 		updateIdleTransaction(nowMs: nowMs)
 		return [
 			"type": "keychain_batch",
@@ -1436,6 +1504,7 @@ final class AgentService: @unchecked Sendable {
 			let clearReq: [String: Any] = ["action": "clear_locked_screen_cache", "vault_id": vaultId]
 			if let data = try? JSONSerialization.data(withJSONObject: clearReq) {
 				_ = try? core.handleManage(json: data, nowMs: nowMs)
+				markCoreStateMutated()
 			}
 			return
 		}
@@ -1541,6 +1610,7 @@ final class AgentService: @unchecked Sendable {
 				scopedAccounts: scoped,
 				overridesPresence: overridesPresence
 			)
+			markCoreStateMutated()
 			updateIdleTransaction(nowMs: nowMs)
 		}
 	}
@@ -2353,6 +2423,7 @@ final class AgentService: @unchecked Sendable {
 			return Self.makeErrorResponse(type: "open_session", code: "relay_unavailable", message: "Failed to assemble opened session response.")
 		}
 
+		markCoreStateMutated(relaySessionActive: true)
 		persistStateIfChanged()
 		updateIdleTransaction(nowMs: nowMs)
 		return [
@@ -2371,6 +2442,7 @@ final class AgentService: @unchecked Sendable {
 		else {
 			return Self.makeErrorResponse(type: "renew_session", code: "session_not_found", message: "Failed to renew session.")
 		}
+		markCoreStateMutated()
 		resp["type"] = "renew_session"
 		return resp
 	}
@@ -2394,6 +2466,7 @@ final class AgentService: @unchecked Sendable {
 			}
 			listeners.releaseSession(sid)
 		}
+		markCoreStateMutated(scheduleRelayDrain: true)
 		persistStateIfChanged()
 		updateIdleTransaction(nowMs: nowMs)
 		resp["type"] = "close_session"
@@ -2454,14 +2527,65 @@ final class AgentService: @unchecked Sendable {
 
 	func runMaintenanceTick() {
 		let nowMs = Self.nowMs()
+		let tickState = stateLock.withLock {
+			(
+				needsFullMaintenance: lastMaintenanceGeneration != stateMutationGeneration
+					|| lastSnapshotHadActiveState
+					|| transactionHeld
+					|| lastPersistedState == nil
+					|| lastPersistedGeneration != stateMutationGeneration,
+				shouldPollRelay: relayHasActiveSessions || relayDrainPollsRemaining > 0,
+				capturedGeneration: stateMutationGeneration,
+				connections: activeConnectionCount,
+				idleSeconds: Date().timeIntervalSince(lastActivityAt)
+			)
+		}
+		let hasApprovalState = approvals.hasActiveState
+		let idleExitDue = tickState.connections == 0 && tickState.idleSeconds >= Self.idleExitTimeoutSeconds
+
+		guard tickState.needsFullMaintenance || tickState.shouldPollRelay || hasApprovalState || idleExitDue else {
+			return
+		}
+
+		stateLock.withLock { maintenanceCoreTickCount += 1 }
+
+		var tickHadEffects = false
 		if let tickData = try? core.tick(nowMs: nowMs),
 			let tickObj = try? JSONSerialization.jsonObject(with: tickData) as? [String: Any]
 		{
-			applyCoreEffects(tickObj)
+			tickHadEffects = applyCoreEffects(tickObj)
 		}
-		pollRelayEvents(nowMs: nowMs)
-		persistStateIfChanged()
+		if tickHadEffects {
+			markCoreStateMutated()
+		}
+
+		let recordedRelayEvents = pollRelayEvents(nowMs: nowMs)
+		if recordedRelayEvents {
+			markCoreStateMutated()
+		}
+
 		let snapshot = fetchStateSnapshot(nowMs: nowMs)
+		let snapshotCounts = Self.snapshotSummaryCounts(snapshot)
+		let hasActiveState = snapshotCounts.windows > 0 || snapshotCounts.sessions > 0 || snapshotCounts.lockedCacheProjects > 0
+		let snapshotChanged: Bool = stateLock.withLock {
+			let changed = snapshotCounts != lastSnapshotCounts
+			lastSnapshotCounts = snapshotCounts
+			let hadRelaySessions = relayHasActiveSessions
+			relayHasActiveSessions = snapshotCounts.sessions > 0
+			if hadRelaySessions && !relayHasActiveSessions {
+				relayDrainPollsRemaining = max(relayDrainPollsRemaining, Self.relayPostCloseDrainPolls)
+			}
+			lastSnapshotHadActiveState = hasActiveState
+			if changed {
+				stateMutationGeneration &+= 1
+			} else if stateMutationGeneration == tickState.capturedGeneration && !tickHadEffects && !recordedRelayEvents {
+				lastMaintenanceGeneration = tickState.capturedGeneration
+			}
+			return changed
+		}
+		_ = snapshotChanged
+
+		persistStateIfChanged()
 		pruneStaleApprovalContexts(snapshot: snapshot)
 		checkSecurityAlertsForNotifications(snapshot: snapshot)
 		updateIdleTransaction(snapshot: snapshot)
@@ -2478,9 +2602,10 @@ final class AgentService: @unchecked Sendable {
 					approvals.dismissPrompts(dismissed, outcome: .cancelled)
 				}
 			} else {
-				applyCoreEffects(effObj)
+				_ = applyCoreEffects(effObj)
 			}
 		}
+		markCoreStateMutated()
 		if event == .systemWillSleep || event == .fastUserSwitchedOut || event == .sessionLoggingOut {
 			approvals.invalidateAllWindows()
 			invalidateAllCachedProjects()
@@ -2490,7 +2615,7 @@ final class AgentService: @unchecked Sendable {
 		if event == .sessionLoggingOut {
 			_ = try? relayClient.revokeAll()
 			listeners.closeAll()
-			persistStateIfChanged(sync: true)
+			persistStateIfChanged(sync: true, force: true)
 			Darwin._exit(0)
 		}
 		persistStateIfChanged()
@@ -2506,6 +2631,7 @@ final class AgentService: @unchecked Sendable {
 		else {
 			return
 		}
+		var appliedAny = false
 		for item in grants {
 			guard let sessionId = item["sessionId"] as? String,
 				let blobIdx = item["relayGrantFrameBlob"] as? Int,
@@ -2519,15 +2645,24 @@ final class AgentService: @unchecked Sendable {
 					Darwin.close(fd)
 				}
 			}
-			_ = try? relayClient.applyGrant(frame: frame, listenerFds: fds)
+			if (try? relayClient.applyGrant(frame: frame, listenerFds: fds)) != nil {
+				appliedAny = true
+			}
+		}
+		if appliedAny {
+			markCoreStateMutated(relaySessionActive: true)
 		}
 	}
 
-	private func applyCoreEffects(_ obj: [String: Any]) {
+	@discardableResult
+	private func applyCoreEffects(_ obj: [String: Any]) -> Bool {
+		var didAct = false
 		if let dismissed = obj["dismissedPromptIds"] as? [String], !dismissed.isEmpty {
+			didAct = true
 			approvals.dismissPrompts(dismissed, outcome: .cancelled)
 		}
 		if let revokes = obj["relayRevokes"] as? [[String: Any]], !revokes.isEmpty {
+			didAct = true
 			for revoke in revokes {
 				if let data = try? JSONSerialization.data(withJSONObject: revoke) {
 					_ = try? relayClient.revokeSession(requestJSON: data)
@@ -2536,22 +2671,48 @@ final class AgentService: @unchecked Sendable {
 					listeners.releaseSession(sid)
 				}
 			}
+			markCoreStateMutated(scheduleRelayDrain: true)
 		}
+		return didAct
 	}
 
-	private func pollRelayEvents(nowMs: UInt64) {
+	private func pollRelayEvents(nowMs: UInt64) -> Bool {
+		guard relayClient.isConnected else {
+			stateLock.withLock {
+				relayHasActiveSessions = false
+				relayDrainPollsRemaining = 0
+			}
+			return false
+		}
+		let shouldPoll = stateLock.withLock {
+			relayHasActiveSessions || relayDrainPollsRemaining > 0
+		}
+		guard shouldPoll else { return false }
 		guard let data = try? relayClient.pollEvents(maxEvents: 256),
 			let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-			let events = obj["events"] as? [[String: Any]],
-			!events.isEmpty
+			let events = obj["events"] as? [[String: Any]]
 		else {
-			return
+			return false
+		}
+		guard !events.isEmpty else {
+			stateLock.withLock {
+				if !relayHasActiveSessions && relayDrainPollsRemaining > 0 {
+					relayDrainPollsRemaining -= 1
+				}
+			}
+			return false
 		}
 		for event in events {
 			if let eventData = try? JSONSerialization.data(withJSONObject: event) {
 				_ = try? core.recordRelayEvent(json: eventData, nowMs: nowMs)
 			}
 		}
+		stateLock.withLock {
+			if !relayHasActiveSessions {
+				relayDrainPollsRemaining = max(relayDrainPollsRemaining, 2)
+			}
+		}
+		return true
 	}
 
 	private func loadPersistentStateFromKeychain() {
@@ -2566,14 +2727,35 @@ final class AgentService: @unchecked Sendable {
 			_ = try? core.importPersistentState(json: data)
 			stateLock.withLock {
 				lastPersistedState = data
+				lastPersistedGeneration = stateMutationGeneration
 			}
 		}
 	}
 
-	private func persistStateIfChanged(sync: Bool = false) {
+	private func persistStateIfChanged(sync: Bool = false, force: Bool = false) {
+		let shouldDispatch = stateLock.withLock {
+			force || lastPersistedState == nil || lastPersistedGeneration != stateMutationGeneration
+		}
+		guard shouldDispatch else { return }
+
 		let work: @Sendable () -> Void = { [weak self] in
-			guard let self, let exported = try? self.core.exportPersistentState() else { return }
-			let alreadyPersisted = self.stateLock.withLock { self.lastPersistedState == exported }
+			guard let self else { return }
+			let capturedGeneration: UInt64? = self.stateLock.withLock {
+				guard force || self.lastPersistedState == nil || self.lastPersistedGeneration != self.stateMutationGeneration else {
+					return nil
+				}
+				self.persistentStateExportCount += 1
+				return self.stateMutationGeneration
+			}
+			guard let capturedGeneration else { return }
+			guard let exported = try? self.core.exportPersistentState() else { return }
+			let alreadyPersisted = self.stateLock.withLock { () -> Bool in
+				if self.lastPersistedState == exported {
+					self.lastPersistedGeneration = capturedGeneration
+					return true
+				}
+				return false
+			}
 			guard !alreadyPersisted else { return }
 			let secret = AgentSecretBytes(copying: exported)
 			do {
@@ -2590,9 +2772,10 @@ final class AgentService: @unchecked Sendable {
 				)
 				self.stateLock.withLock {
 					self.lastPersistedState = exported
+					self.lastPersistedGeneration = capturedGeneration
 				}
 			} catch {
-				// Leave `lastPersistedState` untouched so the next tick retries.
+				// Leave `lastPersistedState` and `lastPersistedGeneration` untouched so the next tick retries.
 			}
 		}
 		if sync {
@@ -2680,7 +2863,8 @@ final class AgentService: @unchecked Sendable {
 			let effData = try? core.handleManage(json: data, nowMs: nowMs),
 			let effObj = try? JSONSerialization.jsonObject(with: effData) as? [String: Any]
 		{
-			applyCoreEffects(effObj)
+			_ = applyCoreEffects(effObj)
+			markCoreStateMutated()
 			persistStateIfChanged()
 		}
 	}
@@ -2756,8 +2940,15 @@ final class AgentService: @unchecked Sendable {
 	}
 
 	private func updateIdleTransaction(snapshot: [String: Any]?) {
-		let keepAlive = Self.hasActiveState(snapshot: snapshot)
+		let counts = Self.snapshotSummaryCounts(snapshot)
+		let keepAlive = counts.windows > 0 || counts.sessions > 0 || counts.lockedCacheProjects > 0
 		let action: Int = stateLock.withLock {
+			let hadRelaySessions = relayHasActiveSessions
+			relayHasActiveSessions = counts.sessions > 0
+			if hadRelaySessions && !relayHasActiveSessions {
+				relayDrainPollsRemaining = max(relayDrainPollsRemaining, Self.relayPostCloseDrainPolls)
+			}
+			lastSnapshotHadActiveState = keepAlive
 			if keepAlive && !transactionHeld {
 				transactionHeld = true
 				return 1
@@ -2784,16 +2975,22 @@ final class AgentService: @unchecked Sendable {
 		else {
 			return
 		}
-		persistStateIfChanged(sync: true)
+		persistStateIfChanged(sync: true, force: true)
 		Darwin._exit(0)
 	}
 
-	private static func hasActiveState(snapshot: [String: Any]?) -> Bool {
-		guard let snap = snapshot else { return false }
+	private static func snapshotSummaryCounts(_ snapshot: [String: Any]?) -> (windows: Int, sessions: Int, lockedCacheProjects: Int, alerts: Int) {
+		guard let snap = snapshot else { return (0, 0, 0, 0) }
 		let windows = (snap["windows"] as? [Any])?.count ?? 0
 		let sessions = (snap["sessions"] as? [Any])?.count ?? 0
 		let lockedCacheProjects = (snap["lockedCacheProjects"] as? Int) ?? 0
-		return windows > 0 || sessions > 0 || lockedCacheProjects > 0
+		let alerts = (snap["alerts"] as? [Any])?.count ?? 0
+		return (windows, sessions, lockedCacheProjects, alerts)
+	}
+
+	private static func hasActiveState(snapshot: [String: Any]?) -> Bool {
+		let counts = snapshotSummaryCounts(snapshot)
+		return counts.windows > 0 || counts.sessions > 0 || counts.lockedCacheProjects > 0
 	}
 
 	private func recordActivity() {
@@ -2985,6 +3182,7 @@ final class AgentService: @unchecked Sendable {
 		let clearReq: [String: Any] = ["action": "clear_locked_screen_cache", "vault_id": vaultId]
 		if let data = try? JSONSerialization.data(withJSONObject: clearReq) {
 			_ = try? core.handleManage(json: data, nowMs: nowMs)
+			markCoreStateMutated()
 		}
 	}
 

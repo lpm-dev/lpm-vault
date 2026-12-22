@@ -3,6 +3,7 @@ import Foundation
 import LocalAuthentication
 import Security
 import Testing
+import XPC
 @testable import LPMVaultAgent
 
 @Suite("Agent core, peer security, projection, and listener ownership", .serialized)
@@ -2231,5 +2232,87 @@ struct AgentCoreAndSecurityTests {
 		#expect(pg["kind"] as? String == "postgresql")
 		#expect(pg["hosts"] as? [String] == ["db.example.com"])
 		#expect(pg["pathPolicySummary"] as? String == "database analytics as analytics_ro (PostgreSQL proxy)")
+	}
+
+	@Test("idle maintenance ticks skip redundant core ticks and persistent state exports until state mutates")
+	func idleMaintenanceTicksSkipRedundantWorkUntilStateMutates() throws {
+		let fakeKeychain = InspectFakeKeychain()
+		let service = try AgentService(agentVersion: "1.3.1", keychain: fakeKeychain)
+
+		// Initial startup tick performs one maintenance pass and exports initial state.
+		service.runMaintenanceTick()
+		service.flushPersistenceForTesting()
+		#expect(service.maintenanceCoreTickCountForTesting == 1)
+		#expect(service.persistentStateExportCountForTesting == 1)
+
+		// Subsequent idle ticks perform zero core ticks and zero persistent-state exports.
+		for _ in 0..<50 {
+			service.runMaintenanceTick()
+		}
+		service.flushPersistenceForTesting()
+		#expect(service.maintenanceCoreTickCountForTesting == 1)
+		#expect(service.persistentStateExportCountForTesting == 1)
+
+		// A state-mutating notice marks state dirty so the next tick runs and exports once.
+		let identity = AgentPeerIdentity(
+			pid: 4242,
+			auditSessionId: 100001,
+			desktopSessionId: "501-100001",
+			isGraphicalDesktopSession: true,
+			signedClientVersion: "0.91.0",
+			appLabel: "Terminal",
+			agentQualifier: nil
+		)
+		service.processNoticeForTesting([
+			"type": "notice",
+			"notice": "project_changed",
+			"home": ["homeDigest": String(repeating: "d", count: 64)],
+			"vaultId": "vault-idle-test",
+		], identity: identity)
+		service.runMaintenanceTick()
+		service.flushPersistenceForTesting()
+		#expect(service.maintenanceCoreTickCountForTesting == 2)
+		#expect(service.persistentStateExportCountForTesting == 2)
+
+		// Once clean and idle again, further ticks short-circuit cleanly.
+		for _ in 0..<10 {
+			service.runMaintenanceTick()
+		}
+		service.flushPersistenceForTesting()
+		#expect(service.maintenanceCoreTickCountForTesting == 2)
+		#expect(service.persistentStateExportCountForTesting == 2)
+	}
+
+	@Test("CLI message classification routes fast-control RPCs and fails closed for blocking or oversized payloads")
+	func cliMessageClassificationRoutesAndFailsClosed() throws {
+		let service = try AgentService(agentVersion: "1.3.1", keychain: InspectFakeKeychain())
+
+		func makeXPCMessage(data: Data) -> xpc_object_t {
+			let msg = xpc_dictionary_create(nil, nil, 0)
+			data.withUnsafeBytes { bytes in
+				if let base = bytes.baseAddress, bytes.count > 0 {
+					xpc_dictionary_set_data(msg, "payload", base, bytes.count)
+				}
+			}
+			return msg
+		}
+
+		for fastType in ["hello", "renew_session", "close_session", "session_status", "cancel_session_queries", "session_log", "notice"] {
+			let data = try JSONSerialization.data(withJSONObject: ["type": fastType])
+			let result = service.classifyCLIMessageForTesting(makeXPCMessage(data: data))
+			#expect(result?.type == fastType)
+			#expect(result?.isFastControl == true)
+		}
+
+		for blockingType in ["keychain_batch", "open_session", "inspect_bindings"] {
+			let data = try JSONSerialization.data(withJSONObject: ["type": blockingType])
+			let result = service.classifyCLIMessageForTesting(makeXPCMessage(data: data))
+			#expect(result?.type == blockingType)
+			#expect(result?.isFastControl == false)
+		}
+
+		let oversized = Data(("{\"type\":\"hello\",\"pad\":\"" + String(repeating: "x", count: 4200) + "\"}").utf8)
+		#expect(service.classifyCLIMessageForTesting(makeXPCMessage(data: oversized)) == nil)
+		#expect(service.classifyCLIMessageForTesting(makeXPCMessage(data: Data("not-json".utf8))) == nil)
 	}
 }

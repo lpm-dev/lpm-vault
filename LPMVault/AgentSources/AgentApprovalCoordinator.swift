@@ -60,6 +60,7 @@ final class AgentApprovalCoordinator: @unchecked Sendable {
 	private let core: AgentCoreEngine
 	private let nowProvider: @Sendable () -> UInt64
 	private let lock = NSLock()
+	private var onCoreStateMutated: (@Sendable () -> Void)?
 	private var activePrompts: [String: ActivePrompt] = [:]
 	private var promptByWaiterId: [String: String] = [:]
 	private var contextsByWindowId: [String: LAContext] = [:]
@@ -74,6 +75,19 @@ final class AgentApprovalCoordinator: @unchecked Sendable {
 	) {
 		self.core = core
 		self.nowProvider = nowProvider
+	}
+
+	func setOnCoreStateMutated(_ handler: (@Sendable () -> Void)?) {
+		lock.withLock { onCoreStateMutated = handler }
+	}
+
+	private func notifyCoreStateMutated() {
+		let handler = lock.withLock { onCoreStateMutated }
+		handler?()
+	}
+
+	var hasActiveState: Bool {
+		lock.withLock { !contextsByWindowId.isEmpty || !activePrompts.isEmpty }
 	}
 
 	func context(forWindowId windowId: String) -> LAContext? {
@@ -141,6 +155,7 @@ final class AgentApprovalCoordinator: @unchecked Sendable {
 			let parsed = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
 			let ids = parsed["dismissedPromptIds"] as? [String]
 		{
+			notifyCoreStateMutated()
 			dismissed = ids
 		} else {
 			dismissed = []
@@ -298,6 +313,7 @@ final class AgentApprovalCoordinator: @unchecked Sendable {
 		if let dismissed = resp["dismissedPromptIds"] as? [String], !dismissed.isEmpty {
 			dismissPrompts(dismissed, outcome: .cancelled)
 		}
+		notifyCoreStateMutated()
 
 		switch decision {
 		case "approved":
@@ -429,6 +445,7 @@ final class AgentApprovalCoordinator: @unchecked Sendable {
 						let resolved = parsed["resolved"] as? [String: Any],
 						let windowId = resolved["windowId"] as? String
 					{
+						self.notifyCoreStateMutated()
 						self.finishPrompt(
 							promptId: promptId,
 							approved: true,
@@ -437,6 +454,7 @@ final class AgentApprovalCoordinator: @unchecked Sendable {
 							outcome: .approved(windowId: windowId)
 						)
 					} else {
+						self.notifyCoreStateMutated()
 						boxedCtx.raw.invalidate()
 						self.finishPrompt(promptId: promptId, approved: false, context: boxedCtx.raw, outcome: .cancelled)
 					}
@@ -452,6 +470,7 @@ final class AgentApprovalCoordinator: @unchecked Sendable {
 					let startsDeclineCooldown = (laCode == .userCancel || laCode == .authenticationFailed || error == nil)
 					if startsDeclineCooldown {
 						_ = try? self.core.resolvePrompt(promptId: promptId, approved: false, nowMs: nowMs)
+						self.notifyCoreStateMutated()
 						self.finishPrompt(promptId: promptId, approved: false, context: boxedCtx.raw, outcome: .declined(retryAfterSecs: 60))
 					} else {
 						let waiterIds: [String] = self.lock.withLock {
@@ -460,6 +479,7 @@ final class AgentApprovalCoordinator: @unchecked Sendable {
 						for wid in waiterIds {
 							_ = try? self.core.cancelWaiter(waiterId: wid)
 						}
+						self.notifyCoreStateMutated()
 						self.finishPrompt(promptId: promptId, approved: false, context: boxedCtx.raw, outcome: .cancelled)
 					}
 				}
@@ -473,6 +493,8 @@ final class AgentApprovalCoordinator: @unchecked Sendable {
 				if !ctx.canEvaluatePolicy(policy, error: &canEvalError) {
 					let waiterIds: [String] = lock.withLock { activePrompts[promptId]?.waiters.map(\.waiterId) ?? [] }
 					for wid in waiterIds { _ = try? core.cancelWaiter(waiterId: wid) }
+					notifyCoreStateMutated()
+					ctx.invalidate()
 					let msg = canEvalError?.localizedDescription ?? "Authentication unavailable"
 					finishPrompt(promptId: promptId, approved: false, context: ctx, outcome: .unavailable(msg))
 					return leaderStillRegistered ? .unavailable(msg) : waiter.outcome
