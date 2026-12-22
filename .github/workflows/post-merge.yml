@@ -17,6 +17,7 @@ jobs:
     with:
       shard: 1/1
       diagnostics: ui-test-diagnostics
+      cooperative: true
   release:
     name: Universal release bundle verification
     uses: ./.github/workflows/release-bundle.yml

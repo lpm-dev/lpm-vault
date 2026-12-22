@@ -28,6 +28,8 @@ def failures(results):
             accepted[name].add('skipped')
     if decided.get('engine') == 'false':
         accepted['engine'].add('skipped')
+    if decided.get('release') == 'false':
+        accepted['release'].add('skipped')
     failed = [name for name in sorted(REQUIRED) if (results.get(name) or {}).get('result') not in accepted[name]]
     return failed + sorted(results.keys() - REQUIRED)
 
@@ -39,9 +41,11 @@ def main():
         raise SystemExit('Required macOS jobs did not succeed: ' + ', '.join(failed))
     skipped = {name for name in MACOS if results[name]['result'] == 'skipped'}
     if skipped == MACOS:
-        print(f'{plan(results).get("run")} passed Swift tests and release verification on this same tree, so they were not run again.')
+        print(f'{plan(results).get("run")} passed macOS checks on this same tree, so they were not run again.')
     elif skipped:
-        print('Swift tests and release verification passed. Nothing changed the bundled engine, so it was not rebuilt.')
+        ran = ', '.join(sorted(MACOS - skipped))
+        omitted = ', '.join(sorted(skipped))
+        print(f'Passed macOS jobs: {ran}. Skipped by plan: {omitted}.')
     else:
         print('Swift tests, engine reproduction, and release verification passed.')
 

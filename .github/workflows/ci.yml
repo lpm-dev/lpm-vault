@@ -27,6 +27,8 @@ jobs:
       actions: read
     outputs:
       engine: ${{ steps.engine.outputs.needed }}
+      release: ${{ steps.release.outputs.needed }}
+      tooling: ${{ steps.release.outputs.tooling }}
       verified: ${{ steps.passed.outputs.verified }}
       run: ${{ steps.passed.outputs.run }}
     steps:
@@ -42,6 +44,11 @@ jobs:
         env:
           BASE: ${{ github.event.merge_group.base_sha }}
         run: python3 LPMVault/Scripts/engine-changes.py --event "$GITHUB_EVENT_NAME" --github-output "$GITHUB_OUTPUT" ${BASE:+"$BASE"}
+      - name: Find changes the release bundle needs to check
+        id: release
+        env:
+          BASE: ${{ github.event.merge_group.base_sha }}
+        run: python3 LPMVault/Scripts/release-changes.py --event "$GITHUB_EVENT_NAME" --github-output "$GITHUB_OUTPUT" ${BASE:+"$BASE"}
       # A pull request queued before main moves again merges as the tree its
       # own run checked, and the macOS jobs would only repeat.
       - name: Find a pull request run that passed this tree
@@ -58,7 +65,7 @@ jobs:
     with:
       shard: rest
       diagnostics: macos-test-diagnostics
-      cooperative: true
+      cooperative: ${{ !(github.event_name == 'pull_request' || github.event_name == 'merge_group') }}
   engine:
     name: Bundled env engine reproduction
     needs: plan
@@ -109,10 +116,11 @@ jobs:
   release:
     name: ${{ (github.event_name == 'pull_request' || github.event_name == 'merge_group') && 'arm64' || 'Universal' }} release bundle verification
     needs: plan
-    if: needs.plan.outputs.verified != 'true'
+    if: needs.plan.outputs.verified != 'true' && needs.plan.outputs.release == 'true'
     uses: ./.github/workflows/release-bundle.yml
     with:
       architectures: ${{ (github.event_name == 'pull_request' || github.event_name == 'merge_group') && 'arm64' || 'arm64 x86_64' }}
+      tooling_tests: ${{ needs.plan.outputs.tooling == 'true' }}
   macos:
     name: macOS tests and release bundle
     needs: [plan, swift, engine, release]

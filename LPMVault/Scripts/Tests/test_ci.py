@@ -18,6 +18,7 @@ def module(name, filename):
 
 cache = module('ci_cache', 'ci-cache-key.py')
 engine = module('engine_changes', 'engine-changes.py')
+release_changes = module('release_changes', 'release-changes.py')
 passed_tree = module('ci_passed_tree', 'ci-passed-tree.py')
 results = module('ci_results', 'ci-results.py')
 retry = module('ci_runner_retry', 'ci-runner-retry.py')
@@ -301,15 +302,18 @@ class RequiredCheckTests(unittest.TestCase):
     JOBS = ['plan', 'swift', 'engine', 'release']
     MACOS = ['swift', 'engine', 'release']
 
-    def passed(self, engine_needed=True):
+    def passed(self, engine_needed=True, release_needed=True):
         results = {name: {'result': 'success', 'outputs': {}} for name in self.JOBS}
-        results['plan']['outputs'] = {'engine': str(engine_needed).lower()}
+        results['plan']['outputs'] = {
+            'engine': str(engine_needed).lower(),
+            'release': str(release_needed).lower(),
+        }
         return results
 
     def verified(self):
         """A merge group's results where a pull request's run passed the same tree."""
         skipped = {name: {'result': 'skipped', 'outputs': {}} for name in self.MACOS}
-        return {**skipped, 'plan': {'result': 'success', 'outputs': {'engine': 'true', 'verified': 'true', 'run': 'https://example.com/run'}}}
+        return {**skipped, 'plan': {'result': 'success', 'outputs': {'engine': 'true', 'release': 'true', 'verified': 'true', 'run': 'https://example.com/run'}}}
 
     def test_every_parallel_job_must_succeed(self):
         passed = self.passed()
@@ -333,6 +337,18 @@ class RequiredCheckTests(unittest.TestCase):
             with self.subTest(outputs=outputs):
                 changed = {**skipped, 'plan': {'result': 'success', 'outputs': outputs}}
                 self.assertEqual(results.failures(changed), ['engine'])
+
+    def test_the_release_bundle_is_skipped_only_when_the_plan_job_says_so(self):
+        skipped = {**self.passed(release_needed=False), 'release': {'result': 'skipped'}}
+        self.assertEqual(results.failures(skipped), [])
+        self.assertEqual(results.failures(self.passed(release_needed=False)), [])
+        for result in ['failure', 'cancelled', None]:
+            with self.subTest(release=result):
+                self.assertEqual(results.failures({**skipped, 'release': {'result': result}}), ['release'])
+        for outputs in [{'release': 'true'}, {'release': ''}, {'release': 'False'}, {}, None]:
+            with self.subTest(outputs=outputs):
+                changed = {**skipped, 'plan': {'result': 'success', 'outputs': outputs}}
+                self.assertEqual(results.failures(changed), ['release'])
 
     def test_a_plan_job_that_did_not_succeed_skips_nothing(self):
         skipped = {**self.passed(engine_needed=False), 'engine': {'result': 'skipped'}}
@@ -904,7 +920,7 @@ class PostMergeTests(unittest.TestCase):
         self.assertEqual(re.findall(r'^  (\w+):$', workflow.split('jobs:\n', 1)[1], re.MULTILINE), ['ui', 'release'])
         ui, release = '\n'.join(job(workflow, 'ui')), '\n'.join(job(workflow, 'release'))
         self.assertIn('    uses: ./.github/workflows/swift-tests.yml\n    with:\n      shard: 1/1\n', ui)
-        self.assertNotIn('cooperative', ui)
+        self.assertIn('      cooperative: true', ui)
         self.assertIn('    uses: ./.github/workflows/release-bundle.yml\n    with:\n      architectures: arm64 x86_64', release)
 
     def test_they_save_the_caches_a_pull_request_restores(self):
@@ -1042,6 +1058,38 @@ class ReleaseBundleCheckTests(unittest.TestCase):
 
     def test_the_universal_check_waits_as_long_as_the_release_build_does(self):
         self.assertGreaterEqual(self.time_limit('release-bundle.yml', 'build'), self.time_limit('release.yml', 'release'))
+
+
+class ReleaseChangeTests(unittest.TestCase):
+    ROOT = Path(__file__).resolve().parents[3]
+
+    def test_routine_edits_to_existing_swift_sources_or_tests_skip_pr_release_bundle(self):
+        for path in ['LPMVault/Sources/Models/VaultStore.swift', 'LPMVault/Tests/VaultStoreTests.swift', 'README.md', 'web/index.html']:
+            with self.subTest(path=path):
+                self.assertIsNone(release_changes.bundle_reason('M', path))
+                self.assertIsNone(release_changes.tooling_reason(path))
+
+    def test_adding_or_removing_swift_sources_triggers_release_bundle_without_tooling_tests(self):
+        for status in ['A', 'D']:
+            for path in ['LPMVault/Sources/NewFeature.swift', 'LPMVault/AgentPackage/Sources/Helper.swift']:
+                with self.subTest(status=status, path=path):
+                    self.assertIsNotNone(release_changes.bundle_reason(status, path))
+                    self.assertIsNone(release_changes.tooling_reason(path))
+
+    def test_scripts_project_and_workflows_trigger_both_bundle_and_tooling_tests(self):
+        for path in ['LPMVault/Scripts/ci-results.py', 'LPMVault/project.yml', 'LPMVault/LPMVault.xcodeproj/project.pbxproj',
+                     'LPMVault/Info.plist', '.github/workflows/release-bundle.yml']:
+            with self.subTest(path=path):
+                self.assertIsNotNone(release_changes.bundle_reason('M', path))
+                self.assertIsNotNone(release_changes.tooling_reason(path))
+
+    def test_workflow_plan_wires_release_and_tooling_outputs(self):
+        workflow = (self.ROOT / '.github/workflows/ci.yml').read_text()
+        self.assertIn('      release: ${{ steps.release.outputs.needed }}\n', workflow)
+        self.assertIn('      tooling: ${{ steps.release.outputs.tooling }}\n', workflow)
+        self.assertIn("    if: needs.plan.outputs.verified != 'true' && needs.plan.outputs.release == 'true'\n", workflow)
+        self.assertIn('      tooling_tests: ${{ needs.plan.outputs.tooling == \'true\' }}\n', workflow)
+        self.assertIn("      cooperative: ${{ !(github.event_name == 'pull_request' || github.event_name == 'merge_group') }}\n", workflow)
 
 
 class SigningWorkflowTests(unittest.TestCase):
