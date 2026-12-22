@@ -471,7 +471,7 @@ extension SharedKeychainStore {
 					if let oldValue = envMap.removeValue(forKey: key) {
 						removed.append(key)
 						if secretKeysInEnv.contains(key), !oldValue.isEmpty {
-							removedOldValues.append(Self.secretBytes(from: oldValue))
+							removedOldValues.append(SecretBytes(utf8: oldValue))
 						}
 					}
 				}
@@ -812,6 +812,14 @@ extension SharedKeychainStore {
 			}
 
 			let original = existing.record.bindings[index]
+			// The caller edited the binding as it stood then; a newer one, changed since by the CLI or
+			// another window, would otherwise take back fields from the older copy.
+			guard original.generation == binding.generation else {
+				throw KeychainStoreError.brokered(
+					code: "brokered.binding_changed",
+					message: "This binding changed since it was opened. Look at it again before saving."
+				)
+			}
 			var replacement = original
 			replacement.label = binding.label
 			replacement.hiddenForm = binding.hiddenForm
@@ -3271,12 +3279,6 @@ extension SharedKeychainStore {
 			if leftOk && rightOk { return true }
 		}
 		return false
-	}
-
-	private static func secretBytes(from string: String) -> SecretBytes {
-		var utf8 = Array(string.utf8)
-		defer { _ = memset_s(&utf8, utf8.count, 0, utf8.count) }
-		return utf8.withUnsafeBytes { SecretBytes(copying: $0) }
 	}
 
 	private func decodeRawEnvironments(_ data: Data) throws -> [String: [String: String]] {

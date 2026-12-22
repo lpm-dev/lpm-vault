@@ -107,6 +107,15 @@ enum AccessibilityTree {
 		}
 
 		/// Whether it's enabled now, which may have changed since it was read.
+		/// Whether VoiceOver reads the element as a heading, which its rotor moves between.
+		var isHeader: Bool { role?.rawValue == "AXHeading" }
+
+		/// Whether the person can select the element's text, and copy it with
+		/// the system's Copy rather than through the app's clipboard guard.
+		var selectsText: Bool {
+			(object as? NSObject)?.responds(to: #selector(NSAccessibilityProtocol.accessibilitySelectedTextRange)) == true
+		}
+
 		var isEnabledNow: Bool {
 			object.isAccessibilityEnabled?() ?? isEnabled
 		}

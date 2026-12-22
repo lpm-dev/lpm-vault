@@ -43,6 +43,9 @@ enum VaultPalette {
 	static let accentHover = adaptive(light: 0x5250DA, dark: 0x5452DC)
 	static let accentPressed = adaptive(light: 0x4542C8, dark: 0x5250D6)
 	static let accentTint = adaptive(light: 0xEEEDFD, dark: 0x2B2946)
+	static let accentTintHover = adaptive(light: 0xE3E2FC, dark: 0x343158)
+	/// The edge of an accent-tinted control, and the line of a route that isn't open yet.
+	static let accentTintEdge = adaptive(light: 0xB3B0F0, dark: 0x5E5AA8)
 	static let accentText = adaptive(light: 0x2E2C8A, dark: 0xD5D4FF)
 	static let accentDeep = adaptive(light: 0x4B48D6, dark: 0xB9B8FF)
 	/// The ring around a control that has keyboard focus.
@@ -61,6 +64,8 @@ enum VaultPalette {
 	static let destructiveFillHover = adaptive(light: 0xCC2B22, dark: 0xFF5F55)
 	static let greenTint = adaptive(light: 0xE4F7E8, dark: 0x1F3326)
 	static let greenTintText = adaptive(light: 0x1A7F37, dark: 0x75DB94)
+	/// The line of a route that's open.
+	static let greenEdge = adaptive(light: 0x8CCB9E, dark: 0x3F7F55)
 	static let orangeTint = adaptive(light: 0xFFF1DE, dark: 0x392C1B)
 	/// A caution's band inside a sheet: quieter than `orangeTint`, edged so it holds its shape.
 	static let cautionFill = adaptive(light: 0xFFF7EC, dark: 0x2A2319)
@@ -171,6 +176,10 @@ enum VaultMetrics {
 	static let readableValueColumn: CGFloat = 206
 	static let environmentValueColumn: CGFloat = 280
 	static let environmentActionsColumn: CGFloat = 142
+	/// Wide enough for "Through LPM → api.cloudflare.com" and a status beside it.
+	static let environmentAccessColumn: CGFloat = 300
+	/// Room for the access's symbol and a short destination.
+	static let environmentAccessColumnMinimum: CGFloat = 150
 	/// The widest a settings-style page's column of cards grows.
 	static let formWidth: CGFloat = 720
 	/// The widest an explanation under a setting runs, for an easy line to read, however wide its card.
@@ -599,6 +608,8 @@ struct VaultBarButton: View {
 	var destructive = false
 	/// Drawn in the accent tint, as while the sheet it opens is showing.
 	var active = false
+	/// Drawn in the accent's light tint, for the step a panel suggests next without making it the default.
+	var tinted = false
 	var disabled = false
 	var height: CGFloat = 28
 	/// Stretches across its container, as a panel's footer actions do.
@@ -612,6 +623,7 @@ struct VaultBarButton: View {
 		if filled { return .white }
 		if destructive { return VaultPalette.redText }
 		if active { return VaultPalette.selectedText }
+		if tinted { return VaultPalette.accentText }
 		return borderless ? VaultPalette.textSecondary : VaultPalette.textPrimary
 	}
 
@@ -621,6 +633,7 @@ struct VaultBarButton: View {
 		if filled && destructive { return hovering ? VaultPalette.destructiveFillHover : VaultPalette.destructiveFill }
 		if filled { return hovering ? VaultPalette.accentHover : VaultPalette.accent }
 		if active { return VaultPalette.selectedFill }
+		if tinted { return hovering ? VaultPalette.accentTintHover : VaultPalette.accentTint }
 		if borderless { return hovering ? VaultPalette.controlHover : .clear }
 		return hovering ? VaultPalette.controlHover : VaultPalette.control
 	}
@@ -633,6 +646,7 @@ struct VaultBarButton: View {
 	private var border: Color {
 		if filled { return .clear }
 		if active { return VaultPalette.selectedBorder }
+		if tinted && !disabled { return VaultPalette.accentTintEdge }
 		if disabled && !borderless { return VaultPalette.divider }
 		return borderless ? .clear : VaultPalette.border
 	}

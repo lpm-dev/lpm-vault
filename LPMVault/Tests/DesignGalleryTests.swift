@@ -365,5 +365,47 @@ extension SheetInteractionTests {
 			#expect(try await smallHost.waitForText("VALUES", exactly: true))
 			try await save(smallHost, "14-small-window", dark: dark)
 		}
+
+		/// Keys that go through LPM: a route with a scope change pending and its
+		/// review, a database route, and a key prepared in lpm.json.
+		@Test("brokerage pages", arguments: [false, true])
+		func brokeragePages(dark: Bool) async throws {
+			let made = try await BrokerRouteFixture.make(agent: SessionsAgentManager(sessions: [
+				SessionsAgentManager.session(vaultId: BrokerRouteFixture.projectID, environment: "live"),
+			]))
+			defer { made.cleanUp() }
+			let store = made.store
+			// Hosted in the background: as the frontmost app, the workspace reloads the project on activation,
+			// which this protected project's test Keychain can't answer as the real one does.
+			let defaults = try #require(UserDefaults(suiteName: "design-gallery-\(UUID().uuidString)"))
+			let host = SheetTestHost(VaultWorkspaceView(store: store).environment(UpdateChecker())
+				.environment(VaultAppearanceSettings(defaults: defaults)).environment(VaultQuitSettings(defaults: defaults))
+				.environment(\.controlActiveState, .key),
+				size: NSSize(width: 1480, height: 840), keepsRequestedSize: true, usesHostingView: true)
+			host.window.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
+			defer { host.window.close() }
+			try #require(try await host.waitUntil { store.workspaceSnapshots[BrokerRouteFixture.projectID] != nil })
+			_ = try await host.clickSidebarEnvironment(".env.live")
+			try await host.click("Inspect Through LPM credential for CLOUDFLARE_API_TOKEN")
+			try #require(try await host.waitForText("lpm.json proposes a new zone"))
+			try #require(try await host.waitForText("1 active session"))
+			try await save(host, "21-route-pending", dark: dark)
+
+			try await host.click("Review change…")
+			let review = try await sheet(of: host)
+			try #require(try await host.waitForText("Approve scope change", in: review))
+			try await save(host, "22-scope-review", dark: dark, window: review)
+			try await host.click("Cancel", in: review)
+			try #require(try await host.waitUntil { host.window.sheets.isEmpty })
+
+			try await host.click("Inspect Through LPM credential for DATABASE_URL")
+			try #require(try await host.waitForText("Connection URL stored"))
+			try await save(host, "23-route-database", dark: dark)
+
+			_ = try await host.clickSidebarEnvironment(".env.dev")
+			try await host.click("Set Value for OPENAI_API_KEY")
+			try #require(try await host.waitForText("Save & allow"))
+			try await save(host, "24-route-prepared", dark: dark)
+		}
 	}
 }

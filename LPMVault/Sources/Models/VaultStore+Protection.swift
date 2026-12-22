@@ -82,6 +82,51 @@ extension VaultStore {
 		}
 	}
 
+	/// Each key's route through LPM in `environment`, by key: its binding, the
+	/// lpm.json request for it, and the state they make together.
+	func brokerRoutes(in environment: String, of project: VaultProject) -> [String: VaultBrokerRoute] {
+		BrokerRoutes.routes(
+			in: environment,
+			project: project,
+			folder: projectFolder(for: project),
+			protection: protectionRecords[project.id],
+			bindings: brokerBindings(for: project.id),
+			schemaOverview: keyDescriptions[project.id]?.schema?.overview
+		)
+	}
+
+	/// For each of `environments`, the keys lpm.json asks for that it neither stores nor brokers, from one read of lpm.json.
+	func unstoredBrokerKeys(in environments: [String], of project: VaultProject) -> [String: Set<String>] {
+		let document = BrokerRequests.loadFromFolder(projectFolder(for: project))
+		guard case .parsed = document else { return [:] }
+		let bindings = brokerBindings(for: project.id)
+		var keys: [String: Set<String>] = [:]
+		for environment in environments {
+			let unstored = BrokerRoutes.unstoredKeys(in: environment, project: project, document: document, bindings: bindings)
+			if !unstored.isEmpty { keys[environment] = unstored }
+		}
+		return keys
+	}
+
+	/// The project's environments where lpm.json asks for a scope an approved binding doesn't have yet.
+	func environmentsWithPendingScopeChanges(of project: VaultProject) -> Set<String> {
+		BrokerRoutes.environmentsWithPendingChanges(
+			project: project,
+			folder: projectFolder(for: project),
+			protection: protectionRecords[project.id],
+			bindings: brokerBindings(for: project.id),
+			schemaOverview: keyDescriptions[project.id]?.schema?.overview
+		)
+	}
+
+	/// How many sessions of the project's environment the Agent has open, nil
+	/// while Vault hasn't heard from the Agent.
+	func activeSessionCount(projectId: String, environment: String) -> Int? {
+		agentSnapshot.map { snapshot in
+			snapshot.sessions.count { $0.vaultId == projectId && $0.environment == environment }
+		}
+	}
+
 	/// Resolves a key's protection badge solely from Vault's authoritative
 	/// `ProtectionRecord` and `ProjectBindingsRecord` (never from `lpm.json`).
 	func protectionBadge(
@@ -594,6 +639,13 @@ extension VaultStore {
 		await refreshAgentState(suppressUnavailableError: true)
 	}
 
+	/// Reads the Agent's state for a view that just appeared, unless a read is already under
+	/// way, whose answer it then shares, so several routes appearing at once ask once.
+	func refreshAgentStateUnlessRefreshing() async {
+		guard activeAgentRefreshCount == 0 else { return }
+		await refreshAgentState(suppressUnavailableError: true)
+	}
+
 	func refreshAgentState(suppressUnavailableError: Bool = false) async {
 		guard isUnlocked else { return }
 		let session = currentVaultSessionGeneration
@@ -622,7 +674,8 @@ extension VaultStore {
 		}
 		switch result {
 		case .success(let snapshot):
-			agentSnapshot = snapshot
+			// An unchanged answer leaves every view that reads it as it is.
+			if agentSnapshot != snapshot { agentSnapshot = snapshot }
 			agentManageError = nil
 		case .failure(let err):
 			if suppressUnavailableError && err == .unavailable {

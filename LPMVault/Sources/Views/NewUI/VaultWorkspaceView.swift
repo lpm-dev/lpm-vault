@@ -947,8 +947,14 @@ struct VaultWorkspaceView: View {
 		}
 		.sheet(item: $brokerConversionTarget) { target in
 			if let project = store.projects.first(where: { $0.id == target.projectId }) {
-				BrokerConversionSheet(store: store, project: project, target: target)
-					.vaultPrivacyProtected(isObscured)
+				switch target.purpose {
+				case .configure:
+					BrokerConversionSheet(store: store, project: project, target: target)
+						.vaultPrivacyProtected(isObscured)
+				case .reviewScopeChange:
+					BrokerScopeReviewSheet(store: store, project: project, target: target)
+						.vaultPrivacyProtected(isObscured)
+				}
 			}
 		}
 	}
@@ -1896,10 +1902,22 @@ struct VaultWorkspaceView: View {
 	}
 
 	private func contentView(_ project: VaultProject, snapshot: VaultWorkspaceSnapshot) -> some View {
-		VaultContentView(
+		let environments = store.orderedEnvironmentNames(for: project)
+		// A table shows one environment's routes; All Keys only needs, for each environment, the keys lpm.json asks for that it doesn't hold.
+		let routes: [String: VaultBrokerRoute] = if case .environment = mode {
+			store.brokerRoutes(in: store.selectedEnvironment, of: project)
+		} else {
+			[:]
+		}
+		let unstored: [String: Set<String>] = if case .matrix = mode {
+			store.unstoredBrokerKeys(in: environments, of: project)
+		} else {
+			[store.selectedEnvironment: Set(routes.filter { $0.value.isUnstored }.keys)]
+		}
+		return VaultContentView(
 			project: project,
 			snapshot: snapshot,
-			environments: store.orderedEnvironmentNames(for: project),
+			environments: environments,
 			selectedEnvironment: store.selectedEnvironment,
 			mode: $mode,
 			filter: $filter,
@@ -2019,13 +2037,9 @@ struct VaultWorkspaceView: View {
 				return map
 			}(),
 			revealedBrokerValuesByEnvironment: revealedBrokerValuesByEnvironment,
-			preparedBrokerKeysByEnvironment: {
-				let doc = BrokerRequests.loadFromFolder(store.projectFolder(for: project))
-				guard case .parsed(_, _, let byEnv) = doc else { return [:] }
-				return byEnv.mapValues { entries in
-					Set(entries.keys.filter { $0 != "*" })
-				}
-			}(),
+			preparedBrokerKeysByEnvironment: unstored,
+			brokerRoutes: routes,
+			showsAccessColumn: store.isProjectProtected(project.id),
 			onSendThroughLPM: store.isProjectProtected(project.id) ? { key, env in
 				brokerConversionTarget = BrokerConversionTarget(
 					projectId: project.id,

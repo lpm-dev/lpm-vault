@@ -374,12 +374,14 @@ struct VaultSidebarView: View {
 
 	private func environmentRows(_ project: VaultProject) -> some View {
 		let environments = store.orderedEnvironmentNames(for: project)
+		let pendingChanges = store.environmentsWithPendingScopeChanges(of: project)
 		return LazyVStack(spacing: 1) {
 			schemaRow(project)
 			historyRow(project)
 
 			ForEach(Array(environments.enumerated()), id: \.element) { index, environment in
-				environmentRow(project, environment: environment, color: VaultPalette.environment(index))
+				environmentRow(project, environment: environment, color: VaultPalette.environment(index),
+					hasPendingChange: pendingChanges.contains(environment))
 			}
 
 			VaultSidebarHoverReader { hovered in
@@ -492,7 +494,7 @@ struct VaultSidebarView: View {
 		.accessibilityAddTraits(selected ? .isSelected : [])
 	}
 
-	private func environmentRow(_ project: VaultProject, environment: String, color: Color) -> some View {
+	private func environmentRow(_ project: VaultProject, environment: String, color: Color, hasPendingChange: Bool) -> some View {
 		let selected = mode == .environment(environment)
 		let target = VaultEnvironmentTarget(projectId: project.id, environment: environment)
 		return VaultSidebarHoverReader { hovered in Button {
@@ -510,6 +512,10 @@ struct VaultSidebarView: View {
 					.lineLimit(1)
 					.truncationMode(.middle)
 				Spacer(minLength: 4)
+				if hasPendingChange {
+					VaultStatusDot(color: VaultPalette.orange)
+						.help("lpm.json proposes a Through LPM scope change to review")
+				}
 				Text("\(project.secretCount(for: environment))")
 					.font(VaultTypography.tabular(11))
 					.foregroundStyle(VaultPalette.textTertiary)
@@ -518,7 +524,8 @@ struct VaultSidebarView: View {
 		}
 		.buttonStyle(.plain) }
 		.accessibilityLabel(VaultProject.displayName(for: environment))
-		.accessibilityValue(project.secretCount(for: environment).counted("secret"))
+		.accessibilityValue([project.secretCount(for: environment).counted("secret"),
+			hasPendingChange ? "scope change to review" : nil].compactMap { $0 }.joined(separator: ", "))
 		.accessibilityAddTraits(selected ? .isSelected : [])
 		.contextMenu {
 			let canEdit = store.canEditValues(of: project.id)

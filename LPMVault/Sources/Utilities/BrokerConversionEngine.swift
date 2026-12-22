@@ -1304,6 +1304,20 @@ enum ApiKeyProviderCatalog {
 		return candidates.first { trimmed.hasPrefix($0) }
 	}
 
+	/// The preset an id names, whether its own or its Rust preset id, as the first preset naming it.
+	static func preset(for id: String?) -> ApiKeyProviderPreset? {
+		id.flatMap { presetsByID[$0] }
+	}
+
+	private static let presetsByID: [String: ApiKeyProviderPreset] = {
+		var byID: [String: ApiKeyProviderPreset] = [:]
+		for preset in presets {
+			if byID[preset.id] == nil { byID[preset.id] = preset }
+			if let rustID = preset.rustPresetId, byID[rustID] == nil { byID[rustID] = preset }
+		}
+		return byID
+	}()
+
 	static let presets: [ApiKeyProviderPreset] = [
 		.init(
 			id: "stripe",

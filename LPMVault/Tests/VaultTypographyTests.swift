@@ -16,6 +16,7 @@ struct VaultTypographyTests {
 		"VaultRawTextReviewSheet.swift": 1,
 		"AddVariableSheet.swift": 1,
 		"VaultInspectorView.swift": 1,
+		"VaultBrokerRouteView.swift": 1,
 		"EnvFileImportReviewSheet.swift": 1,
 		"EnvImportSource.swift": 2,
 		"ConnectCLISheet.swift": 6,

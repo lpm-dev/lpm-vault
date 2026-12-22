@@ -321,6 +321,18 @@ final class SheetTestHost<V: View> {
 		try await clickLater(label, in: targetWindow, region: region, caseInsensitive: caseInsensitive)()
 	}
 
+	/// Clicks `label` once it can be pressed, for a button that a step before
+	/// enables: `click` does nothing on a disabled one, as a person's wouldn't.
+	func clickOnceEnabled(_ label: String, in targetWindow: NSWindow? = nil) async throws {
+		let window = targetWindow ?? self.window
+		let target = try #require(window.contentView)
+		let isEnabled = try await waitUntil {
+			Self.element(saying: label, in: window, of: target, region: nil, options: [])?.isEnabledNow == true
+		}
+		try #require(isEnabled, "\(label) never became enabled")
+		try await click(label, in: targetWindow)
+	}
+
 	/// Finds the element as `click` does and returns the click, for a test
 	/// whose next step can take the element away.
 	func clickLater(_ label: String, in targetWindow: NSWindow? = nil, region: CGRect? = nil, caseInsensitive: Bool = false)
@@ -555,6 +567,15 @@ final class SheetTestHost<V: View> {
 		let field = try #require(textFields(in: root).first { $0.shownPlaceholder == placeholder }, "Missing field \(placeholder)")
 		window.makeFirstResponder(field)
 		let editor = try #require(field.currentEditor() as? NSTextView)
+		editor.insertText(text, replacementRange: NSRange(location: 0, length: editor.string.utf16.count))
+		field.delegate?.controlTextDidChange?(Notification(name: NSControl.textDidChangeNotification, object: field))
+	}
+
+	/// Replaces the text of the field being edited with `text`, as more
+	/// keystrokes do, without the focus moving, which `typeText` moves back.
+	func keepTyping(_ text: String) throws {
+		let editor = try #require(window.firstResponder as? NSTextView, "No field is being edited")
+		let field = try #require(editor.delegate as? NSTextField, "The editor isn't a field's")
 		editor.insertText(text, replacementRange: NSRange(location: 0, length: editor.string.utf16.count))
 		field.delegate?.controlTextDidChange?(Notification(name: NSControl.textDidChangeNotification, object: field))
 	}
