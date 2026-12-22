@@ -707,4 +707,33 @@ struct ProjectEnvSchemaFileTests {
 		#expect(edited.starts(with: bom))
 	}
 
+	@Test("LPMConfigJSON parses escape-heavy strings in linear time and rejects truncated token boundaries")
+	func configJSONLinearEscapesAndTruncatedBoundaries() throws {
+		// 100,000 escapes would stall under O(n^2) CoW; O(n) completes in milliseconds.
+		let escapeCount = 100_000
+		let raw = "{\"s\":\"" + String(repeating: "\\n", count: escapeCount) + "\"}"
+		let parsed = try LPMConfigJSON(parsing: Data(raw.utf8), rejectDuplicateKeys: true)
+		#expect(parsed["s"] == .string(String(repeating: "\n", count: escapeCount)))
+
+		let truncatedInputs: [Data] = [
+			Data(),
+			Data([0xEF, 0xBB]),
+			Data([0xEF, 0xBB, 0xBF]),
+			Data("tru".utf8),
+			Data("fals".utf8),
+			Data("nul".utf8),
+			Data(#""\u12"#.utf8),
+			Data(#""\uD800"#.utf8),
+			Data(#""\uD800\"#.utf8),
+			Data(#""unterminated"#.utf8),
+			Data("1.".utf8),
+			Data("1e+".utf8),
+		]
+		for input in truncatedInputs {
+			#expect(throws: LPMConfigJSON.ParseError.self) {
+				_ = try LPMConfigJSON(parsing: input)
+			}
+		}
+	}
+
 }

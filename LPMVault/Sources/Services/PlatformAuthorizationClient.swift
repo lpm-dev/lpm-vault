@@ -587,9 +587,16 @@ struct PlatformAuthorizationClient: PlatformAuthorizationClientProtocol, Platfor
 			|| byte == 0x2D || byte == 0x5F
 	}
 
-	private static let iso8601Fractional = Date.ISO8601FormatStyle(includingFractionalSeconds: true)
+	private static let dateFormatterLock = NSLock()
+	private nonisolated(unsafe) static let dateFormatter: ISO8601DateFormatter = {
+		let formatter = ISO8601DateFormatter()
+		formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+		return formatter
+	}()
 
-	private static func date(_ text: String) -> Date? {
-		try? iso8601Fractional.parse(text)
+	static func date(_ text: String) -> Date? {
+		dateFormatterLock.withLock {
+			dateFormatter.date(from: text)
+		}
 	}
 }

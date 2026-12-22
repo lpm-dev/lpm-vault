@@ -1193,7 +1193,14 @@ final class VaultStore {
         let projectIDs = Set(projects.lazy.map(\.id))
         projectCliAccess = projectCliAccess.filter { projectIDs.contains($0.key) }
         cliAccessProjectRevisions = cliAccessProjectRevisions.filter { projectIDs.contains($0.key) }
+        brokerRequestsDocuments = brokerRequestsDocuments.filter { projectIDs.contains($0.key) }
+        brokerRequestsFallbackCache = brokerRequestsFallbackCache.filter { projectIDs.contains($0.key) }
+        brokerRequestsGenerations = brokerRequestsGenerations.filter { projectIDs.contains($0.key) }
         pruneProjectSettingsDrafts(keeping: projectIDs)
+      }
+      let loadedProjectIDs = Set(projects.lazy.filter(\.hasLoadedEnvironments).map(\.id))
+      if let cached = workspaceContentPresentationCache, !loadedProjectIDs.contains(cached.projectId) {
+        workspaceContentPresentationCache = nil
       }
       if !projects.elementsEqual(oldValue, by: { $0.id == $1.id && $0.path == $1.path }) {
         followProjectIcons()
@@ -1289,6 +1296,8 @@ final class VaultStore {
   /// Cold-start fallback for synchronous views/tests before `reloadKeyDescriptions()` publishes;
   /// kept `@ObservationIgnored` so reading during a SwiftUI body never mutates observable state.
   @ObservationIgnored var brokerRequestsFallbackCache: [String: BrokerRequestsFolderCache] = [:]
+  @ObservationIgnored var brokerRequestsGenerations: [String: UInt64] = [:]
+  @ObservationIgnored private var selectedProjectBundleProtectionID: String?
   @ObservationIgnored var pendingScopeChangesCache: PendingScopeChangesCacheEntry?
   @ObservationIgnored var workspaceContentPresentationCache: WorkspaceContentPresentationCacheEntry?
   /// The app's own edits of each project's lpm.json that are in flight.
@@ -2648,6 +2657,7 @@ final class VaultStore {
       }
     }
     let session = vaultSessionGeneration
+    var cancelledProtectionForProjectID: String?
     for _ in 0..<Self.localStateRefreshPassLimit {
       guard !Task.isCancelled, isUnlocked, session == vaultSessionGeneration else { return }
       localStateRefreshGeneration &+= 1
@@ -2655,7 +2665,12 @@ final class VaultStore {
       let projectID = selectedProjectId
       let account = selectedAccount
       let policyRevisions = cliAccessProjectRevisions
-      invalidateSelectedProjectLoad()
+      if let cancelledID = invalidateSelectedProjectLoad() {
+        cancelledProtectionForProjectID = cancelledID
+        // Clear any stale loaded protection state while refresh fetches fresh values
+        // so values cannot display under an outdated protection policy.
+        protectionLoadStates.removeValue(forKey: cancelledID)
+      }
       cliAccessLoadTask?.cancel()
       cliAccessLoadGeneration &+= 1
       await waitForProjectMutations()
@@ -2700,6 +2715,14 @@ final class VaultStore {
       }
       reloadKeyDescriptions()
       if let activeProjectId = selectedProjectId {
+        if cancelledProtectionForProjectID == activeProjectId
+          || protectionLoadStates[activeProjectId] != .loaded
+        {
+          protectionLoadTask?.cancel()
+          protectionLoadTask = Task { [weak self] in
+            await self?.loadProtectionAndBrokerState(for: activeProjectId)
+          }
+        }
         Task { @MainActor [weak self] in
           await self?.refreshPersonalOverridePresence(for: activeProjectId)
         }
@@ -2749,7 +2772,11 @@ final class VaultStore {
     let generation = selectedProjectLoadGeneration
     selectedProjectLoadTask?.cancel()
     selectedProjectLoadTask = nil
+    selectedProjectBundleProtectionID = nil
     isLoadingSelectedProject = false
+    // Drop cached workspace presentation on selection/eviction so evicted project
+    // values cannot stay retained in `VaultValueCheckPresentation`.
+    workspaceContentPresentationCache = nil
 
     let retainedProjectID = isUnlocked ? selectedProjectId : nil
     let evicted = projects.map { project in
@@ -2776,6 +2803,7 @@ final class VaultStore {
     let cliAccessRevision = cliAccessProjectRevisions[projectID]
     let protectionGen = (protectionLoadGenerations[projectID] ?? 0) &+ 1
     protectionLoadGenerations[projectID] = protectionGen
+    selectedProjectBundleProtectionID = projectID
 
     isLoadingSelectedProject = true
     let task = Task { [weak self, persistence] in
@@ -2788,6 +2816,7 @@ final class VaultStore {
       else { return }
 
       if generation == self.selectedProjectLoadGeneration {
+        self.selectedProjectBundleProtectionID = nil
         switch bundle.project {
         case .success(let loadedProject?):
           guard let index = self.projects.firstIndex(where: { $0.id == projectID }) else {
@@ -2798,8 +2827,11 @@ final class VaultStore {
           self.projects[index] = loadedProject
           self.normalizeSelectedEnvironment()
         case .success(nil):
+          self.isLoadingSelectedProject = false
+          self.selectedProjectLoadTask = nil
           self.error = "The selected env project no longer exists in Keychain."
           self.selectedProjectId = nil
+          return
         case .failure(let failure):
           self.selectedProjectLoadFailure = VaultLoadFailure(failure)
         }
@@ -2826,7 +2858,10 @@ final class VaultStore {
         }
       }
 
-      if self.protectionLoadGenerations[projectID] == protectionGen {
+      if !Task.isCancelled,
+        self.selectedProjectId == projectID,
+        self.protectionLoadGenerations[projectID] == protectionGen
+      {
         switch (bundle.protection, bundle.bindings) {
         case (.success(let record), .success(let bindings)):
           self.protectionRecords[projectID] = record
@@ -3033,12 +3068,16 @@ final class VaultStore {
     companionMaintenanceTask = nil
   }
 
-  private func invalidateSelectedProjectLoad() {
+  @discardableResult
+  private func invalidateSelectedProjectLoad() -> String? {
     selectedProjectLoadFailure = nil
     selectedProjectLoadGeneration &+= 1
     selectedProjectLoadTask?.cancel()
     selectedProjectLoadTask = nil
+    let cancelledBundledProtection = selectedProjectBundleProtectionID
+    selectedProjectBundleProtectionID = nil
     isLoadingSelectedProject = false
+    return cancelledBundledProtection
   }
 
   /// Load a coherent Keychain snapshot. A newer load, lock, or mutation
@@ -5120,18 +5159,25 @@ final class VaultStore {
     unverifiedKeyDescriptionProjects.insert(projectID)
     let session = vaultSessionGeneration
     let account = selectedAccount
+    let brokerGeneration = brokerRequestsGenerations[projectID] ?? 0
     keyDescriptionsTask = Task { [weak self] in
       let loaded = await ProjectEnvSchemaFile.loadRules(inFolder: folder, vaultID: projectID)
+      guard !Task.isCancelled else { return }
       let brokerDoc = await BlockingWork.run { BrokerRequests.loadFromFolder(folder) }
       guard let self, !Task.isCancelled, isUnlocked, session == vaultSessionGeneration, selectedAccount == account,
         selectedProjectId == projectID, let currentProject = selectedProject,
         projectFolder(for: currentProject) == folder
       else { return }
-      let cachedBroker = BrokerRequestsFolderCache(folder: folder, document: brokerDoc)
-      if brokerRequestsDocuments[projectID] != cachedBroker {
-        brokerRequestsDocuments[projectID] = cachedBroker
+      if (brokerRequestsGenerations[projectID] ?? 0) == brokerGeneration {
+        let cachedBroker = BrokerRequestsFolderCache(folder: folder, document: brokerDoc)
+        if brokerRequestsDocuments[projectID] != cachedBroker {
+          if brokerRequestsDocuments.count >= 64, brokerRequestsDocuments[projectID] == nil {
+            brokerRequestsDocuments.removeAll(keepingCapacity: true)
+          }
+          brokerRequestsDocuments[projectID] = cachedBroker
+        }
+        brokerRequestsFallbackCache.removeValue(forKey: projectID)
       }
-      brokerRequestsFallbackCache.removeValue(forKey: projectID)
       publishKeyDescriptions(ProjectKeyDescriptions(folder: folder, loaded: loaded), for: projectID)
       unverifiedKeyDescriptionProjects.remove(projectID)
       keyDescriptionsTask = nil
@@ -5289,6 +5335,7 @@ final class VaultStore {
     keyDescriptions = [:]
     brokerRequestsDocuments = [:]
     brokerRequestsFallbackCache = [:]
+    brokerRequestsGenerations = [:]
     pendingScopeChangesCache = nil
     workspaceContentPresentationCache = nil
     unverifiedKeyDescriptionProjects = []

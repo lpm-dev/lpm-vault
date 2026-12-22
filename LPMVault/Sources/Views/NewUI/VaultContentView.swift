@@ -552,9 +552,10 @@ struct VaultContentView: View {
 	}
 
 	private func matrix(_ derived: VaultContentDerivation) -> some View {
+		let displayedEnvironments = Set(environments)
 		let hiddenFormsByKey: [String: [String: String]] = brokeredHiddenFormsByKey ?? {
 			var map: [String: [String: String]] = [:]
-			for (env, keys) in brokeredHiddenFormsByEnvironment {
+			for (env, keys) in brokeredHiddenFormsByEnvironment where displayedEnvironments.contains(env) {
 				for (key, form) in keys { map[key, default: [:]][env] = form }
 			}
 			return map
@@ -562,14 +563,14 @@ struct VaultContentView: View {
 		let revealedByKey: [String: [String: String]] = {
 			guard !revealedBrokerValuesByEnvironment.isEmpty else { return [:] }
 			var map: [String: [String: String]] = [:]
-			for (env, keys) in revealedBrokerValuesByEnvironment {
+			for (env, keys) in revealedBrokerValuesByEnvironment where displayedEnvironments.contains(env) {
 				for (key, value) in keys { map[key, default: [:]][env] = value }
 			}
 			return map
 		}()
 		let preparedByKey: [String: Set<String>] = preparedEnvironmentsByKey ?? {
 			var map: [String: Set<String>] = [:]
-			for (env, keys) in preparedBrokerKeysByEnvironment {
+			for (env, keys) in preparedBrokerKeysByEnvironment where displayedEnvironments.contains(env) {
 				for key in keys { map[key, default: []].insert(env) }
 			}
 			return map
@@ -1219,7 +1220,7 @@ private struct VaultMatrixScrollView: View {
 							// the shield inside each brokered environment cell instead.
 							let rowBadge: VaultKeyProtectionBadgeKind? = if rowBrokeredForms.isEmpty {
 								protectionBadge(key, selectedEnvironment)
-							} else if rowBrokeredForms.count == environments.count {
+							} else if !environments.isEmpty && environments.allSatisfy({ rowBrokeredForms[$0] != nil }) {
 								.throughLPM
 							} else {
 								nil

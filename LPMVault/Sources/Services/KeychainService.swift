@@ -333,6 +333,9 @@ final class CompanionScope {
 	/// A names-only listing with each item's claimed approval, or why it
 	/// can't be read.
 	var listing: [String: Result<VaultCliAccess, KeychainStoreError>]?
+	/// Accounts whose mutation failed after touching the backend in this scope;
+	/// negative listing shortcuts must not assume these accounts are absent.
+	var uncertainListingAccounts: Set<String> = []
 	/// Each listed item's version, for those that haven't changed since the
 	/// listing as far as this scope knows.
 	var versions: [String: KeychainItemVersion] = [:]
@@ -360,6 +363,7 @@ final class CompanionScope {
 		listed = [:]
 		markers = [:]
 		listing = nil
+		uncertainListingAccounts = []
 		versions = [:]
 		companionNames = nil
 		unfinishable = [:]
@@ -560,8 +564,11 @@ protocol KeychainServiceProtocol: Sendable {
 
 	// Generic data storage (for metadata, associations, etc.)
 	func readDataResult(account: String) -> Result<Data?, KeychainError>
+	func readSnapshotDataResult(account: String) -> Result<Data?, KeychainError>
 	@discardableResult func writeData(account: String, data: Data) -> Bool
 	@discardableResult func deleteData(account: String) -> Bool
+	func projectStatesResult(vaultIds: [String], consumeResumeNotices: Bool) -> Result<VaultProjectStates, KeychainError>
+	func takeResumeNotices() -> [String: CompanionEngine.Plan.Notice]
 
 	// Items in the app's own access group, never shared with the CLI and never synced.
 	func readAppItem(_ store: AppKeychainStore, account: String) -> Result<Data?, KeychainError>
@@ -612,7 +619,7 @@ protocol KeychainServiceProtocol: Sendable {
 	func writePairingAllowanceResult(code: String, principal: String, origin: String, expiresAt: UInt64) -> Result<Void, KeychainError>
 }
 
-/// What one listing says about a set of projects.
+/// Everything needed to open an unloaded project in a single Keychain transaction scope.
 struct VaultSelectedProjectBundle: Sendable {
 	let project: Result<VaultProject?, KeychainError>
 	let cliAccess: Result<VaultCliAccess, KeychainError>
@@ -620,6 +627,7 @@ struct VaultSelectedProjectBundle: Sendable {
 	let bindings: Result<ProjectBindingsRecord?, KeychainError>
 }
 
+/// What one listing says about a set of projects.
 struct VaultProjectStates: Equatable, Sendable {
 	/// Each project's CLI approval as its item claims it.
 	let cliAccess: [String: VaultCliAccess]
@@ -663,6 +671,13 @@ struct CompanionMaintenance: Equatable, Sendable {
 
 extension KeychainServiceProtocol {
 	func setAuthenticationContext(_ context: LAContext?) {}
+	func readSnapshotDataResult(account: String) -> Result<Data?, KeychainError> {
+		readDataResult(account: account)
+	}
+	func projectStatesResult(vaultIds: [String], consumeResumeNotices: Bool) -> Result<VaultProjectStates, KeychainError> {
+		projectStatesResult(vaultIds: vaultIds)
+	}
+	func takeResumeNotices() -> [String: CompanionEngine.Plan.Notice] { [:] }
 	func enableProtectionResult(vaultId: String, record: ProtectionRecord, home: LPMHome) -> Result<ProtectionRecord, KeychainError> {
 		.failure(.unexpectedStatus(errSecUnimplemented))
 	}
@@ -2501,28 +2516,38 @@ final class SharedKeychainStore: @unchecked Sendable {
 			? (try backend.read(service: service, account: account) != nil)
 			: false
 		var written = access
-		if let access {
-			try backend.write(service: service, account: account, data: data, access: access)
-			recordRestoreBackendWriteUnlocked(account: account, existedBeforeWrite: existedBeforeWrite)
-		} else if let accessSource, EnvValidation.isSafeVaultId(account) || EnvValidation.isSafeVaultId(accessSource) {
-			let access = try backend.cliAccess(service: service, account: accessSource)
-			try backend.write(service: service, account: account, data: data, access: access)
-			recordRestoreBackendWriteUnlocked(account: account, existedBeforeWrite: existedBeforeWrite)
-			written = access
-		} else {
-			try backend.write(service: service, account: account, data: data)
-			recordRestoreBackendWriteUnlocked(account: account, existedBeforeWrite: existedBeforeWrite)
+		do {
+			if let access {
+				try backend.write(service: service, account: account, data: data, access: access)
+				recordRestoreBackendWriteUnlocked(account: account, existedBeforeWrite: existedBeforeWrite)
+			} else if let accessSource, EnvValidation.isSafeVaultId(account) || EnvValidation.isSafeVaultId(accessSource) {
+				let access = try backend.cliAccess(service: service, account: accessSource)
+				try backend.write(service: service, account: account, data: data, access: access)
+				recordRestoreBackendWriteUnlocked(account: account, existedBeforeWrite: existedBeforeWrite)
+				written = access
+			} else {
+				try backend.write(service: service, account: account, data: data)
+				recordRestoreBackendWriteUnlocked(account: account, existedBeforeWrite: existedBeforeWrite)
+			}
+			guard try backend.read(service: service, account: account) == data
+			else { throw KeychainStoreError.integrityValidationFailed }
+		} catch {
+			scope.uncertainListingAccounts.insert(account)
+			throw error
 		}
-		guard try backend.read(service: service, account: account) == data
-		else { throw KeychainStoreError.integrityValidationFailed }
 		noteUnlocked(account, .wrote(data, access: written))
 	}
 
 	func deleteVerifiedUnlocked(account: String) throws {
 		forgetVersionUnlocked(account)
-		_ = try backend.delete(service: service, account: account)
-		guard try backend.read(service: service, account: account) == nil
-		else { throw KeychainStoreError.integrityValidationFailed }
+		do {
+			_ = try backend.delete(service: service, account: account)
+			guard try backend.read(service: service, account: account) == nil
+			else { throw KeychainStoreError.integrityValidationFailed }
+		} catch {
+			scope.uncertainListingAccounts.insert(account)
+			throw error
+		}
 		recordRestoreBackendDeleteUnlocked(account: account)
 		noteUnlocked(account, .deleted)
 	}
@@ -2778,10 +2803,16 @@ final class SharedKeychainStore: @unchecked Sendable {
 			}
 	}
 
-	func read(account: String) throws -> Data? {
+	func read(account: String, useListingCache: Bool = false) throws -> Data? {
 		try VaultKeychainTransactionLock.withLock {
 			try ensureRecoveredUnlocked()
-			if let listing = scope.listing, listing[account] == nil { return nil }
+			if useListingCache,
+				let listing = scope.listing,
+				listing[account] == nil,
+				!scope.uncertainListingAccounts.contains(account)
+			{
+				return nil
+			}
 			return try backend.read(service: service, account: account)
 		}
 	}
@@ -2789,7 +2820,6 @@ final class SharedKeychainStore: @unchecked Sendable {
 	func readWithAccessReadingUnlocked(
 		account: String
 	) throws -> (data: Data, access: Result<VaultCliAccess, KeychainStoreError>)? {
-		if let listing = scope.listing, listing[account] == nil { return nil }
 		let result = try backend.readWithAccessReading(service: service, account: account)
 		if let result, case .success(let access) = result.access, EnvValidation.isSafeVaultId(account) {
 			scope.claimedAccess[account] = access
@@ -2819,12 +2849,17 @@ final class SharedKeychainStore: @unchecked Sendable {
 				throw KeychainStoreError.status(operation: "add", code: errSecDuplicateItem)
 			}
 			forgetVersionUnlocked(account)
-			try backend.add(service: service, account: account, data: data, access: access)
-			recordRestoreBackendWriteUnlocked(account: account, existedBeforeWrite: false)
-			accountsWrittenDuringAdd.insert(account)
-			guard try backend.read(service: service, account: account) == data,
-				try backend.cliAccess(service: service, account: account) == access
-			else { throw KeychainStoreError.integrityValidationFailed }
+			do {
+				try backend.add(service: service, account: account, data: data, access: access)
+				recordRestoreBackendWriteUnlocked(account: account, existedBeforeWrite: false)
+				accountsWrittenDuringAdd.insert(account)
+				guard try backend.read(service: service, account: account) == data,
+					try backend.cliAccess(service: service, account: account) == access
+				else { throw KeychainStoreError.integrityValidationFailed }
+			} catch {
+				scope.listing = nil
+				throw error
+			}
 			noteUnlocked(account, .wrote(data, access: access))
 		}
 	}
@@ -2849,8 +2884,7 @@ final class SharedKeychainStore: @unchecked Sendable {
 	}
 
 	func readUnlocked(account: String) throws -> Data? {
-		if let listing = scope.listing, listing[account] == nil { return nil }
-		return try backend.read(service: service, account: account)
+		try backend.read(service: service, account: account)
 	}
 
 	/// Runs `body` holding the transaction lock, with reads macOS can't ask
@@ -2896,9 +2930,14 @@ final class SharedKeychainStore: @unchecked Sendable {
 		try VaultKeychainTransactionLock.withLock {
 			try ensureRecoveredUnlocked()
 			forgetVersionUnlocked(account)
-			try writeWithRetry(account: account, data: data)
-			guard try backend.read(service: service, account: account) == data else {
-				throw KeychainStoreError.concurrentModification
+			do {
+				try writeWithRetry(account: account, data: data)
+				guard try backend.read(service: service, account: account) == data else {
+					throw KeychainStoreError.concurrentModification
+				}
+			} catch {
+				scope.listing = nil
+				throw error
 			}
 			noteUnlocked(account, .wrote(data, access: nil))
 		}
@@ -2913,9 +2952,14 @@ final class SharedKeychainStore: @unchecked Sendable {
 				throw KeychainStoreError.status(operation: "add", code: errSecDuplicateItem)
 			}
 			forgetVersionUnlocked(account)
-			try addWithRetry(account: account, data: data)
-			guard try backend.read(service: service, account: account) == data else {
-				throw KeychainStoreError.concurrentModification
+			do {
+				try addWithRetry(account: account, data: data)
+				guard try backend.read(service: service, account: account) == data else {
+					throw KeychainStoreError.concurrentModification
+				}
+			} catch {
+				scope.listing = nil
+				throw error
 			}
 			noteUnlocked(account, .wrote(data, access: nil))
 		}
@@ -3619,6 +3663,7 @@ final class SharedKeychainStore: @unchecked Sendable {
 	/// listing, the project's companion accounts, its marker and what it allows.
 	private func noteUnlocked(_ account: String, _ change: NotedChange) {
 		let scope = self.scope
+		scope.uncertainListingAccounts.remove(account)
 		if scope.listing != nil {
 			switch change {
 			case .deleted: scope.listing?.removeValue(forKey: account)
@@ -4319,6 +4364,10 @@ final class KeychainService: KeychainServiceProtocol, @unchecked Sendable {
 	}
 
 	func projectStatesResult(vaultIds: [String]) -> Result<VaultProjectStates, KeychainError> {
+		projectStatesResult(vaultIds: vaultIds, consumeResumeNotices: true)
+	}
+
+	func projectStatesResult(vaultIds: [String], consumeResumeNotices: Bool) -> Result<VaultProjectStates, KeychainError> {
 		guard vaultIds.allSatisfy(EnvValidation.isSafeVaultId) else { return .failure(.accessDenied) }
 		guard !vaultIds.isEmpty else { return .success(VaultProjectStates(cliAccess: [:], companion: [:])) }
 		do {
@@ -4342,7 +4391,7 @@ final class KeychainService: KeychainServiceProtocol, @unchecked Sendable {
 				}
 				states = VaultProjectStates(
 					cliAccess: cliAccess, companion: companion, unfinished: states.unfinished,
-					resumed: store.takeResumeNotices())
+					resumed: consumeResumeNotices ? store.takeResumeNotices() : [:])
 				return states
 			})
 		} catch let error as KeychainStoreError {
@@ -4350,6 +4399,10 @@ final class KeychainService: KeychainServiceProtocol, @unchecked Sendable {
 		} catch {
 			return .failure(.unexpectedStatus(errSecInternalComponent))
 		}
+	}
+
+	func takeResumeNotices() -> [String: CompanionEngine.Plan.Notice] {
+		store.takeResumeNotices()
 	}
 
 	func repairCompanionData(vaultId: String, reviewed: CompanionEngine.Assessment) -> Result<CompanionRepairOutcome, KeychainError> {
@@ -4601,9 +4654,17 @@ final class KeychainService: KeychainServiceProtocol, @unchecked Sendable {
 	// Generic data storage, for the store's own records: values and companion
 	// records go through the calls that apply the companion gate.
 	func readDataResult(account: String) -> Result<Data?, KeychainError> {
+		readDataResult(account: account, useListingCache: false)
+	}
+
+	func readSnapshotDataResult(account: String) -> Result<Data?, KeychainError> {
+		readDataResult(account: account, useListingCache: true)
+	}
+
+	private func readDataResult(account: String, useListingCache: Bool) -> Result<Data?, KeychainError> {
 		do {
 			guard try !isGatedAccount(account) else { return .failure(.accessDenied) }
-			return .success(try readItemThrowing(account: account))
+			return .success(try store.read(account: account, useListingCache: useListingCache))
 		} catch let error as KeychainStoreError {
 			return .failure(keychainError(from: error))
 		} catch {
@@ -4730,8 +4791,10 @@ final class KeychainService: KeychainServiceProtocol, @unchecked Sendable {
 					}
 				} catch let error as KeychainStoreError {
 					projectResult = .failure(keychainError(from: error))
+				} catch let error as KeychainError {
+					projectResult = .failure(error)
 				} catch {
-					projectResult = .failure(.encodingFailed)
+					projectResult = .failure(.unexpectedStatus(errSecInternalComponent))
 				}
 
 				let resolvedCliAccess: Result<VaultCliAccess, KeychainError>

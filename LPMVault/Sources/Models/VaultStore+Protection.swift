@@ -105,6 +105,7 @@ extension VaultStore {
 
 	struct WorkspaceContentPresentationCacheEntry {
 		let projectId: String
+		let projectSnapshotIdentity: UUID
 		let snapshotIdentity: UUID
 		let environmentsOrder: [String]
 		let selectedEnvironment: String
@@ -119,14 +120,10 @@ extension VaultStore {
 		let presentation: WorkspaceContentPresentation
 	}
 
-	func invalidateBrokerRequestsCache(for projectId: String? = nil) {
-		if let projectId {
-			brokerRequestsDocuments.removeValue(forKey: projectId)
-			brokerRequestsFallbackCache.removeValue(forKey: projectId)
-		} else {
-			brokerRequestsDocuments.removeAll(keepingCapacity: true)
-			brokerRequestsFallbackCache.removeAll(keepingCapacity: true)
-		}
+	func invalidateBrokerRequestsCache(for projectId: String) {
+		brokerRequestsGenerations[projectId, default: 0] &+= 1
+		brokerRequestsDocuments.removeValue(forKey: projectId)
+		brokerRequestsFallbackCache.removeValue(forKey: projectId)
 		pendingScopeChangesCache = nil
 		workspaceContentPresentationCache = nil
 	}
@@ -143,6 +140,9 @@ extension VaultStore {
 			return fallback.document
 		}
 		let document = BrokerRequests.loadFromFolder(folder)
+		if brokerRequestsFallbackCache.count >= 64 {
+			brokerRequestsFallbackCache.removeAll(keepingCapacity: true)
+		}
 		brokerRequestsFallbackCache[project.id] = BrokerRequestsFolderCache(folder: folder, document: document)
 		return document
 	}
@@ -229,6 +229,7 @@ extension VaultStore {
 
 		if let cached = workspaceContentPresentationCache,
 			cached.projectId == project.id,
+			cached.projectSnapshotIdentity == project.workspaceSnapshotIdentity,
 			cached.snapshotIdentity == snapshot.sourceIdentity,
 			cached.environmentsOrder == environments,
 			cached.selectedEnvironment == selectedEnvironment,
@@ -245,6 +246,7 @@ extension VaultStore {
 		}
 
 		let bindings = bindingsRecord?.bindings ?? []
+		let displayedEnvironmentSet = Set(environments)
 		let routes: [String: VaultBrokerRoute] = if !isMatrix {
 			BrokerRoutes.routes(
 				in: selectedEnvironment,
@@ -271,7 +273,7 @@ extension VaultStore {
 		}
 
 		var preparedByKey: [String: Set<String>] = [:]
-		for (env, keys) in unstored {
+		for (env, keys) in unstored where displayedEnvironmentSet.contains(env) {
 			for key in keys {
 				preparedByKey[key, default: []].insert(env)
 			}
@@ -281,13 +283,18 @@ extension VaultStore {
 		var brokeredHiddenFormsByKey: [String: [String: String]] = [:]
 		var brokeredByEnv: [String: Set<String>] = [:]
 		for binding in bindings {
+			let inDisplayed = displayedEnvironmentSet.contains(binding.environment)
 			brokeredHiddenFormsByEnv[binding.environment, default: [:]][binding.key] = binding.hiddenForm
-			brokeredHiddenFormsByKey[binding.key, default: [:]][binding.environment] = binding.hiddenForm
+			if inDisplayed {
+				brokeredHiddenFormsByKey[binding.key, default: [:]][binding.environment] = binding.hiddenForm
+			}
 			brokeredByEnv[binding.environment, default: []].insert(binding.key)
 			if case .postgresql(let pg) = binding.spec, let discrete = pg.discreteKeys {
 				for discreteKey in discrete.allKeys {
 					brokeredHiddenFormsByEnv[binding.environment, default: [:]][discreteKey] = binding.hiddenForm
-					brokeredHiddenFormsByKey[discreteKey, default: [:]][binding.environment] = binding.hiddenForm
+					if inDisplayed {
+						brokeredHiddenFormsByKey[discreteKey, default: [:]][binding.environment] = binding.hiddenForm
+					}
 					brokeredByEnv[binding.environment, default: []].insert(discreteKey)
 				}
 			}
@@ -307,8 +314,14 @@ extension VaultStore {
 				}
 				computedPublicKeys = keys
 			} else {
+				// Use live project keys if an async snapshot rebuild is still catching up.
+				let allKeys: [String] = if project.workspaceSnapshotIdentity == snapshot.sourceIdentity {
+					snapshot.allSecretKeys
+				} else {
+					Array(project.environments.values.reduce(into: Set<String>()) { $0.formUnion($1.keys) })
+				}
 				var keys = Set<String>()
-				for key in snapshot.allSecretKeys {
+				for key in allKeys {
 					if VaultSecretClassifier.hasPublicPrefix(key) {
 						keys.insert(key)
 						continue
@@ -354,6 +367,7 @@ extension VaultStore {
 		)
 		workspaceContentPresentationCache = WorkspaceContentPresentationCacheEntry(
 			projectId: project.id,
+			projectSnapshotIdentity: project.workspaceSnapshotIdentity,
 			snapshotIdentity: snapshot.sourceIdentity,
 			environmentsOrder: environments,
 			selectedEnvironment: selectedEnvironment,

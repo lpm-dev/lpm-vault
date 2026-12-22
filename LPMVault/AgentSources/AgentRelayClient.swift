@@ -29,13 +29,16 @@ final class AgentRelayClient: @unchecked Sendable {
 	private var grantGeneration: UInt64 = 0
 	private let onUnixDial: @Sendable (String, String, String) -> Int32
 	private let onRelayRestarted: @Sendable () -> Void
+	private let onLeaseDrained: @Sendable () -> Void
 
 	init(
 		onUnixDial: @escaping @Sendable (String, String, String) -> Int32,
-		onRelayRestarted: @escaping @Sendable () -> Void
+		onRelayRestarted: @escaping @Sendable () -> Void,
+		onLeaseDrained: @escaping @Sendable () -> Void = {}
 	) {
 		self.onUnixDial = onUnixDial
 		self.onRelayRestarted = onRelayRestarted
+		self.onLeaseDrained = onLeaseDrained
 	}
 
 	deinit {
@@ -44,6 +47,10 @@ final class AgentRelayClient: @unchecked Sendable {
 
 	var isConnected: Bool {
 		lock.withLock { connection != nil }
+	}
+
+	var isLeaseActive: Bool {
+		lock.withLock { leaseActive }
 	}
 
 	func disconnect() {
@@ -151,17 +158,19 @@ final class AgentRelayClient: @unchecked Sendable {
 		let boxedConn = SendableXPCConn(raw: conn)
 		xpc_connection_send_message_with_reply(conn, message, replyQueue) { [weak self] _ in
 			guard let self else { return }
-			let needsReissue: Bool = self.lock.withLock {
+			let (matched, needsReissue): (Bool, Bool) = self.lock.withLock {
 				guard self.connection === boxedConn.raw, self.leaseGeneration == myGen else {
-					return false
+					return (false, false)
 				}
 				self.leaseActive = false
 				// If a newer grant landed while this lease was draining,
 				// immediately issue a fresh lease so the new session keeps priority.
-				return self.grantGeneration != myGrantGen
+				return (true, self.grantGeneration != myGrantGen)
 			}
 			if needsReissue {
 				self.ensureSessionLeaseHeld()
+			} else if matched {
+				self.onLeaseDrained()
 			}
 		}
 	}

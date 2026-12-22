@@ -44,11 +44,16 @@ indirect enum LPMConfigJSON: Equatable, Sendable {
 	private static let maximumDepth = 128
 
 	init(parsing data: Data, rejectDuplicateKeys: Bool = false) throws(ParseError) {
-		self = try data.withUnsafeBytes { raw throws(ParseError) in
+		let parsed: Result<LPMConfigJSON, ParseError> = data.withUnsafeBytes { raw in
 			let bytes = raw.bindMemory(to: UInt8.self)
 			var parser = Parser(bytes: bytes, rejectDuplicateKeys: rejectDuplicateKeys)
-			return try parser.document()
+			do throws(ParseError) {
+				return .success(try parser.document())
+			} catch {
+				return .failure(error)
+			}
 		}
+		self = try parsed.get()
 	}
 
 	/// The document as `serde_json::to_string_pretty` renders it, without a trailing newline.
@@ -129,10 +134,16 @@ indirect enum LPMConfigJSON: Equatable, Sendable {
 
 		mutating func appendString(_ value: String) throws(RenderError) {
 			var copy = value
-			try copy.withUTF8 { buffer throws(RenderError) in
-				guard let base = buffer.baseAddress, buffer.count > 0 else { return }
-				try appendPointer(base, count: buffer.count)
+			let result: Result<Void, RenderError> = copy.withUTF8 { buffer in
+				guard let base = buffer.baseAddress, buffer.count > 0 else { return .success(()) }
+				do throws(RenderError) {
+					try appendPointer(base, count: buffer.count)
+					return .success(())
+				} catch {
+					return .failure(error)
+				}
 			}
+			try result.get()
 		}
 
 		mutating func appendByte(_ byte: UInt8) throws(RenderError) {
@@ -247,40 +258,46 @@ indirect enum LPMConfigJSON: Equatable, Sendable {
 	private static func appendQuoted(_ value: String, to output: inout Output) throws(RenderError) {
 		try output.appendByte(UInt8(ascii: "\""))
 		var copy = value
-		try copy.withUTF8 { buffer throws(RenderError) in
-			guard let base = buffer.baseAddress, buffer.count > 0 else { return }
-			var runStart = 0
-			let count = buffer.count
-			var idx = 0
-			while idx < count {
-				let byte = base[idx]
-				if byte >= 0x20 && byte != 0x22 && byte != 0x5C {
+		let result: Result<Void, RenderError> = copy.withUTF8 { buffer in
+			guard let base = buffer.baseAddress, buffer.count > 0 else { return .success(()) }
+			do throws(RenderError) {
+				var runStart = 0
+				let count = buffer.count
+				var idx = 0
+				while idx < count {
+					let byte = base[idx]
+					if byte >= 0x20 && byte != 0x22 && byte != 0x5C {
+						idx += 1
+						continue
+					}
+					if idx > runStart {
+						try output.appendPointer(base + runStart, count: idx - runStart)
+					}
+					switch byte {
+					case 0x22: try output.append("\\\"")
+					case 0x5C: try output.append("\\\\")
+					case 0x08: try output.append("\\b")
+					case 0x0C: try output.append("\\f")
+					case 0x0A: try output.append("\\n")
+					case 0x0D: try output.append("\\r")
+					case 0x09: try output.append("\\t")
+					default:
+						try output.append("\\u00")
+						try output.appendByte(Self.lowercaseHexDigits[Int(byte >> 4)])
+						try output.appendByte(Self.lowercaseHexDigits[Int(byte & 0x0F)])
+					}
 					idx += 1
-					continue
+					runStart = idx
 				}
-				if idx > runStart {
-					try output.appendPointer(base + runStart, count: idx - runStart)
+				if runStart < count {
+					try output.appendPointer(base + runStart, count: count - runStart)
 				}
-				switch byte {
-				case 0x22: try output.append("\\\"")
-				case 0x5C: try output.append("\\\\")
-				case 0x08: try output.append("\\b")
-				case 0x0C: try output.append("\\f")
-				case 0x0A: try output.append("\\n")
-				case 0x0D: try output.append("\\r")
-				case 0x09: try output.append("\\t")
-				default:
-					try output.append("\\u00")
-					try output.appendByte(Self.lowercaseHexDigits[Int(byte >> 4)])
-					try output.appendByte(Self.lowercaseHexDigits[Int(byte & 0x0F)])
-				}
-				idx += 1
-				runStart = idx
-			}
-			if runStart < count {
-				try output.appendPointer(base + runStart, count: count - runStart)
+				return .success(())
+			} catch {
+				return .failure(error)
 			}
 		}
+		try result.get()
 		try output.appendByte(UInt8(ascii: "\""))
 	}
 	// MARK: - Parsing
@@ -412,35 +429,48 @@ indirect enum LPMConfigJSON: Equatable, Sendable {
 		private mutating func string() throws(ParseError) -> String {
 			index += 1
 			let start = index
-			var result: String.UnicodeScalarView?
-			var runStart = index
 			while index < bytes.count {
 				let byte = bytes[index]
-				switch byte {
-				case UInt8(ascii: "\""):
+				if byte == UInt8(ascii: "\"") {
 					let end = index
 					index += 1
-					if var accumulated = result {
-						try append(runStart..<end, to: &accumulated)
-						return String(accumulated)
-					}
 					if start == end { return "" }
 					guard let plain = String(bytes: bytes[start..<end], encoding: .utf8) else {
 						throw .invalid(offset: start)
 					}
 					return plain
-				case UInt8(ascii: "\\"):
-					var accumulated = result ?? String.UnicodeScalarView()
-					try append(runStart..<index, to: &accumulated)
+				}
+				if byte == UInt8(ascii: "\\") {
+					// Keep `accumulated` uniquely referenced across escapes to avoid O(n^2) CoW copies.
+					var accumulated = String.UnicodeScalarView()
+					try append(start..<index, to: &accumulated)
 					index += 1
 					accumulated.append(try escape())
-					result = accumulated
-					runStart = index
-				case 0x00..<0x20:
+					var runStart = index
+					while index < bytes.count {
+						let next = bytes[index]
+						if next == UInt8(ascii: "\"") {
+							try append(runStart..<index, to: &accumulated)
+							index += 1
+							return String(accumulated)
+						}
+						if next == UInt8(ascii: "\\") {
+							try append(runStart..<index, to: &accumulated)
+							index += 1
+							accumulated.append(try escape())
+							runStart = index
+						} else if next < 0x20 {
+							throw .invalid(offset: index)
+						} else {
+							index += 1
+						}
+					}
 					throw .invalid(offset: index)
-				default:
-					index += 1
 				}
+				if byte < 0x20 {
+					throw .invalid(offset: index)
+				}
+				index += 1
 			}
 			throw .invalid(offset: index)
 		}
@@ -448,6 +478,7 @@ indirect enum LPMConfigJSON: Equatable, Sendable {
 		/// Appends unescaped string bytes, which must be valid UTF-8.
 		private func append(_ range: Range<Int>, to result: inout String.UnicodeScalarView) throws(ParseError) {
 			guard !range.isEmpty else { return }
+			precondition(range.lowerBound >= 0 && range.upperBound <= bytes.count)
 			guard let run = String(bytes: bytes[range], encoding: .utf8) else { throw .invalid(offset: range.lowerBound) }
 			result.append(contentsOf: run.unicodeScalars)
 		}

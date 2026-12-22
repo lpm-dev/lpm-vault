@@ -100,11 +100,15 @@ struct VaultWorkspaceView: View {
 		return IconWatch(projectID: project.id, folder: folder, paths: store.projectIcons.watchedPaths(for: project.id))
 	}
 
-	/// What the Schema page watches; nil off the page.
+	/// Watches `lpm.json` for external edits while a project is open (and imported
+	/// schemas too while on the Schema page), so cached broker routes and rules stay fresh.
 	private var schemaWatch: SchemaWatch? {
-		guard mode == .schema, !store.isShowingAccountPage, let descriptions = project.flatMap({ store.keyDescriptions[$0.id] }), !descriptions.folder.isEmpty
-		else { return nil }
-		return SchemaWatch(folder: descriptions.folder, imports: descriptions.importPaths)
+		guard store.isUnlocked, !store.isShowingAccountPage, let project else { return nil }
+		let descriptions = store.keyDescriptions[project.id]
+		let folder = descriptions?.folder.isEmpty == false ? descriptions!.folder : store.projectFolder(for: project)
+		guard !folder.isEmpty else { return nil }
+		let imports = mode == .schema ? (descriptions?.importPaths ?? []) : []
+		return SchemaWatch(folder: folder, imports: imports)
 	}
 
 	/// Opens a selection in the Schema page's panel as a new stretch of editing.

@@ -1703,6 +1703,156 @@ struct SharedKeychainMigrationTests {
 		}
 		#expect(backend.shared["account"] == nil)
 	}
+
+	@Test("general reads bypass cached negative listings and failed writes reset the listing")
+	func generalReadsBypassNegativeListingAndFailedWritesResetListing() throws {
+		final class ListingBackend: KeychainStoreBackend, @unchecked Sendable {
+			var shared: [String: Data] = [:]
+			var sharedValueUpdatedAfterAdd: Data?
+
+			func read(service: String, account: String) throws -> Data? { shared[account] }
+			func write(service: String, account: String, data: Data) throws { shared[account] = data }
+			func add(service: String, account: String, data: Data) throws {
+				shared[account] = sharedValueUpdatedAfterAdd ?? data
+			}
+			func delete(service: String, account: String) throws -> Bool {
+				shared.removeValue(forKey: account) != nil
+			}
+			func accounts(service: String) throws -> [String: VaultCliAccess] {
+				shared.mapValues { _ in .automatic }
+			}
+		}
+
+		let backend = ListingBackend()
+		let store = SharedKeychainStore(service: "service", backend: backend)
+		try VaultKeychainTransactionLock.withLock {
+			_ = try store.listing()
+			// Out-of-band creation while listing is cached must still be seen by postcondition reads.
+			backend.shared["out-of-band"] = Data("live".utf8)
+			#expect(try store.readUnlocked(account: "out-of-band") == Data("live".utf8))
+			#expect(try store.read(account: "out-of-band") == Data("live".utf8))
+			// Snapshot opt-in still uses cached listing until invalidated.
+			#expect(try store.read(account: "out-of-band", useListingCache: true) == nil)
+
+			// A failed add verification must invalidate the cached listing so snapshot reads re-query.
+			backend.sharedValueUpdatedAfterAdd = Data("concurrent".utf8)
+			#expect(throws: KeychainStoreError.concurrentModification) {
+				try store.add(account: "race-item", data: Data("requested".utf8))
+			}
+			#expect(try store.read(account: "race-item", useListingCache: true) == Data("concurrent".utf8))
+		}
+	}
+
+	@Test("a refresh interrupting initial project load still loads protection and bindings")
+	@MainActor
+	func refreshAfterLoadProjectsStillLoadsProtectionAndBindings() async throws {
+		let service = KeychainService(
+			testingService: "dev.lpm.vault.test.\(UUID().uuidString)",
+			backend: KeychainServiceTestBackend(),
+			brokerBackend: GatedBrokerBackend()
+		)
+		let project = VaultProject(
+			id: "prot-refresh-1",
+			name: "Protected",
+			path: "",
+			environments: ["default": ["SECRET": "val"]]
+		)
+		guard case .success = service.createEnvironments(
+			vaultId: project.id,
+			projectName: project.name,
+			projectPath: project.path,
+			environments: project.environments,
+			source: VaultHistorySource(.set)
+		) else {
+			Issue.record("Expected createEnvironments to succeed")
+			return
+		}
+		let record = ProtectionRecord(
+			vaultId: project.id,
+			generation: 1,
+			public: [:],
+			destinations: []
+		)
+		_ = try service.enableProtectionResult(
+			vaultId: project.id,
+			record: record,
+			home: LPMHome(defaultIn: URL(fileURLWithPath: "/tmp/lpm-test-home"))
+		).get()
+
+		let vaultStore = VaultStore(
+			keychainService: service,
+			biometricService: MockBiometricService(),
+			apiService: MockAPIService()
+		)
+		vaultStore.isUnlocked = true
+		#expect(await vaultStore.loadProjects())
+		vaultStore.selectedProjectId = project.id
+		await vaultStore.refreshLocalState()
+		try #require(try await waitUntil { vaultStore.hasLoadedProtectionState(for: project.id) })
+		#expect(vaultStore.isProjectProtected(project.id))
+	}
+
+	@Test("a missing selected project bundle does not record protection load state")
+	@MainActor
+	func missingSelectedProjectBundleLeavesNoProtectionState() async throws {
+		let backend = KeychainServiceTestBackend()
+		let service = KeychainService(
+			testingService: "dev.lpm.vault.test.\(UUID().uuidString)",
+			backend: backend
+		)
+		let project = VaultProject(id: "vanished-1", name: "Vanished", path: "", environments: ["default": ["K": "V"]])
+		guard case .success = service.createEnvironments(
+			vaultId: project.id,
+			projectName: project.name,
+			projectPath: project.path,
+			environments: project.environments,
+			source: VaultHistorySource(.set)
+		) else {
+			Issue.record("Expected createEnvironments to succeed")
+			return
+		}
+
+		let vaultStore = VaultStore(
+			keychainService: service,
+			biometricService: MockBiometricService(),
+			apiService: MockAPIService()
+		)
+		vaultStore.isUnlocked = true
+		#expect(await vaultStore.loadProjects())
+		guard case .success = service.applyVaultTransaction(
+			project: .delete(vaultId: project.id, deletePayload: true),
+			data: []
+		) else {
+			Issue.record("Expected project deletion to succeed")
+			return
+		}
+
+		vaultStore.selectedProjectId = project.id
+		try #require(try await waitUntil { vaultStore.selectedProjectId == nil })
+		#expect(!vaultStore.hasLoadedProtectionState(for: project.id))
+		#expect(vaultStore.protectionLoadStates[project.id] == nil)
+	}
+
+	@Test("a failed snapshot load preserves companion resume notices for the next snapshot")
+	func failedSnapshotPreservesResumeNotices() async throws {
+		let mock = MockKeychainService()
+		let vaultId = "notice-proj-1"
+		mock.envStorage[vaultId] = (name: "Notice", path: "", environments: ["default": ["A": "1"]])
+		mock.pendingCompanionNotices = [vaultId: CompanionEngine.Plan.Notice(kind: "restore", features: ["protection"])]
+		// Corrupt org associations so the first snapshot fails after `projectStatesResult`.
+		mock.dataStorage["__org_associations__"] = Data("not-json".utf8)
+		let coordinator = VaultPersistenceCoordinator(service: mock)
+
+		let first = await coordinator.loadSnapshot()
+		if case .success = first { Issue.record("Expected first snapshot to fail on invalid org associations") }
+		#expect(mock.pendingCompanionNotices[vaultId]?.kind == "restore")
+
+		// Repair org associations -> second snapshot succeeds and delivers the notice once.
+		mock.dataStorage.removeValue(forKey: "__org_associations__")
+		let second = try await coordinator.loadSnapshot().get()
+		#expect(second.companionNotices[vaultId]?.kind == "restore")
+		#expect(mock.pendingCompanionNotices.isEmpty)
+	}
 }
 
 @Suite("Keychain error guidance")

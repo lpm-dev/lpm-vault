@@ -60,7 +60,7 @@ final class AgentApprovalCoordinator: @unchecked Sendable {
 	private let core: AgentCoreEngine
 	private let nowProvider: @Sendable () -> UInt64
 	private let lock = NSLock()
-	private var onCoreStateMutated: (@Sendable () -> Void)?
+	private var onCoreStateMutated: (@Sendable (_ extendTickByMs: UInt64?) -> Void)?
 	private var activePrompts: [String: ActivePrompt] = [:]
 	private var promptByWaiterId: [String: String] = [:]
 	private var contextsByWindowId: [String: LAContext] = [:]
@@ -77,13 +77,13 @@ final class AgentApprovalCoordinator: @unchecked Sendable {
 		self.nowProvider = nowProvider
 	}
 
-	func setOnCoreStateMutated(_ handler: (@Sendable () -> Void)?) {
+	func setOnCoreStateMutated(_ handler: (@Sendable (_ extendTickByMs: UInt64?) -> Void)?) {
 		lock.withLock { onCoreStateMutated = handler }
 	}
 
-	private func notifyCoreStateMutated() {
+	private func notifyCoreStateMutated(extendTickByMs: UInt64? = nil) {
 		let handler = lock.withLock { onCoreStateMutated }
-		handler?()
+		handler?(extendTickByMs)
 	}
 
 	var hasActiveState: Bool {
@@ -151,12 +151,15 @@ final class AgentApprovalCoordinator: @unchecked Sendable {
 
 	func cancelWaiter(_ waiterId: String) {
 		let dismissed: [String]
-		if let data = try? core.cancelWaiter(waiterId: waiterId),
-			let parsed = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-			let ids = parsed["dismissedPromptIds"] as? [String]
-		{
+		if let data = try? core.cancelWaiter(waiterId: waiterId) {
 			notifyCoreStateMutated()
-			dismissed = ids
+			if let parsed = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+				let ids = parsed["dismissedPromptIds"] as? [String]
+			{
+				dismissed = ids
+			} else {
+				dismissed = []
+			}
 		} else {
 			dismissed = []
 		}
@@ -403,7 +406,9 @@ final class AgentApprovalCoordinator: @unchecked Sendable {
 		case .immediate(let outcome):
 			switch outcome {
 			case .cancelled, .unavailable:
-				_ = try? core.cancelWaiter(waiterId: waiterId)
+				if (try? core.cancelWaiter(waiterId: waiterId)) != nil {
+					notifyCoreStateMutated()
+				}
 			default:
 				break
 			}
@@ -470,7 +475,7 @@ final class AgentApprovalCoordinator: @unchecked Sendable {
 					let startsDeclineCooldown = (laCode == .userCancel || laCode == .authenticationFailed || error == nil)
 					if startsDeclineCooldown {
 						_ = try? self.core.resolvePrompt(promptId: promptId, approved: false, nowMs: nowMs)
-						self.notifyCoreStateMutated()
+						self.notifyCoreStateMutated(extendTickByMs: 70_000)
 						self.finishPrompt(promptId: promptId, approved: false, context: boxedCtx.raw, outcome: .declined(retryAfterSecs: 60))
 					} else {
 						let waiterIds: [String] = self.lock.withLock {
@@ -519,6 +524,7 @@ final class AgentApprovalCoordinator: @unchecked Sendable {
 				for wid in remainingWaiterIds {
 					_ = try? core.cancelWaiter(waiterId: wid)
 				}
+				notifyCoreStateMutated()
 				dismissPrompts([promptId], outcome: .cancelled)
 				return .cancelled
 			}
