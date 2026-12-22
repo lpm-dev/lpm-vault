@@ -37,7 +37,7 @@ RELEASE_SENSITIVE_SOURCE_FILES = {
     'LPMVault/Sources/Services/VaultCrypto.swift',
 }
 
-RELEASE_CONDITION = re.compile(r'^\s*#\s*(?:el)?if\b.*\b(?:DEBUG|SWIFT_PACKAGE)\b', re.MULTILINE)
+RELEASE_CONDITION = re.compile(r'^\s*#\s*(?:else)?if\b.*\b(?:DEBUG|SWIFT_PACKAGE)\b', re.MULTILINE)
 
 BUNDLE_PREFIXES = (
     'LPMVault/LPMVault.xcodeproj/',

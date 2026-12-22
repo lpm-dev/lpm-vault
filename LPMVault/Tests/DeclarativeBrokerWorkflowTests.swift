@@ -282,9 +282,8 @@ private final class FailingSecondWriteBrokerBackend: BrokerKeychainItemBackend, 
 
 private final class UnifiedSidebarSpyAgentManager: AgentManaging, @unchecked Sendable {
 	private let lock = NSLock()
-	private var _invalidatedVaultIds: [String] = []
-	var invalidatedVaultIds: [String] { lock.withLock { _invalidatedVaultIds } }
-	func clearInvalidated() { lock.withLock { _invalidatedVaultIds.removeAll() } }
+	private var _invalidations: [(vaultId: String, generation: UInt64)] = []
+	var invalidations: [(vaultId: String, generation: UInt64)] { lock.withLock { _invalidations } }
 
 	func listState() throws(AgentManageError) -> AgentManageSnapshot {
 		AgentManageSnapshot(
@@ -306,7 +305,7 @@ private final class UnifiedSidebarSpyAgentManager: AgentManaging, @unchecked Sen
 		AgentManageResponse(ok: true, state: nil, revokedSessionIds: [], createdWindowId: nil, error: nil)
 	}
 	func invalidateVault(vaultId: String, newGeneration: UInt64) throws(AgentManageError) -> AgentManageResponse {
-		lock.withLock { _invalidatedVaultIds.append(vaultId) }
+		lock.withLock { _invalidations.append((vaultId: vaultId, generation: newGeneration)) }
 		return AgentManageResponse(ok: true, state: nil, revokedSessionIds: [], createdWindowId: nil, error: nil)
 	}
 	func releaseHeldBinding(vaultId: String, bindingId: String) throws(AgentManageError) -> AgentManageResponse {
@@ -332,10 +331,9 @@ private final class UnifiedSidebarSpyAgentManager: AgentManaging, @unchecked Sen
 @MainActor
 private func makeUnifiedSidebarIsolatedStore(
 	project: VaultProject,
-	enableHiding: Bool = true,
 	publicKeysByEnv: [String: [String]] = [:],
 	brokerBackend: any BrokerKeychainItemBackend = TestBrokerKeychainBackend()
-) async throws -> (VaultStore, KeychainService, UnifiedSidebarSpyAgentManager, UserDefaults, String) {
+) async throws -> (VaultStore, KeychainService, UserDefaults, String) {
 	let suiteName = "dev.lpm.vault.unified-sidebar.\(UUID().uuidString)"
 	let defaults = try #require(UserDefaults(suiteName: suiteName))
 	defaults.removePersistentDomain(forName: suiteName)
@@ -356,19 +354,16 @@ private func makeUnifiedSidebarIsolatedStore(
 		preferences: defaults,
 		settings: VaultSettings(defaults: defaults)
 	)
-	let spyAgent = UnifiedSidebarSpyAgentManager()
 	store.isUnlocked = true
 	store.projects = [project]
 	store.selectedProjectId = project.id
 	store.selectedEnvironment = project.environments.keys.sorted().first ?? "default"
-	store.agentManageClient = spyAgent
-	if enableHiding {
-		_ = await store.setProjectHidingEnabled(true, for: project)
-		for (env, keys) in publicKeysByEnv where !keys.isEmpty {
-			_ = await store.setKeysPublic(Set(keys), in: env, for: project)
-		}
+	store.agentManageClient = UnifiedSidebarSpyAgentManager()
+	_ = await store.setProjectHidingEnabled(true, for: project)
+	for (env, keys) in publicKeysByEnv where !keys.isEmpty {
+		_ = await store.setKeysPublic(Set(keys), in: env, for: project)
 	}
-	return (store, service, spyAgent, defaults, suiteName)
+	return (store, service, defaults, suiteName)
 }
 
 @Suite("Atomic brokered credential swap")
@@ -383,7 +378,7 @@ struct AtomicBrokeredCredentialSwapTests {
 			path: "",
 			environments: ["live": ["CLOUDFLARE_ZONE_ID": DeclarativeBrokerRequestsTests.zoneA]]
 		)
-		let (store, _, spyAgent, defaults, suiteName) = try await makeUnifiedSidebarIsolatedStore(
+		let (store, service, defaults, suiteName) = try await makeUnifiedSidebarIsolatedStore(
 			project: project,
 			publicKeysByEnv: ["live": ["CLOUDFLARE_ZONE_ID"]],
 			brokerBackend: failingBackend
@@ -431,7 +426,9 @@ struct AtomicBrokeredCredentialSwapTests {
 			Issue.record("Initial conversion failed: \(convertOutcome)")
 			return
 		}
-		spyAgent.clearInvalidated()
+		let generationBeforeSwap = store.effectiveVaultGeneration(for: project.id)
+		let swapAgent = UnifiedSidebarSpyAgentManager()
+		store.agentManageClient = swapAgent
 
 		// 1. Atomic replacement succeeds, preserves approved path policy, and invalidates Agent.
 		let swapResult = await store.replaceBrokeredCredential(
@@ -443,7 +440,11 @@ struct AtomicBrokeredCredentialSwapTests {
 			Issue.record("Replacement failed: \(swapResult)")
 			return
 		}
-		#expect(try await waitUntil { spyAgent.invalidatedVaultIds.contains(project.id) })
+		let generationAfterSwap = store.effectiveVaultGeneration(for: project.id)
+		#expect(generationAfterSwap != generationBeforeSwap)
+		#expect(try await waitUntil {
+			swapAgent.invalidations.contains { $0.vaultId == project.id && $0.generation == generationAfterSwap }
+		})
 		let updatedBinding = try #require(updatedRecord.bindings.first { $0.id == binding.id })
 		if case .http(let http) = updatedBinding.spec {
 			#expect(http.pathPolicy == initialPolicy)
@@ -472,6 +473,8 @@ struct AtomicBrokeredCredentialSwapTests {
 			return
 		}
 		failingBackend.failCredentialWrites = false
+		let persistedAfterFailure = try #require(try service.brokerBindingsResult(vaultId: project.id).get())
+		#expect(persistedAfterFailure == updatedRecord)
 		let revealedAfterFailure = await store.revealBrokeredCredential(vaultId: project.id, bindingId: binding.id)
 		guard case .success(let preservedBytes) = revealedAfterFailure else {
 			Issue.record("Reveal after failed swap failed: \(revealedAfterFailure)")
@@ -504,15 +507,11 @@ extension SheetInteractionTests {
 
 		private func makeIsolatedStore(
 			project: VaultProject,
-			enableHiding: Bool = true,
-			publicKeysByEnv: [String: [String]] = [:],
-			brokerBackend: any BrokerKeychainItemBackend = TestBrokerKeychainBackend()
-		) async throws -> (VaultStore, KeychainService, UnifiedSidebarSpyAgentManager, UserDefaults, String) {
+			publicKeysByEnv: [String: [String]] = [:]
+		) async throws -> (VaultStore, KeychainService, UserDefaults, String) {
 			try await makeUnifiedSidebarIsolatedStore(
 				project: project,
-				enableHiding: enableHiding,
-				publicKeysByEnv: publicKeysByEnv,
-				brokerBackend: brokerBackend
+				publicKeysByEnv: publicKeysByEnv
 			)
 		}
 
@@ -550,7 +549,7 @@ extension SheetInteractionTests {
 				path: folder.path,
 				environments: ["dev": ["APP_NAME": "demo"]]
 			)
-			let (store, _, _, defaults, suiteName) = try await makeIsolatedStore(project: project)
+			let (store, _, defaults, suiteName) = try await makeIsolatedStore(project: project)
 			defer { store.lock(); defaults.removePersistentDomain(forName: suiteName) }
 			let stubHelper = AgentRegistrationService(
 				controller: StubHelperController(initial: .enabled)
@@ -671,7 +670,7 @@ extension SheetInteractionTests {
 					"live": ["CLOUDFLARE_ZONE_ID": DeclarativeBrokerRequestsTests.zoneB]
 				]
 			)
-			let (store, _, _, defaults, suiteName) = try await makeIsolatedStore(
+			let (store, _, defaults, suiteName) = try await makeIsolatedStore(
 				project: project,
 				publicKeysByEnv: ["live": ["CLOUDFLARE_ZONE_ID"]]
 			)
@@ -854,7 +853,7 @@ extension SheetInteractionTests {
 					],
 				]
 			)
-			let (store, _, _, defaults, suiteName) = try await makeIsolatedStore(
+			let (store, _, defaults, suiteName) = try await makeIsolatedStore(
 				project: project,
 				publicKeysByEnv: ["live": ["CLOUDFLARE_ZONE_ID"]]
 			)
@@ -967,5 +966,80 @@ extension SheetInteractionTests {
 			#expect(store.protectionBadge(for: "DB_POOL_MAX_CONNECTIONS", in: "live", projectId: project.id) == .hidden)
 		}
 
+		@Test("Prepared PostgreSQL read-only sidebar updates Access summary when superuser override is toggled and resets on destination change")
+		func postgresPreparedSidebarUpdatesSummaryForSuperuserOverride() async throws {
+			let folder = FileManager.default.temporaryDirectory
+				.appendingPathComponent("lpm-vault-sidebar-pg-override-\(UUID().uuidString)")
+			try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+			defer { try? FileManager.default.removeItem(at: folder) }
+
+			let json = """
+			{
+				"brokerRequests": {
+					"version": 1,
+					"environments": {
+						"live": {
+							"DATABASE_URL": { "presetId": "postgresql", "action": "connect-read-only" }
+						}
+					}
+				}
+			}
+			"""
+			try json.write(to: folder.appendingPathComponent("lpm.json"), atomically: true, encoding: .utf8)
+
+			let project = VaultProject(
+				id: "proj-sidebar-pg-override",
+				name: "PG Sidebar Override App",
+				path: folder.path,
+				environments: ["live": ["APP_NAME": "demo"]]
+			)
+			let (store, _, defaults, suiteName) = try await makeIsolatedStore(project: project)
+			defer { store.lock(); defaults.removePersistentDomain(forName: suiteName) }
+			let stubHelper = AgentRegistrationService(controller: StubHelperController(initial: .enabled))
+
+			var revealedKeys: Set<String> = []
+			let host = SheetTestHost(
+				VaultInspectorView(
+					store: store,
+					project: project,
+					environments: ["live"],
+					mode: .environment("live"),
+					selectedKey: "DATABASE_URL",
+					revealedKeys: Binding(get: { revealedKeys }, set: { revealedKeys = $0 }),
+					onClose: {},
+					onCopy: { _ in },
+					onDelete: { _, _ in },
+					onAddElsewhere: { _, _ in },
+					onRenamed: { _, _ in },
+					agentRegistration: stubHelper
+				),
+				size: NSSize(width: 420, height: 760)
+			)
+			defer { host.window.close() }
+			try await host.settle()
+
+			try host.enterText("postgresql://postgres:secret@host-a.example:5432/db_a", placeholder: "Paste read-only PostgreSQL URL (postgresql://…)")
+			try await host.settle()
+			let beforeOverride = try await host.text()
+			#expect(beforeOverride.contains("Superuser role (postgres) requires confirmation before saving."))
+			#expect(!beforeOverride.contains("Connect with a read-only role"))
+			#expect(try await host.waitForElement(saying: "Save & allow").isEnabledNow == false)
+
+			let toggle = try await host.waitForElement(saying: "Proceed with postgres anyway")
+			toggle.press()
+			try await host.settle()
+			let afterOverride = try await host.text()
+			#expect(afterOverride.contains("Connect with superuser role (override)"))
+			#expect(!afterOverride.contains("Connect with a read-only role"))
+			#expect(try await host.waitForElement(saying: "Save & allow").isEnabledNow == true)
+
+			// Changing destination must reset the superuser override and revert the summary.
+			try host.enterText("postgresql://postgres:secret@host-b.example:5432/db_b", placeholder: "Paste read-only PostgreSQL URL (postgresql://…)")
+			try await host.settle()
+			let afterDestinationChange = try await host.text()
+			#expect(afterDestinationChange.contains("Superuser role (postgres) requires confirmation before saving."))
+			#expect(!afterDestinationChange.contains("Connect with superuser role (override)"))
+			#expect(try await host.waitForElement(saying: "Save & allow").isEnabledNow == false)
+		}
 	}
 }

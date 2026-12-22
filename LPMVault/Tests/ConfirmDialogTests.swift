@@ -59,21 +59,6 @@ extension SheetInteractionTests {
 		}
 
 		private func pressReturn(in sheet: NSWindow) throws -> Bool { try press("\r", code: 36, in: sheet) }
-
-		/// Presses Return in the field being edited, which submits it. The field's
-		/// editor runs Return's command, as a key press does once AppKit has read
-		/// it: the field's delegate, SwiftUI's submit, sees it first. Sending the
-		/// key event itself depends on which window is key, which CI's runner
-		/// doesn't keep; inserting a newline directly skips the delegate.
-		private func submitField(in sheet: NSWindow) throws {
-			let editor = try #require(sheet.firstResponder as? NSTextView, "A field is being edited")
-			editor.doCommand(by: #selector(NSResponder.insertNewline(_:)))
-		}
-
-		private func isEnabled(_ title: String, in sheet: NSWindow) -> Bool {
-			guard let content = sheet.contentView else { return false }
-			return AccessibilityTree.visibleElements(in: sheet, of: content).first { $0.role == .button && $0.says(title) }?.isEnabledNow == true
-		}
 		private func pressEscape(in sheet: NSWindow) throws -> Bool { try press("\u{1b}", code: 53, in: sheet) }
 
 		@Test("Delete Locally asks a short question, names the project and its folder in a card, ignores Return, and deletes on its button")

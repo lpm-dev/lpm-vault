@@ -77,6 +77,14 @@ enum TestBackupCodec {
 	static func seal(payload: SecretBytes, passphrase: String) -> Result<Data, BackupEngine.Failure> {
 		guard !passphrase.isEmpty else { return .failure(.passphraseEmpty) }
 		guard passphrase.utf8.count <= BackupEngine.maximumPassphraseBytes else { return .failure(.passphraseTooLong) }
+		switch BackupEngine.strength(of: passphrase) {
+		case .success(let strength) where !strength.acceptable:
+			return .failure(.passphraseWeak(guessesLog10: strength.guessesLog10))
+		case .failure(let failure):
+			return .failure(failure)
+		case .success:
+			break
+		}
 		guard payload.count <= BackupEngine.maximumFileBytes else { return .failure(.tooLarge) }
 		let phraseData = Data(passphrase.utf8)
 		let totalBytes = magic.count + 4 + phraseData.count + payload.count
@@ -128,7 +136,7 @@ enum TestBackupCodec {
 			if let index = members.firstIndex(where: { $0.key == "keys" }) {
 				let keyValue = members.remove(at: index).value
 				guard let parsed = parseKeys(keyValue) else {
-					return .failure(.invalidContents(reason: "keys", offset: nil))
+					return .failure(.invalidContents(reason: "structure", offset: nil))
 				}
 				keys = parsed
 				root = .object(members)
@@ -141,16 +149,19 @@ enum TestBackupCodec {
 		}
 	}
 
+	private static func hasOnlyAllowedFields(_ value: LPMConfigJSON, allowed: Set<String>) -> Bool {
+		guard case .object(let members) = value else { return false }
+		return members.allSatisfy { allowed.contains($0.key) }
+	}
+
 	private static func parseKeys(_ value: LPMConfigJSON) -> BackupKeys? {
-		guard case .object(let members) = value else { return nil }
-		for member in members where !allowedKeyFields.contains(member.key) {
-			return nil
-		}
+		guard hasOnlyAllowedFields(value, allowed: allowedKeyFields) else { return nil }
 		var keys = BackupKeys()
 		if let rawRoots = value["personalRoots"] {
 			guard case .array(let roots) = rawRoots else { return nil }
 			for item in roots {
-				guard case .string(let account)? = item["account"],
+				guard hasOnlyAllowedFields(item, allowed: ["account", "key"]),
+					case .string(let account)? = item["account"],
 					case .string(let key)? = item["key"]
 				else { return nil }
 				keys.personalRoots.append(.init(account: account, key: SecretBytes(utf8: key)))
@@ -159,7 +170,9 @@ enum TestBackupCodec {
 		if let rawSharing = value["sharingKeys"] {
 			guard case .array(let sharing) = rawSharing else { return nil }
 			for item in sharing {
-				guard case .string(let account)? = item["account"] else { return nil }
+				guard hasOnlyAllowedFields(item, allowed: ["account", "live", "pending"]),
+					case .string(let account)? = item["account"]
+				else { return nil }
 				let live: SecretBytes?
 				if let rawLive = item["live"] {
 					guard case .string(let s) = rawLive else { return nil }
@@ -184,7 +197,8 @@ enum TestBackupCodec {
 		if let rawFloors = value["keyFloors"] {
 			guard case .array(let floors) = rawFloors else { return nil }
 			for item in floors {
-				guard case .string(let digest)? = item["name"],
+				guard hasOnlyAllowedFields(item, allowed: ["name", "version"]),
+					case .string(let digest)? = item["name"],
 					case .number(let raw)? = item["version"],
 					let version = Int(raw), version > 0
 				else { return nil }
@@ -194,7 +208,8 @@ enum TestBackupCodec {
 		if let rawCreds = value["brokerCredentials"] {
 			guard case .array(let creds) = rawCreds else { return nil }
 			for item in creds {
-				guard case .string(let vaultId)? = item["vaultId"],
+				guard hasOnlyAllowedFields(item, allowed: ["vaultId", "bindingId", "credential"]),
+					case .string(let vaultId)? = item["vaultId"],
 					case .string(let bindingId)? = item["bindingId"],
 					case .string(let credential)? = item["credential"]
 				else { return nil }

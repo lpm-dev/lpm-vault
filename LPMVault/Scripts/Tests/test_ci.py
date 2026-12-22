@@ -500,7 +500,10 @@ class EngineChangeTests(unittest.TestCase):
     def test_the_plan_job_reports_what_the_script_decides_for_the_runs_event(self):
         workflow = (self.ROOT / '.github/workflows/ci.yml').read_text()
         self.assertIn('      engine: ${{ steps.engine.outputs.needed }}\n', workflow)
-        self.assertIn("          fetch-depth: ${{ github.event_name == 'merge_group' && 0 || 2 }}\n", workflow)
+        self.assertIn("          fetch-depth: ${{ github.event_name == 'merge_group' && '0' || '2' }}\n", workflow)
+        depth_line = next(line.strip() for line in workflow.splitlines() if 'fetch-depth:' in line)
+        self.assertEqual(expanded(depth_line, {'event_name': 'merge_group'}), 'fetch-depth: 0')
+        self.assertEqual(expanded(depth_line, {'event_name': 'pull_request'}), 'fetch-depth: 2')
         self.assertIn('          BASE: ${{ github.event.merge_group.base_sha }}\n        run: python3 LPMVault/Scripts/engine-changes.py'
                       ' --event "$GITHUB_EVENT_NAME" --github-output "$GITHUB_OUTPUT" ${BASE:+"$BASE"}\n', workflow)
 
@@ -890,7 +893,7 @@ class PassedTreeTests(unittest.TestCase):
         self.assertEqual(sorted(set(apart)), sorted([
             "group: ci-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.run_id }}",
             "cancel-in-progress: ${{ github.event_name == 'pull_request' }}",
-            "fetch-depth: ${{ github.event_name == 'merge_group' && 0 || 2 }}",
+            "fetch-depth: ${{ github.event_name == 'merge_group' && '0' || '2' }}",
             "if: github.event_name == 'merge_group'",
             "if: github.event_name != 'merge_group' && steps.cache.outputs.cache-hit != 'true'",
             "if: github.event_name == 'pull_request' && github.base_ref == github.event.repository.default_branch",
@@ -1125,12 +1128,23 @@ class ReleaseChangeTests(unittest.TestCase):
         ]:
             with self.subTest(path=path):
                 self.assertIsNotNone(release_changes.bundle_reason('M', path))
-        self.assertIsNotNone(release_changes.bundle_reason(
-            'M', 'LPMVault/Sources/Views/NewUI/VaultDesignSystem.swift',
-            before='#if SWIFT_PACKAGE\n#endif\n', after='struct X {}\n'))
-        self.assertIsNotNone(release_changes.bundle_reason(
-            'M', 'LPMVault/Sources/Models/VaultStore.swift',
-            before='struct X {}\n', after='#if !DEBUG\n#endif\n'))
+        for directive in [
+            '#if SWIFT_PACKAGE',
+            '#elseif SWIFT_PACKAGE',
+            '#elseif !SWIFT_PACKAGE',
+            '#if DEBUG',
+            '#if !DEBUG',
+            '#elseif DEBUG',
+            '#elseif !DEBUG',
+        ]:
+            with self.subTest(added=directive):
+                self.assertIsNotNone(release_changes.bundle_reason(
+                    'M', 'LPMVault/Sources/Models/VaultStore.swift',
+                    before='struct X {}\n', after=f'{directive}\n#endif\n'))
+            with self.subTest(removed=directive):
+                self.assertIsNotNone(release_changes.bundle_reason(
+                    'M', 'LPMVault/Sources/Views/NewUI/VaultDesignSystem.swift',
+                    before=f'{directive}\n#endif\n', after='struct X {}\n'))
 
     def test_every_tooling_trigger_also_triggers_the_enclosing_release_bundle_job(self):
         paths = [

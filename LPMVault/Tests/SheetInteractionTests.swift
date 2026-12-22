@@ -653,8 +653,6 @@ final class SheetTestHost<V: View> {
 
 	var value: String { textFields(in: view).first { $0 is NSSecureTextField }?.stringValue ?? "" }
 
-	var secureValues: [String] { textFields(in: view).compactMap { ($0 as? NSSecureTextField)?.stringValue } }
-
 	var isKeyFieldEnabled: Bool { textFields(in: view).first { !($0 is NSSecureTextField) }?.isEnabled ?? false }
 
 	/// Icon controls that follow a value field in the key inspector, by the

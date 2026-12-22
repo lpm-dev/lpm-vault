@@ -256,12 +256,29 @@ extension SheetInteractionTests {
 			defer { host.window.close() }
 			#expect(try await host.waitForText("Token stored"))
 
-			made.brokerBackend.holdReads()
+			made.revealGate.hold()
+			defer { made.revealGate.release() }
 			try await host.click("Reveal")
-			#expect(try await host.waitUntil { made.brokerBackend.isHoldingRead })
+			#expect(try await host.waitUntil { made.revealGate.isHolding })
+			// Synchronous KeychainService setup on MainActor must succeed while a reveal is suspended.
+			let concurrentService = KeychainService(
+				testingService: "dev.lpm.vault.route.concurrent.\(UUID().uuidString)",
+				backend: InMemoryKeychainBackend()
+			)
+			let concurrentResult = concurrentService.createEnvironments(
+				vaultId: "concurrent-setup",
+				projectName: "Concurrent Setup",
+				projectPath: "",
+				environments: ["default": ["TOKEN": "ok"]],
+				source: VaultHistorySource(.set)
+			)
+			guard case .success = concurrentResult else {
+				Issue.record("Concurrent MainActor KeychainService setup failed while reveal was suspended: \(concurrentResult)")
+				return
+			}
 			made.store.valueAccess.hideRevealed()
-			made.brokerBackend.release()
-			#expect(try await host.waitUntil { !made.brokerBackend.isHoldingRead })
+			made.revealGate.release()
+			#expect(try await host.waitUntil { !made.revealGate.isHolding })
 			try await quietPeriod()
 			#expect(try await !host.text().contains("cf_route_secret_v1"))
 		}
