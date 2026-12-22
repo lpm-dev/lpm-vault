@@ -580,6 +580,7 @@ protocol KeychainServiceProtocol: Sendable {
 	func protectionAndBrokerStateResult(
 		vaultId: String
 	) -> (protection: Result<ProtectionRecord?, KeychainError>, bindings: Result<ProjectBindingsRecord?, KeychainError>)
+	func selectedProjectBundleResult(vaultId: String) -> VaultSelectedProjectBundle
 	func hasBrokeredBindingsResult(vaultId: String) -> Result<Bool, KeychainError>
 	func convertToBrokeredResult(_ request: VaultBrokerConversionRequest) -> Result<VaultBrokerConversionResult, KeychainError>
 	func updateBrokeredBindingResult(vaultId: String, binding: ProjectBindingsRecord.BindingRecord) -> Result<ProjectBindingsRecord, KeychainError>
@@ -612,6 +613,13 @@ protocol KeychainServiceProtocol: Sendable {
 }
 
 /// What one listing says about a set of projects.
+struct VaultSelectedProjectBundle: Sendable {
+	let project: Result<VaultProject?, KeychainError>
+	let cliAccess: Result<VaultCliAccess, KeychainError>
+	let protection: Result<ProtectionRecord?, KeychainError>
+	let bindings: Result<ProjectBindingsRecord?, KeychainError>
+}
+
 struct VaultProjectStates: Equatable, Sendable {
 	/// Each project's CLI approval as its item claims it.
 	let cliAccess: [String: VaultCliAccess]
@@ -668,6 +676,15 @@ extension KeychainServiceProtocol {
 		vaultId: String
 	) -> (protection: Result<ProtectionRecord?, KeychainError>, bindings: Result<ProjectBindingsRecord?, KeychainError>) {
 		(protection: protectionRecordResult(vaultId: vaultId), bindings: brokerBindingsResult(vaultId: vaultId))
+	}
+	func selectedProjectBundleResult(vaultId: String) -> VaultSelectedProjectBundle {
+		let state = protectionAndBrokerStateResult(vaultId: vaultId)
+		return VaultSelectedProjectBundle(
+			project: getProjectResult(vaultId: vaultId),
+			cliAccess: cliAccessResult(vaultId: vaultId),
+			protection: state.protection,
+			bindings: state.bindings
+		)
 	}
 	func hasBrokeredBindingsResult(vaultId: String) -> Result<Bool, KeychainError> { .success(false) }
 	func convertToBrokeredResult(_ request: VaultBrokerConversionRequest) -> Result<VaultBrokerConversionResult, KeychainError> {
@@ -943,6 +960,12 @@ protocol KeychainStoreBackend {
 	/// read; nil when it's absent. Throws `contradictoryApproval` for
 	/// attributes that contradict each other.
 	func readClaimingAccess(service: String, account: String) throws -> (data: Data, access: VaultCliAccess)?
+	/// `account`'s data with its claimed approval reading, from one read;
+	/// contradictory approval attributes do not discard the data.
+	func readWithAccessReading(
+		service: String,
+		account: String
+	) throws -> (data: Data, access: Result<VaultCliAccess, KeychainStoreError>)?
 	func write(service: String, account: String, data: Data) throws
 	func add(service: String, account: String, data: Data) throws
 	func add(service: String, account: String, data: Data, access: VaultCliAccess) throws
@@ -1040,6 +1063,17 @@ extension KeychainStoreBackend {
 	func readClaimingAccess(service: String, account: String) throws -> (data: Data, access: VaultCliAccess)? {
 		guard let data = try read(service: service, account: account) else { return nil }
 		return (data, try cliAccess(service: service, account: account))
+	}
+
+	func readWithAccessReading(
+		service: String,
+		account: String
+	) throws -> (data: Data, access: Result<VaultCliAccess, KeychainStoreError>)? {
+		guard let data = try read(service: service, account: account) else { return nil }
+		let access: Result<VaultCliAccess, KeychainStoreError>
+		do { access = .success(try cliAccess(service: service, account: account)) }
+		catch let error as KeychainStoreError { access = .failure(error) }
+		return (data, access)
 	}
 
 	func accounts(service: String) throws -> [String: VaultCliAccess] {
@@ -1437,6 +1471,14 @@ struct SecurityKeychainStoreBackend: KeychainStoreBackend, LPMHomeKeychain {
 	}
 
 	func readClaimingAccess(service: String, account: String) throws -> (data: Data, access: VaultCliAccess)? {
+		guard let read = try readWithAccessReading(service: service, account: account) else { return nil }
+		return (read.data, try read.access.get())
+	}
+
+	func readWithAccessReading(
+		service: String,
+		account: String
+	) throws -> (data: Data, access: Result<VaultCliAccess, KeychainStoreError>)? {
 		var query = Self.identityQuery(service: service, account: account)
 		query[kSecUseAuthenticationContext as String] = authentication.current()
 		query[kSecReturnData as String] = true
@@ -1452,7 +1494,10 @@ struct SecurityKeychainStoreBackend: KeychainStoreBackend, LPMHomeKeychain {
 		guard let attributes = result as? [String: Any], let data = attributes[kSecValueData as String] as? Data else {
 			throw KeychainStoreError.status(operation: "read", code: errSecInternalComponent)
 		}
-		return (data, try Self.cliAccess(attributes: attributes))
+		let access: Result<VaultCliAccess, KeychainStoreError>
+		do { access = .success(try Self.cliAccess(attributes: attributes)) }
+		catch let error as KeychainStoreError { access = .failure(error) }
+		return (data, access)
 	}
 
 	func write(
@@ -2736,8 +2781,20 @@ final class SharedKeychainStore: @unchecked Sendable {
 	func read(account: String) throws -> Data? {
 		try VaultKeychainTransactionLock.withLock {
 			try ensureRecoveredUnlocked()
+			if let listing = scope.listing, listing[account] == nil { return nil }
 			return try backend.read(service: service, account: account)
 		}
+	}
+
+	func readWithAccessReadingUnlocked(
+		account: String
+	) throws -> (data: Data, access: Result<VaultCliAccess, KeychainStoreError>)? {
+		if let listing = scope.listing, listing[account] == nil { return nil }
+		let result = try backend.readWithAccessReading(service: service, account: account)
+		if let result, case .success(let access) = result.access, EnvValidation.isSafeVaultId(account) {
+			scope.claimedAccess[account] = access
+		}
+		return result
 	}
 
 	func cliAccess(account: String) throws -> VaultCliAccess {
@@ -2792,7 +2849,8 @@ final class SharedKeychainStore: @unchecked Sendable {
 	}
 
 	func readUnlocked(account: String) throws -> Data? {
-		try backend.read(service: service, account: account)
+		if let listing = scope.listing, listing[account] == nil { return nil }
+		return try backend.read(service: service, account: account)
 	}
 
 	/// Runs `body` holding the transaction lock, with reads macOS can't ask
@@ -3305,8 +3363,14 @@ final class SharedKeychainStore: @unchecked Sendable {
 				protectionRecord = nil
 				brokeredRecord = nil
 			} else {
-				let protectionAccount = try engine { try CompanionEngine.recordAccount(kind: ProtectionMarkerPlanner.protectionKind, vaultId: vaultId) }
-				let brokeredAccount = try engine { try CompanionEngine.recordAccount(kind: ProtectionMarkerPlanner.brokeredKind, vaultId: vaultId) }
+				let accounts = try engine {
+					try CompanionEngine.accountNames([
+						.init(role: .record, vaultId: vaultId, kind: ProtectionMarkerPlanner.protectionKind, part: nil),
+						.init(role: .record, vaultId: vaultId, kind: ProtectionMarkerPlanner.brokeredKind, part: nil),
+					])
+				}
+				let protectionAccount = accounts[0]
+				let brokeredAccount = accounts[1]
 				protectionRecord = inventory.contains(protectionAccount)
 					? .init(bytes: try readUnlocked(account: protectionAccount))
 					: nil
@@ -4630,6 +4694,105 @@ final class KeychainService: KeychainServiceProtocol, @unchecked Sendable {
 		} catch let error as KeychainStoreError { return .failure(keychainError(from: error)) }
 		catch let error as OverridesEngine.Failure { return .failure(.brokered(code: error.code, message: error.message)) }
 		catch { return .failure(.unexpectedStatus(errSecInternalComponent)) }
+	}
+
+	func selectedProjectBundleResult(vaultId: String) -> VaultSelectedProjectBundle {
+		guard EnvValidation.isSafeVaultId(vaultId) else {
+			return VaultSelectedProjectBundle(
+				project: .failure(.accessDenied),
+				cliAccess: .failure(.accessDenied),
+				protection: .failure(.accessDenied),
+				bindings: .failure(.accessDenied)
+			)
+		}
+		do {
+			return try VaultKeychainTransactionLock.withLock {
+				try store.ensureRecoveredUnlocked()
+				let projectResult: Result<VaultProject?, KeychainError>
+				var cliAccessResult: Result<VaultCliAccess, KeychainError>?
+				do {
+					let state = try ensureProjectIndexThrowing()
+					if let entry = try readProjectMetadataRecordThrowing(vaultId: vaultId, state: state)?.record {
+						try store.authorizeCompanion(vaultId: vaultId, .readExcludingOverrides)
+						if let read = try store.readWithAccessReadingUnlocked(account: vaultId) {
+							cliAccessResult = read.access.mapError(keychainError(from:))
+							projectResult = .success(VaultProject(
+								id: entry.id,
+								name: entry.name,
+								path: entry.path,
+								environments: try Self.decodeEnvironments(read.data)
+							))
+						} else {
+							projectResult = .failure(.itemNotFound)
+						}
+					} else {
+						projectResult = .success(nil)
+					}
+				} catch let error as KeychainStoreError {
+					projectResult = .failure(keychainError(from: error))
+				} catch {
+					projectResult = .failure(.encodingFailed)
+				}
+
+				let resolvedCliAccess: Result<VaultCliAccess, KeychainError>
+				if let cliAccessResult {
+					resolvedCliAccess = cliAccessResult
+				} else {
+					do {
+						resolvedCliAccess = .success(try store.cliAccess(account: vaultId))
+					} catch let error as KeychainStoreError {
+						resolvedCliAccess = .failure(keychainError(from: error))
+					} catch {
+						resolvedCliAccess = .failure(.unexpectedStatus(errSecInternalComponent))
+					}
+				}
+
+				let protection: Result<ProtectionRecord?, KeychainError>
+				do {
+					protection = .success(try store.effectiveProtectionUnlocked(vaultId: vaultId))
+				} catch let error as KeychainStoreError {
+					protection = .failure(keychainError(from: error))
+				} catch let error as BrokeredEngine.Failure {
+					protection = .failure(.brokered(code: error.code, message: error.message))
+				} catch {
+					protection = .failure(.unexpectedStatus(errSecInternalComponent))
+				}
+
+				let bindings: Result<ProjectBindingsRecord?, KeychainError>
+				do {
+					bindings = .success(try store.brokerStore?.readBindings(vaultId: vaultId)?.record)
+				} catch let error as KeychainStoreError {
+					bindings = .failure(keychainError(from: error))
+				} catch let error as BrokeredEngine.Failure {
+					bindings = .failure(.brokered(code: error.code, message: error.message))
+				} catch {
+					bindings = .failure(.unexpectedStatus(errSecInternalComponent))
+				}
+
+				return VaultSelectedProjectBundle(
+					project: projectResult,
+					cliAccess: resolvedCliAccess,
+					protection: protection,
+					bindings: bindings
+				)
+			}
+		} catch let error as KeychainStoreError {
+			let mapped = keychainError(from: error)
+			return VaultSelectedProjectBundle(
+				project: .failure(mapped),
+				cliAccess: .failure(mapped),
+				protection: .failure(mapped),
+				bindings: .failure(mapped)
+			)
+		} catch {
+			let mapped = KeychainError.unexpectedStatus(errSecInternalComponent)
+			return VaultSelectedProjectBundle(
+				project: .failure(mapped),
+				cliAccess: .failure(mapped),
+				protection: .failure(mapped),
+				bindings: .failure(mapped)
+			)
+		}
 	}
 
 	func protectionAndBrokerStateResult(

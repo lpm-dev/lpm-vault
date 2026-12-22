@@ -2729,12 +2729,11 @@ final class VaultStore {
     selectedProjectLoadFailure = nil
     cancelCliAccessChange()
     selectedProjectCliAccess = nil
+    selectedProjectCliAccessContradicts = false
     cliAccessLoadTask?.cancel()
-    cliAccessLoadTask = Task { [weak self] in await self?.refreshCliAccess() }
+    cliAccessLoadTask = nil
     protectionLoadTask?.cancel()
-    if let projectID = selectedProjectId {
-      protectionLoadTask = Task { [weak self] in await self?.loadProtectionAndBrokerState(for: projectID) }
-    }
+    protectionLoadTask = nil
     selectedProjectLoadGeneration &+= 1
     let generation = selectedProjectLoadGeneration
     selectedProjectLoadTask?.cancel()
@@ -2752,39 +2751,81 @@ final class VaultStore {
       projectBelongsToSelectedAccount(projectID),
       let current = projects.first(where: { $0.id == projectID })
     else { return }
+
     guard !current.hasLoadedEnvironments else {
       normalizeSelectedEnvironment()
+      cliAccessLoadTask = Task { [weak self] in await self?.refreshCliAccess() }
+      protectionLoadTask = Task { [weak self] in await self?.loadProtectionAndBrokerState(for: projectID) }
       return
     }
 
+    let session = vaultSessionGeneration
+    cliAccessLoadGeneration &+= 1
+    let cliAccessGeneration = cliAccessLoadGeneration
+    let cliAccessRevision = cliAccessProjectRevisions[projectID]
+    let protectionGen = (protectionLoadGenerations[projectID] ?? 0) &+ 1
+    protectionLoadGenerations[projectID] = protectionGen
+
     isLoadingSelectedProject = true
     let task = Task { [weak self, persistence] in
-      let result = await persistence.loadProject(vaultId: projectID)
+      let bundle = await persistence.loadSelectedProjectBundle(vaultId: projectID)
       guard !Task.isCancelled, let self,
-        generation == self.selectedProjectLoadGeneration,
+        session == self.vaultSessionGeneration,
         self.isUnlocked,
         self.selectedProjectId == projectID,
         self.projectBelongsToSelectedAccount(projectID)
       else { return }
 
-      switch result {
-      case .success(let loadedProject?):
-        guard let index = self.projects.firstIndex(where: { $0.id == projectID }) else {
+      if generation == self.selectedProjectLoadGeneration {
+        switch bundle.project {
+        case .success(let loadedProject?):
+          guard let index = self.projects.firstIndex(where: { $0.id == projectID }) else {
+            self.isLoadingSelectedProject = false
+            self.selectedProjectLoadTask = nil
+            return
+          }
+          self.projects[index] = loadedProject
+          self.normalizeSelectedEnvironment()
+        case .success(nil):
+          self.error = "The selected env project no longer exists in Keychain."
+          self.selectedProjectId = nil
+        case .failure(let failure):
+          self.selectedProjectLoadFailure = VaultLoadFailure(failure)
+        }
+        if generation == self.selectedProjectLoadGeneration {
           self.isLoadingSelectedProject = false
           self.selectedProjectLoadTask = nil
-          return
         }
-        self.projects[index] = loadedProject
-        self.normalizeSelectedEnvironment()
-      case .success(nil):
-        self.error = "The selected env project no longer exists in Keychain."
-        self.selectedProjectId = nil
-      case .failure(let failure):
-        self.selectedProjectLoadFailure = VaultLoadFailure(failure)
       }
-      if generation == self.selectedProjectLoadGeneration {
-        self.isLoadingSelectedProject = false
-        self.selectedProjectLoadTask = nil
+
+      if self.selectedProjectId == projectID,
+        cliAccessGeneration == self.cliAccessLoadGeneration,
+        self.cliAccessProjectRevisions[projectID] == cliAccessRevision
+      {
+        switch bundle.cliAccess {
+        case .success(let access):
+          self.selectedProjectCliAccess = access
+          self.projectCliAccess[projectID] = access
+        case .failure(.contradictoryApproval):
+          self.projectCliAccess.removeValue(forKey: projectID)
+          self.selectedProjectCliAccessContradicts = true
+        case .failure(let failure):
+          self.projectCliAccess.removeValue(forKey: projectID)
+          self.error = "Could not load CLI approval. \(failure.description)"
+        }
+      }
+
+      if self.protectionLoadGenerations[projectID] == protectionGen {
+        switch (bundle.protection, bundle.bindings) {
+        case (.success(let record), .success(let bindings)):
+          self.protectionRecords[projectID] = record
+          self.brokerBindingsByProject[projectID] = bindings
+          self.protectionLoadStates[projectID] = .loaded
+        default:
+          self.protectionRecords.removeValue(forKey: projectID)
+          self.brokerBindingsByProject.removeValue(forKey: projectID)
+          self.protectionLoadStates[projectID] = .failed
+        }
       }
     }
     selectedProjectLoadTask = task
@@ -10230,11 +10271,15 @@ final class VaultStore {
   }
 
   private func loadEnvironmentOrders() {
+    var updated = environmentOrders
     for project in projects {
       let key = Self.envOrderPrefix + project.id
       if let saved = preferences.stringArray(forKey: key) {
-        environmentOrders[project.id] = saved
+        updated[project.id] = saved
       }
+    }
+    if updated != environmentOrders {
+      environmentOrders = updated
     }
   }
 }

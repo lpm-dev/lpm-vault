@@ -270,8 +270,22 @@ actor VaultPersistenceCoordinator {
 		var projects = loadedMetadata.map(VaultProject.init(metadata:)).sorted {
 			$0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending
 		}
+		if strictPolicies && Task.isCancelled { return .failure(.accessDenied) }
+		// Read the service listing before per-project metadata records so
+		// absent sync-metadata and org-association items skip Keychain IPCs.
+		let projectIds = projects.map(\.id)
+		let states: VaultProjectStates
+		switch service.projectStatesResult(vaultIds: projectIds) {
+		case .success(let loaded): states = loaded
+		case .failure(let error) where strictPolicies: return .failure(error)
+		case .failure:
+			states = VaultProjectStates(
+				cliAccess: (try? service.readableCliAccess(vaultIds: projectIds).get()) ?? [:],
+				companion: [:])
+		}
+		if strictPolicies && Task.isCancelled { return .failure(.accessDenied) }
 		let metadata: [String: SyncMetadata]
-		switch loadSyncMetadataResult(projectIds: projects.map(\.id)) {
+		switch loadSyncMetadataResult(projectIds: projectIds) {
 		case .success(let value): metadata = value
 		case .failure(let error): return .failure(error)
 		}
@@ -279,16 +293,6 @@ actor VaultPersistenceCoordinator {
 		switch loadOrgAssociationsResult() {
 		case .success(let value): associations = value
 		case .failure(let error): return .failure(error)
-		}
-		if strictPolicies && Task.isCancelled { return .failure(.accessDenied) }
-		let states: VaultProjectStates
-		switch service.projectStatesResult(vaultIds: projects.map(\.id)) {
-		case .success(let loaded): states = loaded
-		case .failure(let error) where strictPolicies: return .failure(error)
-		case .failure:
-			states = VaultProjectStates(
-				cliAccess: (try? service.readableCliAccess(vaultIds: projects.map(\.id)).get()) ?? [:],
-				companion: [:])
 		}
 		if strictPolicies && Task.isCancelled { return .failure(.accessDenied) }
 		var selectedProjectRefusal: CompanionRefusal?
@@ -495,6 +499,10 @@ actor VaultPersistenceCoordinator {
 		vaultId: String
 	) -> (protection: Result<ProtectionRecord?, KeychainError>, bindings: Result<ProjectBindingsRecord?, KeychainError>) {
 		service.protectionAndBrokerStateResult(vaultId: vaultId)
+	}
+
+	func loadSelectedProjectBundle(vaultId: String) -> VaultSelectedProjectBundle {
+		service.selectedProjectBundleResult(vaultId: vaultId)
 	}
 
 	func hasBrokeredBindings(vaultId: String) -> Result<Bool, KeychainError> {

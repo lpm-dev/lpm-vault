@@ -227,6 +227,118 @@ struct KeychainServiceTests {
 		}
 	}
 
+	@Test("snapshot loading skips Keychain reads for absent sync metadata and org associations")
+	func snapshotSkipsAbsentSyncMetadataReads() async throws {
+		let backend = KeychainServiceTestBackend()
+		let service = KeychainService(testingService: "snapshot-skip-\(UUID().uuidString)", backend: backend)
+		let coordinator = VaultPersistenceCoordinator(service: service)
+		for idx in 0..<8 {
+			let id = "local-project-\(idx)"
+			#expect(succeeded(service.createEnvironments(
+				vaultId: id,
+				projectName: "Local \(idx)",
+				projectPath: "",
+				environments: ["default": ["K": "V"]],
+				source: VaultHistorySource(.set)
+			)))
+		}
+		let syncMeta = SyncMetadata(
+			lastSyncedAt: Date(),
+			lastAction: "push",
+			lastVersion: 1,
+			isDirty: false,
+			binding: SyncPrincipalBinding(registryURL: "https://lpm.dev", principalID: "user-1", scope: "personal")
+		)
+		struct SyncRecord: Encodable {
+			let schemaVersion = VaultKeychainRecordContract.syncMetadataSchemaVersion
+			let vaultId: String
+			let metadata: SyncMetadata
+		}
+		let syncedAccount = VaultKeychainRecordContract.syncMetadataAccount(vaultId: "local-project-0")
+		#expect(service.writeData(
+			account: syncedAccount,
+			data: try JSONEncoder().encode(SyncRecord(vaultId: "local-project-0", metadata: syncMeta))
+		))
+
+		let beforeCount = backend.recordedReads.count
+		let snapshot = try await coordinator.loadSnapshot().get()
+		let reads = backend.recordedReads.dropFirst(beforeCount).map(\.account)
+
+		#expect(snapshot.projects.count == 8)
+		#expect(Set(snapshot.syncMetadata.keys) == ["local-project-0"])
+		#expect(reads.contains(syncedAccount))
+		for idx in 1..<8 {
+			let absentAccount = VaultKeychainRecordContract.syncMetadataAccount(vaultId: "local-project-\(idx)")
+			#expect(!reads.contains(absentAccount))
+		}
+		#expect(!reads.contains("__org_associations__"))
+	}
+
+	@Test("selected project bundle loads values, approval, and protection in one transaction lock scope")
+	func selectedProjectBundleUsesSingleTransactionScope() throws {
+		final class ContradictoryBackend: KeychainStoreBackend, @unchecked Sendable {
+			private let lock = NSLock()
+			private var storage: [String: Data] = [:]
+			var txMarkerReads = 0
+			var combinedReads = 0
+			var contradictoryAccounts: Set<String> = []
+
+			private func key(_ service: String, _ account: String) -> String { "\(service)\u{0}\(account)" }
+			func read(service: String, account: String) throws -> Data? {
+				lock.withLock {
+					if account == "__vault_transaction_v3__" { txMarkerReads += 1 }
+					return storage[key(service, account)]
+				}
+			}
+			func readWithAccessReading(service: String, account: String) throws -> (data: Data, access: Result<VaultCliAccess, KeychainStoreError>)? {
+				lock.withLock {
+					combinedReads += 1
+					guard let data = storage[key(service, account)] else { return nil }
+					let access: Result<VaultCliAccess, KeychainStoreError> = contradictoryAccounts.contains(account)
+						? .failure(.contradictoryApproval)
+						: .success(.automatic)
+					return (data, access)
+				}
+			}
+			func write(service: String, account: String, data: Data) throws {
+				lock.withLock { storage[key(service, account)] = data }
+			}
+			func add(service: String, account: String, data: Data) throws {
+				try lock.withLock {
+					let k = key(service, account)
+					guard storage[k] == nil else { throw KeychainStoreError.status(operation: "add", code: errSecDuplicateItem) }
+					storage[k] = data
+				}
+			}
+			func delete(service: String, account: String) throws -> Bool {
+				lock.withLock { storage.removeValue(forKey: key(service, account)) != nil }
+			}
+			func accounts(service: String) throws -> [String: VaultCliAccess] { [:] }
+		}
+
+		let backend = ContradictoryBackend()
+		let service = KeychainService(testingService: "bundle-\(UUID().uuidString)", backend: backend)
+		#expect(succeeded(service.createEnvironments(
+			vaultId: "proj-bundle",
+			projectName: "Bundle",
+			projectPath: "",
+			environments: ["default": ["API_KEY": "secret"]],
+			source: VaultHistorySource(.set)
+		)))
+		backend.contradictoryAccounts.insert("proj-bundle")
+		backend.txMarkerReads = 0
+		backend.combinedReads = 0
+
+		let bundle = service.selectedProjectBundleResult(vaultId: "proj-bundle")
+		#expect(backend.txMarkerReads == 1)
+		#expect(backend.combinedReads == 1)
+		let project = try #require(try bundle.project.get())
+		#expect(project.value(for: "API_KEY", in: "default") == "secret")
+		#expect(bundle.cliAccess == .failure(.contradictoryApproval))
+		#expect(try bundle.protection.get() == nil)
+		#expect(try bundle.bindings.get() == nil)
+	}
+
 	// MARK: - Backups
 
 	@Test("a backup reads every vault, listed or removed from the sidebar, with its CLI approval, and leaves the store's records out")
