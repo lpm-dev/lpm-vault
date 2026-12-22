@@ -622,4 +622,89 @@ struct ProjectEnvSchemaFileTests {
         #expect(environments["base"] == .string(".env"))
     }
 
+	@Test("LPMConfigJSON round-trips plain strings, escapes, control chars, UTF-8, and surrogates")
+	func configJSONRoundTripAndEscapes() throws {
+		var allControls = ""
+		for scalarValue in 0x00...0x1F {
+			allControls.unicodeScalars.append(Unicode.Scalar(scalarValue)!)
+		}
+		let raw = #"{"plain":"hello world 🚀 日本語","escaped":"a\"b\\c\/d\b\f\n\r\t","surrogate":"\uD83D\uDE80","empty":"","num":-12.34e+5,"bools":[true,false,null]}"#
+		let parsed = try LPMConfigJSON(parsing: Data(raw.utf8), rejectDuplicateKeys: true)
+		#expect(parsed["plain"] == .string("hello world 🚀 日本語"))
+		#expect(parsed["escaped"] == .string("a\"b\\c/d\u{08}\u{0C}\n\r\t"))
+		#expect(parsed["surrogate"] == .string("🚀"))
+		#expect(parsed["empty"] == .string(""))
+		#expect(parsed["num"] == .number("-12.34e+5"))
+
+		let withControls = LPMConfigJSON.object([
+			.init(key: "ctrl", value: .string(allControls)),
+			.init(key: "quote", value: .string("\"\\")),
+			.init(key: "plain", value: .string("no-escapes-here")),
+		])
+		let compact = try withControls.compactData(maximumBytes: 1024)
+		let compactText = String(decoding: compact, as: UTF8.self)
+		#expect(compactText.contains(#"\u0000\u0001"#))
+		#expect(compactText.contains(#"\b\t\n\u000b\f\r\u000e"#))
+		#expect(compactText.contains(#"\u001f"#))
+		#expect(compactText.contains(#"\"\\"#))
+		#expect(try LPMConfigJSON(parsing: compact, rejectDuplicateKeys: true) == withControls)
+		#expect(try LPMConfigJSON(parsing: Data(withControls.rendered().utf8), rejectDuplicateKeys: true) == withControls)
+	}
+
+	@Test("LPMConfigJSON handles BOM, byte-exact duplicate keys, limits, and editingMember")
+	func configJSONBOMDuplicatesLimitsAndEditing() throws {
+		let bom = Data([0xEF, 0xBB, 0xBF])
+		let nfc = "\u{00E9}"
+		let nfd = "e\u{0301}"
+		let body = Data("{\"\(nfc)\":1,\"\(nfd)\":2}".utf8)
+		let doc = try LPMConfigJSON(parsing: bom + body, rejectDuplicateKeys: true)
+		#expect(doc[nfc] == .number("1"))
+		#expect(doc[nfd] == .number("2"))
+
+		let dupData = Data(#"{"a":1,"b":2,"a":3}"#.utf8)
+		let merged = try LPMConfigJSON(parsing: dupData, rejectDuplicateKeys: false)
+		#expect(merged == .object([.init(key: "a", value: .number("3")), .init(key: "b", value: .number("2"))]))
+		#expect(throws: LPMConfigJSON.ParseError.duplicateKey) {
+			_ = try LPMConfigJSON(parsing: dupData, rejectDuplicateKeys: true)
+		}
+
+		// Exact maximumBytes boundary
+		let exactCompact = try merged.compactData(maximumBytes: 1024)
+		#expect(try merged.compactData(maximumBytes: exactCompact.count) == exactCompact)
+		#expect(throws: LPMConfigJSON.RenderError.tooLarge) {
+			_ = try merged.compactData(maximumBytes: exactCompact.count - 1)
+		}
+		let exactPretty = try merged.renderedData(maximumBytes: 1024)
+		#expect(try merged.renderedData(maximumBytes: exactPretty.count) == exactPretty)
+		#expect(throws: LPMConfigJSON.RenderError.tooLarge) {
+			_ = try merged.renderedData(maximumBytes: exactPretty.count - 1)
+		}
+
+		// Deep nesting up to 128 levels (tests >256-space indent chunking) and >128 fails
+		var deep = LPMConfigJSON.null
+		for _ in 0..<128 {
+			deep = .array([deep])
+		}
+		let deepPretty = try deep.renderedData(maximumBytes: 128 * 1024)
+		#expect(try LPMConfigJSON(parsing: deepPretty) == deep)
+		let tooDeepData = Data((String(repeating: "[", count: 129) + String(repeating: "]", count: 129)).utf8)
+		#expect(throws: LPMConfigJSON.ParseError.tooDeep) {
+			_ = try LPMConfigJSON(parsing: tooDeepData)
+		}
+
+		// Invalid escapes / surrogates
+		for invalid in [#"{"a":"\uD83D"}"#, #"{"a":"\uDE80"}"#, #"{"a":"\uD83D\u0041"}"#, #"{"a":"\u12"}"#, "{\"a\":\"\n\"}"] {
+			#expect(throws: LPMConfigJSON.ParseError.self) {
+				_ = try LPMConfigJSON(parsing: Data(invalid.utf8))
+			}
+		}
+
+		// editingMember preserves BOM and unrelated formatting
+		let source = bom + Data("{\n  \"name\": \"demo\",\n  \"nested\": {\n    \"k\": 1\n  }\n}\n".utf8)
+		let edited = try LPMConfigJSON.editingMember(in: source, path: ["nested"], key: "k", value: .number("2"), maximumBytes: 4096)
+		let editedDoc = try LPMConfigJSON(parsing: edited, rejectDuplicateKeys: true)
+		#expect(editedDoc["nested"]?["k"] == .number("2"))
+		#expect(edited.starts(with: bom))
+	}
+
 }

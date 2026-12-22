@@ -587,9 +587,9 @@ struct PlatformAuthorizationClient: PlatformAuthorizationClientProtocol, Platfor
 			|| byte == 0x2D || byte == 0x5F
 	}
 
+	private static let iso8601Fractional = Date.ISO8601FormatStyle(includingFractionalSeconds: true)
+
 	private static func date(_ text: String) -> Date? {
-		let formatter = ISO8601DateFormatter()
-		formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-		return formatter.date(from: text)
+		try? iso8601Fractional.parse(text)
 	}
 }
