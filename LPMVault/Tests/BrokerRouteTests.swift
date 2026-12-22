@@ -304,6 +304,109 @@ struct BrokerRouteTests {
 		#expect(BrokerScope(binding: updated) == review.change.proposed)
 	}
 
+	@Test("cached broker requests avoid repeated disk lookups during workspace queries and refresh when invalidated")
+	@MainActor
+	func cachedBrokerRequestsAvoidRepeatedDiskLookups() async throws {
+		let made = try await BrokerRouteFixture.make()
+		defer { made.cleanUp() }
+		let folder = made.store.projectFolder(for: made.project)
+		made.store.reloadKeyDescriptions()
+		try #require(try await waitUntil { made.store.brokerRequestsDocuments[made.project.id] != nil })
+
+		let readsAfterWarm = BrokerRequests.folderReads(of: folder)
+		let snapshot = VaultWorkspaceSnapshot(project: made.project)
+		let envs = made.store.orderedEnvironmentNames(for: made.project)
+		for _ in 0..<20 {
+			_ = made.store.brokerRoutes(in: "live", of: made.project)
+			_ = made.store.unstoredBrokerKeys(in: envs, of: made.project)
+			_ = made.store.environmentsWithPendingScopeChanges(of: made.project)
+			_ = made.store.workspaceContentPresentation(
+				for: made.project,
+				snapshot: snapshot,
+				environments: envs,
+				selectedEnvironment: "live",
+				isMatrix: true
+			)
+		}
+		#expect(BrokerRequests.folderReads(of: folder) == readsAfterWarm)
+
+		made.store.invalidateBrokerRequestsCache(for: made.project.id)
+		_ = made.store.brokerRoutes(in: "live", of: made.project)
+		#expect(BrokerRequests.folderReads(of: folder) == readsAfterWarm + 1)
+	}
+
+	@Test("workspace presentation cache validates project identity, filters displayed environments, and clears on close")
+	@MainActor
+	func workspacePresentationIdentityFilterAndEviction() async throws {
+		let made = try await BrokerRouteFixture.make()
+		defer { made.cleanUp() }
+
+		// 1. Project identity check: adding a hidden occurrence of a previously-public key
+		//    must never inherit the cached `publicKeys` from an older snapshot.
+		var projectV1 = VaultProject(
+			id: made.project.id,
+			name: made.project.name,
+			path: made.project.path,
+			environments: ["dev": ["TOKEN": "pub-val"], "live": [:]]
+		)
+		let snapshotV1 = VaultWorkspaceSnapshot(project: projectV1)
+		made.store.protectionLoadStates[projectV1.id] = .loaded
+		made.store.protectionRecords[projectV1.id] = ProtectionRecord(
+			vaultId: projectV1.id,
+			generation: 1,
+			public: ["dev": ["TOKEN"]],
+			destinations: []
+		)
+		let pres1 = made.store.workspaceContentPresentation(
+			for: projectV1,
+			snapshot: snapshotV1,
+			environments: ["dev", "live"],
+			selectedEnvironment: "dev",
+			isMatrix: true
+		)
+		#expect(pres1.publicKeys.contains("TOKEN"))
+
+		// Mutate project (hidden TOKEN added to `live`) while still passing the older `snapshotV1`.
+		projectV1.environments["live"] = ["TOKEN": "super-secret"]
+		let pres2 = made.store.workspaceContentPresentation(
+			for: projectV1,
+			snapshot: snapshotV1,
+			environments: ["dev", "live"],
+			selectedEnvironment: "dev",
+			isMatrix: true
+		)
+		#expect(!pres2.publicKeys.contains("TOKEN"))
+
+		// 2. Orphaned binding in an undisplayed environment ("staging") must NOT be counted
+		//    in `brokeredHiddenFormsByKey`, preventing false All Keys Through-LPM row shields.
+		let liveBinding = BrokerRouteFixture.cloudflareBinding(zone: Self.zoneA)
+		var orphanBinding = BrokerRouteFixture.cloudflareBinding(zone: Self.zoneA)
+		orphanBinding.id = "orphan-staging-binding"
+		orphanBinding.environment = "staging"
+		made.store.brokerBindingsByProject[projectV1.id] = ProjectBindingsRecord(
+			vaultId: projectV1.id,
+			generation: 1,
+			projectLabel: projectV1.name,
+			bindings: [liveBinding, orphanBinding]
+		)
+		let pres3 = made.store.workspaceContentPresentation(
+			for: projectV1,
+			snapshot: snapshotV1,
+			environments: ["dev", "live"],
+			selectedEnvironment: "dev",
+			isMatrix: true
+		)
+		let rowForms = pres3.brokeredHiddenFormsByKey["CLOUDFLARE_API_TOKEN"] ?? [:]
+		#expect(Set(rowForms.keys) == ["live"])
+
+		// 3. Closing or deleting a project clears `workspaceContentPresentationCache` and prunes broker cache.
+		#expect(made.store.workspaceContentPresentationCache != nil)
+		made.store.closeProject()
+		#expect(made.store.workspaceContentPresentationCache == nil)
+		made.store.projects = []
+		#expect(made.store.brokerRequestsDocuments.isEmpty)
+	}
+
 	@Test("an admin credential can't be approved for every call, and stays an admin credential")
 	func adminStaysAllowListed() throws {
 		let broad = try #require(try Self.review(admin: true, entry: #"{"presetId":"cloudflare","action":"use-api"}"#))

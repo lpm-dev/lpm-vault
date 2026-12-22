@@ -65,9 +65,9 @@ struct VaultInspectorView: View {
 	/// A key stays editable while any environment has it, a broker binding owns it,
 	/// `lpm.json` declares a rule or `brokerRequests` entry for it, or the draft adds it somewhere.
 	private func isEditable(_ key: String) -> Bool {
-		// Asked last: lpm.json is the only answer that reads a file.
+		// Asked last: lpm.json is only consulted when stored values/bindings/rules don't already cover the key.
 		var hasBrokerRequest: Bool {
-			let doc = BrokerRequests.loadFromFolder(store.projectFolder(for: project))
+			let doc = store.brokerRequestsDocument(for: project)
 			guard case .parsed(_, _, let byEnv) = doc else { return false }
 			return byEnv.values.contains { $0[key] != nil }
 		}
@@ -708,9 +708,7 @@ private struct VaultKeyEditor: View {
 	/// brokerRequests as a whole can't be read, that says nothing about this key, so it shows
 	/// only where the key already goes through LPM.
 	private func brokerRequests() -> [String: ResolvedBrokerRequest] {
-		let folder = store.projectFolder(for: project)
-		guard !folder.isEmpty else { return [:] }
-		let document = BrokerRequests.loadFromFolder(folder)
+		let document = store.brokerRequestsDocument(for: project)
 		if case .absent = document { return [:] }
 		let protection = store.protectionRecords[project.id]
 		let bindings = store.brokerBindings(for: project.id)

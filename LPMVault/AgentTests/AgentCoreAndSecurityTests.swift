@@ -3,6 +3,7 @@ import Foundation
 import LocalAuthentication
 import Security
 import Testing
+import XPC
 @testable import LPMVaultAgent
 
 @Suite("Agent core, peer security, projection, and listener ownership", .serialized)
@@ -2231,5 +2232,215 @@ struct AgentCoreAndSecurityTests {
 		#expect(pg["kind"] as? String == "postgresql")
 		#expect(pg["hosts"] as? [String] == ["db.example.com"])
 		#expect(pg["pathPolicySummary"] as? String == "database analytics as analytics_ro (PostgreSQL proxy)")
+	}
+
+	@Test("idle maintenance ticks skip redundant core ticks and persistent state exports until state mutates")
+	func idleMaintenanceTicksSkipRedundantWorkUntilStateMutates() throws {
+		let fakeKeychain = InspectFakeKeychain()
+		let service = try AgentService(agentVersion: "1.3.1", keychain: fakeKeychain)
+
+		// Initial startup tick performs one maintenance pass and exports initial state.
+		service.runMaintenanceTick()
+		service.flushPersistenceForTesting()
+		#expect(service.maintenanceCoreTickCountForTesting == 1)
+		#expect(service.persistentStateExportCountForTesting == 1)
+
+		// Subsequent idle ticks perform zero core ticks and zero persistent-state exports.
+		for _ in 0..<50 {
+			service.runMaintenanceTick()
+		}
+		service.flushPersistenceForTesting()
+		#expect(service.maintenanceCoreTickCountForTesting == 1)
+		#expect(service.persistentStateExportCountForTesting == 1)
+
+		// A state-mutating notice marks state dirty so the next tick runs and exports once.
+		let identity = AgentPeerIdentity(
+			pid: 4242,
+			auditSessionId: 100001,
+			desktopSessionId: "501-100001",
+			isGraphicalDesktopSession: true,
+			signedClientVersion: "0.91.0",
+			appLabel: "Terminal",
+			agentQualifier: nil
+		)
+		service.processNoticeForTesting([
+			"type": "notice",
+			"notice": "project_changed",
+			"home": ["homeDigest": String(repeating: "d", count: 64)],
+			"vaultId": "vault-idle-test",
+		], identity: identity)
+		service.runMaintenanceTick()
+		service.flushPersistenceForTesting()
+		#expect(service.maintenanceCoreTickCountForTesting == 2)
+		#expect(service.persistentStateExportCountForTesting == 2)
+
+		// Once clean and idle again, further ticks short-circuit cleanly.
+		for _ in 0..<10 {
+			service.runMaintenanceTick()
+		}
+		service.flushPersistenceForTesting()
+		#expect(service.maintenanceCoreTickCountForTesting == 2)
+		#expect(service.persistentStateExportCountForTesting == 2)
+	}
+
+	@Test("CLI message classification routes fast-control RPCs and fails closed for blocking or oversized payloads")
+	func cliMessageClassificationRoutesAndFailsClosed() throws {
+		let service = try AgentService(agentVersion: "1.3.1", keychain: InspectFakeKeychain())
+
+		func makeXPCMessage(data: Data) -> xpc_object_t {
+			let msg = xpc_dictionary_create(nil, nil, 0)
+			data.withUnsafeBytes { bytes in
+				if let base = bytes.baseAddress, bytes.count > 0 {
+					xpc_dictionary_set_data(msg, "payload", base, bytes.count)
+				}
+			}
+			return msg
+		}
+
+		for fastType in ["hello", "renew_session", "close_session", "session_status", "cancel_session_queries", "session_log", "notice"] {
+			let data = try JSONSerialization.data(withJSONObject: ["type": fastType])
+			let result = service.classifyCLIMessageForTesting(makeXPCMessage(data: data))
+			#expect(result?.type == fastType)
+			#expect(result?.isFastControl == true)
+		}
+
+		for blockingType in ["keychain_batch", "open_session", "inspect_bindings"] {
+			let data = try JSONSerialization.data(withJSONObject: ["type": blockingType])
+			let result = service.classifyCLIMessageForTesting(makeXPCMessage(data: data))
+			#expect(result?.type == blockingType)
+			#expect(result?.isFastControl == false)
+		}
+
+		let oversized = Data(("{\"type\":\"hello\",\"pad\":\"" + String(repeating: "x", count: 4200) + "\"}").utf8)
+		#expect(service.classifyCLIMessageForTesting(makeXPCMessage(data: oversized)) == nil)
+		#expect(service.classifyCLIMessageForTesting(makeXPCMessage(data: Data("not-json".utf8))) == nil)
+	}
+
+	@Test("failed keychain batch that populated locked cache still wakes maintenance ticks")
+	func failedKeychainBatchAfterLockedCacheStillWakesMaintenance() throws {
+		final class FailingOverridesKeychain: AgentKeychainAccessing, @unchecked Sendable {
+			private let lock = NSLock()
+			var items: [String: (data: Data, access: AgentKeychainAccessClass, mdat: String)] = [:]
+			var failAccount: String?
+
+			private func key(_ g: String, _ s: String, _ a: String) -> String { "\(g)\0\(s)\0\(a)" }
+			func put(group: String, service: String, account: String, data: Data) {
+				lock.withLock { items[key(group, service, account)] = (data, .automatic, "2026-12-22T00:00:00Z") }
+			}
+			func readItem(group: String, service: String, account: String, authContext: LAContext?, nonInteractive: Bool) throws(AgentKeychainError) -> (data: AgentSecretBytes, access: AgentKeychainAccessClass, mdat: String)? {
+				if lock.withLock({ failAccount == account }) { throw .accessDenied }
+				guard let entry = lock.withLock({ items[key(group, service, account)] }) else { return nil }
+				return (AgentSecretBytes(copying: entry.data), entry.access, entry.mdat)
+			}
+			func readAttributes(group: String, service: String, account: String, authContext: LAContext?) throws(AgentKeychainError) -> AgentKeychainAttributes? {
+				guard let entry = lock.withLock({ items[key(group, service, account)] }) else { return nil }
+				return AgentKeychainAttributes(access: entry.access, mdatFingerprint: entry.mdat)
+			}
+			func listAccounts(group: String, service: String, matchingAccounts: Set<String>?, authContext: LAContext?) throws(AgentKeychainError) -> [(String, AgentKeychainAccessClass)] { [] }
+			func writeItem(group: String, service: String, account: String, secret: AgentSecretBytes, accessIntent: AgentWriteAccessIntent, authContext: LAContext?, addOnly: Bool, updateOnly: Bool, defaultRequireApproval: Bool) throws(AgentKeychainError) -> Bool { true }
+			func deleteItem(group: String, service: String, account: String, authContext: LAContext?) throws(AgentKeychainError) -> Bool { false }
+		}
+
+		let kc = FailingOverridesKeychain()
+		let vaultId = "0123456789abcdef0123456789abcdef"
+		let homeDigest = String(repeating: "e", count: 64)
+		let sharedService = AgentKeychainGroup.sharedService(credentialScope: nil)
+		let brokerService = AgentKeychainGroup.brokerService(credentialScope: nil)
+		let overridesAccount = AgentKeychainGroup.sharedRecordAccount(kind: "overrides", vaultId: vaultId)
+		kc.put(
+			group: AgentKeychainGroup.broker,
+			service: brokerService,
+			account: AgentKeychainGroup.protectionAccount(vaultId: vaultId),
+			data: try JSONSerialization.data(withJSONObject: [
+				"schemaVersion": 1, "vaultId": vaultId, "generation": 1, "public": [:], "destinations": [],
+			])
+		)
+		kc.put(
+			group: AgentKeychainGroup.shared,
+			service: sharedService,
+			account: vaultId,
+			data: try JSONSerialization.data(withJSONObject: [
+				"environments": ["development": ["A": "1"], "production": ["B": "2"]]
+			])
+		)
+		kc.failAccount = overridesAccount
+
+		let service = try AgentService(agentVersion: "1.3.1", keychain: kc)
+		service.runMaintenanceTick()
+		service.flushPersistenceForTesting()
+		#expect(service.maintenanceCoreTickCountForTesting == 1)
+
+		let identity = AgentPeerIdentity(
+			pid: 5151,
+			auditSessionId: 100001,
+			desktopSessionId: "501-100001",
+			isGraphicalDesktopSession: true,
+			signedClientVersion: "0.91.0",
+			appLabel: "Terminal",
+			agentQualifier: nil
+		)
+		let resp = service.processKeychainBatchForTesting([
+			"type": "keychain_batch",
+			"home": ["homeDigest": homeDigest],
+			"vaultId": vaultId,
+			"mode": "normal",
+			"operations": [[
+				"op": "read_data",
+				"account": vaultId,
+				"environments": ["kind": "named", "names": ["development"]],
+			]],
+		], identity: identity)
+		#expect(resp["ok"] as? Bool == false)
+
+		// Even though the batch failed on the overrides read, values were cached into locked cache,
+		// so maintenance ticks MUST keep running rather than short-circuiting.
+		service.runMaintenanceTick()
+		service.runMaintenanceTick()
+		#expect(service.maintenanceCoreTickCountForTesting == 3)
+	}
+
+	@Test("closing a session schedules a maintenance tick past the 120s ended-session scrub deadline")
+	func closedSessionTicksPastScrubDeadline() throws {
+		final class ManualNowBox: @unchecked Sendable {
+			private let lock = NSLock()
+			private var value: UInt64 = 1_800_000_000_000
+			var nowMs: UInt64 {
+				get { lock.withLock { value } }
+				set { lock.withLock { value = newValue } }
+			}
+		}
+
+		let clock = ManualNowBox()
+		let service = try AgentService(
+			agentVersion: "1.3.1",
+			keychain: InspectFakeKeychain(),
+			nowMsProvider: { clock.nowMs }
+		)
+		service.runMaintenanceTick()
+		service.flushPersistenceForTesting()
+		#expect(service.maintenanceCoreTickCountForTesting == 1)
+
+		// Close an unknown or ended session through handleCloseSession (which sets the scrub deadline).
+		_ = service.processCloseSessionForTesting(["type": "close_session", "sessionId": "00000000-0000-0000-0000-000000000001"])
+		// First tick processes the mutation and settles.
+		service.runMaintenanceTick()
+		service.flushPersistenceForTesting()
+		let settledCount = service.maintenanceCoreTickCountForTesting
+		#expect(settledCount == 2)
+
+		// Before +130s, idle ticks do no redundant work.
+		clock.nowMs += 60_000
+		service.runMaintenanceTick()
+		#expect(service.maintenanceCoreTickCountForTesting == settledCount)
+
+		// Once past +130s (exceeding LPMAgentCore's 120s scrub_secrets window), maintenance ticks to reap secrets.
+		clock.nowMs += 75_000
+		service.runMaintenanceTick()
+		#expect(service.maintenanceCoreTickCountForTesting == settledCount + 1)
+
+		// Afterwards, deadline clears and ticks return to idle.
+		clock.nowMs += 5_000
+		service.runMaintenanceTick()
+		#expect(service.maintenanceCoreTickCountForTesting == settledCount + 1)
 	}
 }

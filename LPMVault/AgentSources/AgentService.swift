@@ -118,11 +118,27 @@ final class AgentService: @unchecked Sendable {
 	}
 
 	private let stateLock = NSLock()
+	private let nowMsProvider: @Sendable () -> UInt64
 	private var activeConnectionCount = 0
 	private var lastActivityAt = Date()
 	private var transactionHeld = false
 	private var seenAlertIds: Set<String> = []
 	private var lastPersistedState: Data?
+	private var stateMutationGeneration: UInt64 = 1
+	private var lastPersistedGeneration: UInt64 = 0
+	private var lastMaintenanceGeneration: UInt64 = 0
+	private var lastSnapshotHadActiveState = false
+	private var lastSnapshotCounts: (windows: Int, sessions: Int, lockedCacheProjects: Int, alerts: Int) = (0, 0, 0, 0)
+	private var relayHasActiveSessions = false
+	private var relayFinalDrainAttemptsRemaining = 0
+	private var coreTickUntilMs: UInt64 = 0
+	private static let relayFinalDrainAttempts = 3
+	// Exceeds `LPMAgentCore`'s 120 s ended-session `scrub_secrets` wipe window.
+	private static let sessionScrubTickWindowMs: UInt64 = 130_000
+	// Exceeds `LPMAgentCore`'s 5-minute replay-cache expiry window.
+	private static let replayTickWindowMs: UInt64 = 310_000
+	private var maintenanceCoreTickCount = 0
+	private var persistentStateExportCount = 0
 	private var cachedProjects: [String: CachedProjectState] = [:]
 	private struct CacheEpochToken: Equatable {
 		let global: UInt64
@@ -136,22 +152,104 @@ final class AgentService: @unchecked Sendable {
 
 	init(
 		agentVersion: String = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "1.3.1",
-		keychain: any AgentKeychainAccessing = AgentKeychainAccess()
+		keychain: any AgentKeychainAccessing = AgentKeychainAccess(),
+		nowMsProvider: @escaping @Sendable () -> UInt64 = { UInt64(Date().timeIntervalSince1970 * 1000) }
 	) throws(AgentCoreError) {
 		self.agentVersion = agentVersion
+		self.nowMsProvider = nowMsProvider
 		self.core = try AgentCoreEngine()
 		self.keychain = keychain
-		self.approvals = AgentApprovalCoordinator(core: core)
 		self.listeners = AgentListenerManager()
+		self.approvals = AgentApprovalCoordinator(core: core, nowProvider: nowMsProvider)
 		self.relayClient = AgentRelayClient(
 			onUnixDial: { [weak listeners] sessionId, bindingId, socketPath in
 				listeners?.dialAllowlistedUnixSocket(sessionId: sessionId, bindingId: bindingId, socketPath: socketPath) ?? -1
 			},
 			onRelayRestarted: { [weak self] in
 				self?.regrantSessionsAfterRelayRestart()
+			},
+			onLeaseDrained: { [weak self] in
+				self?.handleRelayLeaseDrained()
 			}
 		)
+		self.approvals.setOnCoreStateMutated { [weak self] extendMs in
+			self?.markCoreStateMutated(extendCoreTickByMs: extendMs)
+		}
 		loadPersistentStateFromKeychain()
+	}
+
+	var maintenanceCoreTickCountForTesting: Int {
+		stateLock.withLock { maintenanceCoreTickCount }
+	}
+
+	var persistentStateExportCountForTesting: Int {
+		stateLock.withLock { persistentStateExportCount }
+	}
+
+	func flushPersistenceForTesting() {
+		persistQueue.sync {}
+	}
+
+	private func currentNowMs() -> UInt64 {
+		nowMsProvider()
+	}
+
+	private func handleRelayLeaseDrained() {
+		let nowMs = currentNowMs()
+		stateLock.withLock {
+			relayFinalDrainAttemptsRemaining = max(relayFinalDrainAttemptsRemaining, Self.relayFinalDrainAttempts)
+			extendCoreTickDeadlineUnlocked(nowMs: nowMs, byMs: Self.sessionScrubTickWindowMs)
+			stateMutationGeneration &+= 1
+		}
+	}
+
+	private func extendCoreTickDeadlineUnlocked(nowMs: UInt64, byMs: UInt64) {
+		let target = nowMs &+ byMs
+		if target > coreTickUntilMs {
+			coreTickUntilMs = target
+		}
+	}
+
+	private func markCoreStateMutatedUnlocked(
+		relaySessionActive: Bool? = nil,
+		scheduleRelayDrain: Bool = false,
+		extendCoreTickByMs: UInt64? = nil,
+		nowMs: UInt64
+	) {
+		stateMutationGeneration &+= 1
+		if let relaySessionActive {
+			if relayHasActiveSessions && !relaySessionActive {
+				relayFinalDrainAttemptsRemaining = max(relayFinalDrainAttemptsRemaining, Self.relayFinalDrainAttempts)
+				extendCoreTickDeadlineUnlocked(nowMs: nowMs, byMs: Self.sessionScrubTickWindowMs)
+			}
+			relayHasActiveSessions = relaySessionActive
+			if relaySessionActive {
+				relayFinalDrainAttemptsRemaining = max(relayFinalDrainAttemptsRemaining, Self.relayFinalDrainAttempts)
+			}
+		}
+		if scheduleRelayDrain {
+			relayFinalDrainAttemptsRemaining = max(relayFinalDrainAttemptsRemaining, Self.relayFinalDrainAttempts)
+			extendCoreTickDeadlineUnlocked(nowMs: nowMs, byMs: Self.sessionScrubTickWindowMs)
+		}
+		if let extendCoreTickByMs {
+			extendCoreTickDeadlineUnlocked(nowMs: nowMs, byMs: extendCoreTickByMs)
+		}
+	}
+
+	private func markCoreStateMutated(
+		relaySessionActive: Bool? = nil,
+		scheduleRelayDrain: Bool = false,
+		extendCoreTickByMs: UInt64? = nil
+	) {
+		let nowMs = currentNowMs()
+		stateLock.withLock {
+			markCoreStateMutatedUnlocked(
+				relaySessionActive: relaySessionActive,
+				scheduleRelayDrain: scheduleRelayDrain,
+				extendCoreTickByMs: extendCoreTickByMs,
+				nowMs: nowMs
+			)
+		}
 	}
 
 	func start() {
@@ -261,9 +359,9 @@ final class AgentService: @unchecked Sendable {
 				// `cancel_session_queries`, `session_log`, `notice`) to `fastQueue` so
 				// they are never starved behind 115s Touch ID prompts.
 				let boxedEvent = SendableXPCObject(raw: event)
-				if self.isFastControlCLIMessage(event) {
+				if let fastControlRoot = self.classifyFastControlCLIMessage(event) {
 					self.fastQueue.async {
-						self.handlePeerMessage(boxedEvent.raw, on: boxedPeer.raw, state: peerState)
+						self.handlePeerMessage(boxedEvent.raw, on: boxedPeer.raw, state: peerState, predecodedRoot: fastControlRoot)
 					}
 				} else {
 					self.blockingWorkerOps.addOperation {
@@ -288,45 +386,76 @@ final class AgentService: @unchecked Sendable {
 	/// Fails closed toward `blockingWorkerOps`: only small, explicitly verified
 	/// non-blocking control RPCs run on `fastQueue`, so sorted-key or large
 	/// `keychain_batch` / `open_session` messages can never bypass the bounded worker queue.
-	private func isFastControlCLIMessage(_ message: xpc_object_t) -> Bool {
+	/// Returns the decoded JSON dictionary ONLY for fast-control RPCs so blocking
+	/// secret-bearing payloads are not retained in `blockingWorkerOps` closures.
+	private func classifyFastControlCLIMessage(_ message: xpc_object_t) -> [String: Any]? {
 		var length = 0
 		guard let ptr = xpc_dictionary_get_data(message, Self.payloadKey, &length),
 			length > 0,
 			length <= 4096
 		else {
-			return false
+			return nil
+		}
+		let payload = Data(bytesNoCopy: UnsafeMutableRawPointer(mutating: ptr), count: length, deallocator: .none)
+		guard let obj = try? JSONSerialization.jsonObject(with: payload) as? [String: Any],
+			let reqType = obj["type"] as? String,
+			Self.fastControlMessageTypes.contains(reqType)
+		else {
+			return nil
+		}
+		return obj
+	}
+
+	func classifyCLIMessageForTesting(_ message: xpc_object_t) -> (type: String, isFastControl: Bool)? {
+		if let fast = classifyFastControlCLIMessage(message),
+			let reqType = fast["type"] as? String
+		{
+			return (reqType, true)
+		}
+		var length = 0
+		guard let ptr = xpc_dictionary_get_data(message, Self.payloadKey, &length),
+			length > 0,
+			length <= 4096
+		else {
+			return nil
 		}
 		let payload = Data(bytesNoCopy: UnsafeMutableRawPointer(mutating: ptr), count: length, deallocator: .none)
 		guard let obj = try? JSONSerialization.jsonObject(with: payload) as? [String: Any],
 			let reqType = obj["type"] as? String
 		else {
-			return false
+			return nil
 		}
-		return Self.fastControlMessageTypes.contains(reqType)
+		return (reqType, false)
 	}
 
 	private func handlePeerMessage(
 		_ message: xpc_object_t,
 		on peer: xpc_connection_t,
-		state: PeerConnectionState
+		state: PeerConnectionState,
+		predecodedRoot: [String: Any]? = nil
 	) {
-		var length = 0
-		guard let ptr = xpc_dictionary_get_data(message, Self.payloadKey, &length),
-			length > 0,
-			length <= Self.maxWirePayloadBytes
-		else {
-			sendReply(to: message, on: peer, json: makeHelloErrorResponse(code: "helper_incompatible", message: "Empty or oversized broker payload."))
-			return
-		}
-		let payload = Data(bytes: ptr, count: length)
-		guard let root = try? JSONSerialization.jsonObject(with: payload) as? [String: Any] else {
-			sendReply(to: message, on: peer, json: makeHelloErrorResponse(code: "helper_incompatible", message: "Malformed JSON payload."))
-			return
-		}
-
-		if state.isManageChannel {
-			handleManageChannelMessage(root, rawPayload: payload, message: message, on: peer, state: state)
-			return
+		let root: [String: Any]
+		if !state.isManageChannel, let predecodedRoot {
+			root = predecodedRoot
+		} else {
+			var length = 0
+			guard let ptr = xpc_dictionary_get_data(message, Self.payloadKey, &length),
+				length > 0,
+				length <= Self.maxWirePayloadBytes
+			else {
+				sendReply(to: message, on: peer, json: makeHelloErrorResponse(code: "helper_incompatible", message: "Empty or oversized broker payload."))
+				return
+			}
+			let payload = Data(bytes: ptr, count: length)
+			guard let parsed = try? JSONSerialization.jsonObject(with: payload) as? [String: Any] else {
+				sendReply(to: message, on: peer, json: makeHelloErrorResponse(code: "helper_incompatible", message: "Malformed JSON payload."))
+				return
+			}
+			if state.isManageChannel {
+				handleManageChannelMessage(parsed, rawPayload: payload, message: message, on: peer, state: state)
+				return
+			}
+			root = parsed
 		}
 
 		let identity = state.resolveIdentity(for: peer)
@@ -522,16 +651,26 @@ final class AgentService: @unchecked Sendable {
 			}
 		}
 
-		let nowMs = Self.nowMs()
+		let action = root["action"] as? String
+		let isReadOnlyManageAction = (action == "list_state")
+		let nowMs = currentNowMs()
 		do {
 			let effData = try core.handleManage(json: rawPayload, nowMs: nowMs)
+			if !isReadOnlyManageAction {
+				markCoreStateMutated()
+			}
 			if let eff = try? JSONSerialization.jsonObject(with: effData) as? [String: Any] {
-				applyCoreEffects(eff)
-				pruneStaleApprovalContexts(nowMs: nowMs)
+				let acted = applyCoreEffects(eff)
+				if acted { markCoreStateMutated() }
+				if !isReadOnlyManageAction || acted {
+					pruneStaleApprovalContexts(nowMs: nowMs)
+				}
 				if let responseObj = eff["response"] as? [String: Any] {
 					sendReply(to: message, on: peer, json: responseObj)
-					persistStateIfChanged()
-					updateIdleTransaction(nowMs: nowMs)
+					if !isReadOnlyManageAction || acted {
+						persistStateIfChanged()
+						updateIdleTransaction(nowMs: nowMs)
+					}
 					return
 				}
 			}
@@ -539,8 +678,10 @@ final class AgentService: @unchecked Sendable {
 		} catch {
 			sendReply(to: message, on: peer, json: ["ok": false, "error": ["code": "operation_forbidden", "message": "Manage request rejected."]])
 		}
-		persistStateIfChanged()
-		updateIdleTransaction(nowMs: nowMs)
+		if !isReadOnlyManageAction {
+			persistStateIfChanged()
+			updateIdleTransaction(nowMs: nowMs)
+		}
 	}
 
 	// MARK: - Typed Keychain Batch Proxy
@@ -575,7 +716,7 @@ final class AgentService: @unchecked Sendable {
 				vaultId: vaultId,
 				operations: operations,
 				identity: identity,
-				nowMs: Self.nowMs()
+				nowMs: currentNowMs()
 			)
 		}
 
@@ -628,7 +769,7 @@ final class AgentService: @unchecked Sendable {
 		var batchWithoutType = root
 		batchWithoutType.removeValue(forKey: "type")
 
-		var nowMs = Self.nowMs()
+		var nowMs = currentNowMs()
 		guard let valResp = validateBatchWithCore(
 			batchWithoutType: batchWithoutType,
 			vaultId: vaultId,
@@ -693,7 +834,7 @@ final class AgentService: @unchecked Sendable {
 					appLabel: identity.appLabel,
 					agentQualifier: identity.agentQualifier,
 					currentGeneration: generation,
-					nowMs: Self.nowMs(),
+					nowMs: currentNowMs(),
 					waiterId: waiterId,
 					onWaiterRegistered: { id in
 						promptedForApproval = true
@@ -710,7 +851,7 @@ final class AgentService: @unchecked Sendable {
 				switch outcome {
 				case .approved(let windowId):
 					if probedNeedsApproval, approvals.context(forWindowId: windowId) == nil {
-						revokeWindowInCore(windowId: windowId, nowMs: Self.nowMs())
+						revokeWindowInCore(windowId: windowId, nowMs: currentNowMs())
 						let retryWaiterId = UUID().uuidString
 						var retryRegistered = false
 						let retryOutcome = approvals.acquireWindow(
@@ -725,7 +866,7 @@ final class AgentService: @unchecked Sendable {
 							appLabel: identity.appLabel,
 							agentQualifier: identity.agentQualifier,
 							currentGeneration: generation,
-							nowMs: Self.nowMs(),
+							nowMs: currentNowMs(),
 							waiterId: retryWaiterId,
 							onWaiterRegistered: { id in
 								promptedForApproval = true
@@ -767,7 +908,7 @@ final class AgentService: @unchecked Sendable {
 			}
 
 			// Refresh clock after potentially blocking up to 115s on Touch ID.
-			nowMs = Self.nowMs()
+			nowMs = currentNowMs()
 
 			let postPrimaryWindowId = windowIdsByClass["production"] ?? windowIdsByClass["development"]
 			let postAuthContext = postPrimaryWindowId.flatMap { approvals.context(forWindowId: $0) }
@@ -1155,6 +1296,7 @@ final class AgentService: @unchecked Sendable {
 				if (op["account"] as? String) == overridesAccount {
 					markOverridesPresenceUnknown(key: cacheKey, vaultId: vaultId)
 				}
+				updateIdleTransaction(nowMs: currentNowMs())
 				return mapKeychainError(type: "keychain_batch", error: error)
 			}
 		}
@@ -1429,13 +1571,14 @@ final class AgentService: @unchecked Sendable {
 		let sharedService = AgentKeychainGroup.sharedService(credentialScope: credentialScope)
 		let brokerService = AgentKeychainGroup.brokerService(credentialScope: credentialScope)
 		let cacheKey = Self.projectCacheKey(sharedService: sharedService, vaultId: vaultId)
-		let nowMs = Self.nowMs()
+		let nowMs = currentNowMs()
 
 		if noticeKind == "project_changed" {
 			invalidateCachedProject(vaultId: vaultId)
 			let clearReq: [String: Any] = ["action": "clear_locked_screen_cache", "vault_id": vaultId]
 			if let data = try? JSONSerialization.data(withJSONObject: clearReq) {
 				_ = try? core.handleManage(json: data, nowMs: nowMs)
+				markCoreStateMutated()
 			}
 			return
 		}
@@ -1541,6 +1684,7 @@ final class AgentService: @unchecked Sendable {
 				scopedAccounts: scoped,
 				overridesPresence: overridesPresence
 			)
+			markCoreStateMutated()
 			updateIdleTransaction(nowMs: nowMs)
 		}
 	}
@@ -1981,7 +2125,7 @@ final class AgentService: @unchecked Sendable {
 		let valuesRequireApproval: Bool
 		var windowId: String?
 		let credentialsSecret: AgentSecretBytes
-		var nowMs = Self.nowMs()
+		var nowMs = currentNowMs()
 
 		if mode == "locked_screen_cache_only" {
 			guard let cached = stateLock.withLock({ cachedProjects[cacheKey] }),
@@ -2104,7 +2248,7 @@ final class AgentService: @unchecked Sendable {
 				switch outcome {
 				case .approved(let wid):
 					if probedNeedsApproval, approvals.context(forWindowId: wid) == nil {
-						revokeWindowInCore(windowId: wid, nowMs: Self.nowMs())
+						revokeWindowInCore(windowId: wid, nowMs: currentNowMs())
 						let retryWaiterId = UUID().uuidString
 						var retryRegistered = false
 						let retryOutcome = approvals.acquireWindow(
@@ -2119,7 +2263,7 @@ final class AgentService: @unchecked Sendable {
 							appLabel: identity.appLabel,
 							agentQualifier: identity.agentQualifier,
 							currentGeneration: projectMeta.effectiveGeneration,
-							nowMs: Self.nowMs(),
+							nowMs: currentNowMs(),
 							waiterId: retryWaiterId,
 							onWaiterRegistered: { id in
 								if state.registerWaiter(id) {
@@ -2143,7 +2287,7 @@ final class AgentService: @unchecked Sendable {
 					return mapApprovalFailure(type: "open_session", outcome: outcome)
 				}
 				// Refresh clock after potentially blocking on Touch ID so session lease TTL is full.
-				nowMs = Self.nowMs()
+				nowMs = currentNowMs()
 			}
 
 			let authContext = windowId.flatMap { approvals.context(forWindowId: $0) }
@@ -2214,6 +2358,7 @@ final class AgentService: @unchecked Sendable {
 					scopedAccounts: nil,
 					overridesPresence: nil
 				)
+				updateIdleTransaction(nowMs: nowMs)
 			}
 		}
 
@@ -2321,6 +2466,8 @@ final class AgentService: @unchecked Sendable {
 			)
 		} catch {
 			_ = try? core.abortFailedOpen(sessionId: sessionId)
+			markCoreStateMutated()
+			updateIdleTransaction(nowMs: currentNowMs())
 			return Self.makeErrorResponse(type: "open_session", code: "ports_exhausted", message: "Failed to bind local broker listener port.")
 		}
 		defer {
@@ -2335,6 +2482,8 @@ final class AgentService: @unchecked Sendable {
 		} catch .refused(let errData) {
 			listeners.releaseSession(sessionId)
 			_ = try? core.abortFailedOpen(sessionId: sessionId)
+			markCoreStateMutated()
+			updateIdleTransaction(nowMs: currentNowMs())
 			if let errObj = try? JSONSerialization.jsonObject(with: errData) as? [String: Any] {
 				return ["type": "open_session", "ok": false, "error": errObj]
 			}
@@ -2342,6 +2491,8 @@ final class AgentService: @unchecked Sendable {
 		} catch {
 			listeners.releaseSession(sessionId)
 			_ = try? core.abortFailedOpen(sessionId: sessionId)
+			markCoreStateMutated()
+			updateIdleTransaction(nowMs: currentNowMs())
 			return Self.makeErrorResponse(type: "open_session", code: "relay_unavailable", message: "LPM Vault Relay is unavailable; retry or open LPM Vault.")
 		}
 
@@ -2350,9 +2501,12 @@ final class AgentService: @unchecked Sendable {
 			listeners.releaseSession(sessionId)
 			_ = try? relayClient.revokeSession(requestJSON: Data("{\"sessionId\":\"\(sessionId)\",\"runEndChecks\":false,\"cancelQueries\":false}".utf8))
 			_ = try? core.abortFailedOpen(sessionId: sessionId)
+			markCoreStateMutated(scheduleRelayDrain: true)
+			updateIdleTransaction(nowMs: currentNowMs())
 			return Self.makeErrorResponse(type: "open_session", code: "relay_unavailable", message: "Failed to assemble opened session response.")
 		}
 
+		markCoreStateMutated(relaySessionActive: true)
 		persistStateIfChanged()
 		updateIdleTransaction(nowMs: nowMs)
 		return [
@@ -2366,11 +2520,12 @@ final class AgentService: @unchecked Sendable {
 		var body = root
 		body.removeValue(forKey: "type")
 		guard let data = try? JSONSerialization.data(withJSONObject: body),
-			let respData = try? core.renewSession(json: data, nowMs: Self.nowMs()),
+			let respData = try? core.renewSession(json: data, nowMs: currentNowMs()),
 			var resp = try? JSONSerialization.jsonObject(with: respData) as? [String: Any]
 		else {
 			return Self.makeErrorResponse(type: "renew_session", code: "session_not_found", message: "Failed to renew session.")
 		}
+		markCoreStateMutated()
 		resp["type"] = "renew_session"
 		return resp
 	}
@@ -2378,7 +2533,7 @@ final class AgentService: @unchecked Sendable {
 	private func handleCloseSession(_ root: [String: Any]) -> [String: Any] {
 		var body = root
 		body.removeValue(forKey: "type")
-		let nowMs = Self.nowMs()
+		let nowMs = currentNowMs()
 		guard let data = try? JSONSerialization.data(withJSONObject: body),
 			let respData = try? core.closeSession(json: data, nowMs: nowMs),
 			let parsed = try? JSONSerialization.jsonObject(with: respData) as? [String: Any],
@@ -2394,6 +2549,7 @@ final class AgentService: @unchecked Sendable {
 			}
 			listeners.releaseSession(sid)
 		}
+		markCoreStateMutated(scheduleRelayDrain: true)
 		persistStateIfChanged()
 		updateIdleTransaction(nowMs: nowMs)
 		resp["type"] = "close_session"
@@ -2404,7 +2560,7 @@ final class AgentService: @unchecked Sendable {
 		var body = root
 		body.removeValue(forKey: "type")
 		guard let data = try? JSONSerialization.data(withJSONObject: body),
-			let respData = try? core.sessionStatus(json: data, nowMs: Self.nowMs()),
+			let respData = try? core.sessionStatus(json: data, nowMs: currentNowMs()),
 			var resp = try? JSONSerialization.jsonObject(with: respData) as? [String: Any]
 		else {
 			return Self.makeErrorResponse(type: "session_status", code: "session_not_found", message: "Failed to query session status.")
@@ -2453,23 +2609,88 @@ final class AgentService: @unchecked Sendable {
 	}
 
 	func runMaintenanceTick() {
-		let nowMs = Self.nowMs()
+		let nowMs = currentNowMs()
+		let tickState = stateLock.withLock {
+			(
+				needsFullMaintenance: lastMaintenanceGeneration != stateMutationGeneration
+					|| lastSnapshotHadActiveState
+					|| transactionHeld
+					|| lastPersistedState == nil
+					|| lastPersistedGeneration != stateMutationGeneration,
+				deadlineDue: coreTickUntilMs > 0 && nowMs >= coreTickUntilMs,
+				shouldPollRelay: relayHasActiveSessions || relayFinalDrainAttemptsRemaining > 0,
+				capturedGeneration: stateMutationGeneration,
+				connections: activeConnectionCount,
+				idleSeconds: Date().timeIntervalSince(lastActivityAt)
+			)
+		}
+		let relayLeaseActive = relayClient.isConnected && relayClient.isLeaseActive
+		let hasApprovalState = approvals.hasActiveState
+		let idleExitDue = tickState.connections == 0 && tickState.idleSeconds >= Self.idleExitTimeoutSeconds
+
+		guard tickState.needsFullMaintenance
+			|| tickState.deadlineDue
+			|| tickState.shouldPollRelay
+			|| relayLeaseActive
+			|| hasApprovalState
+			|| idleExitDue
+		else {
+			return
+		}
+
+		stateLock.withLock { maintenanceCoreTickCount += 1 }
+
+		var tickHadEffects = false
 		if let tickData = try? core.tick(nowMs: nowMs),
 			let tickObj = try? JSONSerialization.jsonObject(with: tickData) as? [String: Any]
 		{
-			applyCoreEffects(tickObj)
+			tickHadEffects = applyCoreEffects(tickObj)
 		}
-		pollRelayEvents(nowMs: nowMs)
-		persistStateIfChanged()
+		if tickHadEffects {
+			markCoreStateMutated()
+		}
+
+		let recordedRelayEvents = pollRelayEvents(nowMs: nowMs)
+		if recordedRelayEvents {
+			markCoreStateMutated()
+		}
+
+		let preSnapshotGeneration = stateLock.withLock { stateMutationGeneration }
 		let snapshot = fetchStateSnapshot(nowMs: nowMs)
-		pruneStaleApprovalContexts(snapshot: snapshot)
-		checkSecurityAlertsForNotifications(snapshot: snapshot)
-		updateIdleTransaction(snapshot: snapshot)
-		checkIdleExit(snapshot: snapshot)
+		if let snapshot {
+			let snapshotCounts = Self.snapshotSummaryCounts(snapshot)
+			let hasActiveState = snapshotCounts.windows > 0 || snapshotCounts.sessions > 0 || snapshotCounts.lockedCacheProjects > 0
+			stateLock.withLock {
+				guard stateMutationGeneration == preSnapshotGeneration else { return }
+				let changed = snapshotCounts != lastSnapshotCounts
+				lastSnapshotCounts = snapshotCounts
+				let hadRelaySessions = relayHasActiveSessions
+				relayHasActiveSessions = snapshotCounts.sessions > 0
+				if hadRelaySessions && !relayHasActiveSessions {
+					relayFinalDrainAttemptsRemaining = max(relayFinalDrainAttemptsRemaining, Self.relayFinalDrainAttempts)
+					extendCoreTickDeadlineUnlocked(nowMs: nowMs, byMs: Self.sessionScrubTickWindowMs)
+				}
+				lastSnapshotHadActiveState = hasActiveState
+				if coreTickUntilMs > 0 && nowMs >= coreTickUntilMs && !hasActiveState {
+					coreTickUntilMs = 0
+				}
+				if changed {
+					stateMutationGeneration &+= 1
+				} else if stateMutationGeneration == tickState.capturedGeneration && !tickHadEffects && !recordedRelayEvents {
+					lastMaintenanceGeneration = tickState.capturedGeneration
+				}
+			}
+			pruneStaleApprovalContexts(snapshot: snapshot)
+			checkSecurityAlertsForNotifications(snapshot: snapshot)
+			updateIdleTransaction(snapshot: snapshot, expectedGeneration: preSnapshotGeneration)
+			checkIdleExit(snapshot: snapshot, nowMs: nowMs)
+		}
+
+		persistStateIfChanged()
 	}
 
 	private func handleSystemLifecycleEvent(_ event: AgentSystemLifecycleEvent) {
-		let nowMs = Self.nowMs()
+		let nowMs = currentNowMs()
 		if let effData = try? core.handleSystemEvent(event: event.rawValue, nowMs: nowMs),
 			let effObj = try? JSONSerialization.jsonObject(with: effData) as? [String: Any]
 		{
@@ -2478,9 +2699,10 @@ final class AgentService: @unchecked Sendable {
 					approvals.dismissPrompts(dismissed, outcome: .cancelled)
 				}
 			} else {
-				applyCoreEffects(effObj)
+				_ = applyCoreEffects(effObj)
 			}
 		}
+		markCoreStateMutated()
 		if event == .systemWillSleep || event == .fastUserSwitchedOut || event == .sessionLoggingOut {
 			approvals.invalidateAllWindows()
 			invalidateAllCachedProjects()
@@ -2490,7 +2712,7 @@ final class AgentService: @unchecked Sendable {
 		if event == .sessionLoggingOut {
 			_ = try? relayClient.revokeAll()
 			listeners.closeAll()
-			persistStateIfChanged(sync: true)
+			persistStateIfChanged(sync: true, force: true)
 			Darwin._exit(0)
 		}
 		persistStateIfChanged()
@@ -2498,7 +2720,7 @@ final class AgentService: @unchecked Sendable {
 	}
 
 	private func regrantSessionsAfterRelayRestart() {
-		let nowMs = Self.nowMs()
+		let nowMs = currentNowMs()
 		guard let decoded = try? core.synthesizeRelayRegrants(nowMs: nowMs),
 			let json = try? JSONSerialization.jsonObject(with: decoded.json) as? [String: Any],
 			let grants = json["grants"] as? [[String: Any]],
@@ -2506,6 +2728,7 @@ final class AgentService: @unchecked Sendable {
 		else {
 			return
 		}
+		var appliedAny = false
 		for item in grants {
 			guard let sessionId = item["sessionId"] as? String,
 				let blobIdx = item["relayGrantFrameBlob"] as? Int,
@@ -2519,15 +2742,24 @@ final class AgentService: @unchecked Sendable {
 					Darwin.close(fd)
 				}
 			}
-			_ = try? relayClient.applyGrant(frame: frame, listenerFds: fds)
+			if (try? relayClient.applyGrant(frame: frame, listenerFds: fds)) != nil {
+				appliedAny = true
+			}
+		}
+		if appliedAny {
+			markCoreStateMutated(relaySessionActive: true)
 		}
 	}
 
-	private func applyCoreEffects(_ obj: [String: Any]) {
+	@discardableResult
+	private func applyCoreEffects(_ obj: [String: Any]) -> Bool {
+		var didAct = false
 		if let dismissed = obj["dismissedPromptIds"] as? [String], !dismissed.isEmpty {
+			didAct = true
 			approvals.dismissPrompts(dismissed, outcome: .cancelled)
 		}
 		if let revokes = obj["relayRevokes"] as? [[String: Any]], !revokes.isEmpty {
+			didAct = true
 			for revoke in revokes {
 				if let data = try? JSONSerialization.data(withJSONObject: revoke) {
 					_ = try? relayClient.revokeSession(requestJSON: data)
@@ -2536,22 +2768,54 @@ final class AgentService: @unchecked Sendable {
 					listeners.releaseSession(sid)
 				}
 			}
+			markCoreStateMutated(scheduleRelayDrain: true)
 		}
+		return didAct
 	}
 
-	private func pollRelayEvents(nowMs: UInt64) {
+	private func pollRelayEvents(nowMs: UInt64, force: Bool = false) -> Bool {
+		guard relayClient.isConnected else {
+			stateLock.withLock {
+				relayHasActiveSessions = false
+				relayFinalDrainAttemptsRemaining = 0
+			}
+			return false
+		}
+		let leaseActive = relayClient.isLeaseActive
+		let shouldPoll = force || leaseActive || stateLock.withLock {
+			relayHasActiveSessions || relayFinalDrainAttemptsRemaining > 0
+		}
+		guard shouldPoll else { return false }
 		guard let data = try? relayClient.pollEvents(maxEvents: 256),
 			let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-			let events = obj["events"] as? [[String: Any]],
-			!events.isEmpty
+			let events = obj["events"] as? [[String: Any]]
 		else {
-			return
+			stateLock.withLock {
+				if !relayHasActiveSessions && !relayClient.isLeaseActive && relayFinalDrainAttemptsRemaining > 0 {
+					relayFinalDrainAttemptsRemaining -= 1
+				}
+			}
+			return false
+		}
+		guard !events.isEmpty else {
+			stateLock.withLock {
+				if !relayHasActiveSessions && !relayClient.isLeaseActive {
+					relayFinalDrainAttemptsRemaining = 0
+				}
+			}
+			return false
 		}
 		for event in events {
 			if let eventData = try? JSONSerialization.data(withJSONObject: event) {
 				_ = try? core.recordRelayEvent(json: eventData, nowMs: nowMs)
 			}
 		}
+		stateLock.withLock {
+			if !relayHasActiveSessions && !relayClient.isLeaseActive {
+				relayFinalDrainAttemptsRemaining = max(relayFinalDrainAttemptsRemaining, 2)
+			}
+		}
+		return true
 	}
 
 	private func loadPersistentStateFromKeychain() {
@@ -2563,17 +2827,38 @@ final class AgentService: @unchecked Sendable {
 			nonInteractive: true
 		) {
 			let data = read.data.copiedData()
-			_ = try? core.importPersistentState(json: data)
-			stateLock.withLock {
-				lastPersistedState = data
+			if (try? core.importPersistentState(json: data)) != nil {
+				stateLock.withLock {
+					lastPersistedState = data
+				}
 			}
 		}
 	}
 
-	private func persistStateIfChanged(sync: Bool = false) {
+	private func persistStateIfChanged(sync: Bool = false, force: Bool = false) {
+		let shouldDispatch = stateLock.withLock {
+			force || lastPersistedState == nil || lastPersistedGeneration != stateMutationGeneration
+		}
+		guard shouldDispatch else { return }
+
 		let work: @Sendable () -> Void = { [weak self] in
-			guard let self, let exported = try? self.core.exportPersistentState() else { return }
-			let alreadyPersisted = self.stateLock.withLock { self.lastPersistedState == exported }
+			guard let self else { return }
+			let capturedGeneration: UInt64? = self.stateLock.withLock {
+				guard force || self.lastPersistedState == nil || self.lastPersistedGeneration != self.stateMutationGeneration else {
+					return nil
+				}
+				self.persistentStateExportCount += 1
+				return self.stateMutationGeneration
+			}
+			guard let capturedGeneration else { return }
+			guard let exported = try? self.core.exportPersistentState() else { return }
+			let alreadyPersisted = self.stateLock.withLock { () -> Bool in
+				if self.lastPersistedState == exported {
+					self.lastPersistedGeneration = capturedGeneration
+					return true
+				}
+				return false
+			}
 			guard !alreadyPersisted else { return }
 			let secret = AgentSecretBytes(copying: exported)
 			do {
@@ -2590,9 +2875,10 @@ final class AgentService: @unchecked Sendable {
 				)
 				self.stateLock.withLock {
 					self.lastPersistedState = exported
+					self.lastPersistedGeneration = capturedGeneration
 				}
 			} catch {
-				// Leave `lastPersistedState` untouched so the next tick retries.
+				// Leave `lastPersistedState` and `lastPersistedGeneration` untouched so the next tick retries.
 			}
 		}
 		if sync {
@@ -2680,7 +2966,8 @@ final class AgentService: @unchecked Sendable {
 			let effData = try? core.handleManage(json: data, nowMs: nowMs),
 			let effObj = try? JSONSerialization.jsonObject(with: effData) as? [String: Any]
 		{
-			applyCoreEffects(effObj)
+			_ = applyCoreEffects(effObj)
+			markCoreStateMutated()
 			persistStateIfChanged()
 		}
 	}
@@ -2752,12 +3039,24 @@ final class AgentService: @unchecked Sendable {
 	}
 
 	private func updateIdleTransaction(nowMs: UInt64) {
-		updateIdleTransaction(snapshot: fetchStateSnapshot(nowMs: nowMs))
+		let preGeneration = stateLock.withLock { stateMutationGeneration }
+		guard let snapshot = fetchStateSnapshot(nowMs: nowMs) else { return }
+		updateIdleTransaction(snapshot: snapshot, expectedGeneration: preGeneration)
 	}
 
-	private func updateIdleTransaction(snapshot: [String: Any]?) {
-		let keepAlive = Self.hasActiveState(snapshot: snapshot)
+	private func updateIdleTransaction(snapshot: [String: Any], expectedGeneration: UInt64) {
+		let counts = Self.snapshotSummaryCounts(snapshot)
+		let keepAlive = counts.windows > 0 || counts.sessions > 0 || counts.lockedCacheProjects > 0
+		let nowMs = currentNowMs()
 		let action: Int = stateLock.withLock {
+			guard stateMutationGeneration == expectedGeneration else { return 0 }
+			let hadRelaySessions = relayHasActiveSessions
+			relayHasActiveSessions = counts.sessions > 0
+			if hadRelaySessions && !relayHasActiveSessions {
+				relayFinalDrainAttemptsRemaining = max(relayFinalDrainAttemptsRemaining, Self.relayFinalDrainAttempts)
+				extendCoreTickDeadlineUnlocked(nowMs: nowMs, byMs: Self.sessionScrubTickWindowMs)
+			}
+			lastSnapshotHadActiveState = keepAlive
 			if keepAlive && !transactionHeld {
 				transactionHeld = true
 				return 1
@@ -2774,26 +3073,36 @@ final class AgentService: @unchecked Sendable {
 		}
 	}
 
-	private func checkIdleExit(snapshot: [String: Any]?) {
-		let (connections, idleSeconds) = stateLock.withLock {
-			(activeConnectionCount, Date().timeIntervalSince(lastActivityAt))
+	private func checkIdleExit(snapshot: [String: Any], nowMs: UInt64) {
+		let (connections, idleSeconds, pendingDeadline) = stateLock.withLock {
+			(activeConnectionCount, Date().timeIntervalSince(lastActivityAt), coreTickUntilMs > 0 && nowMs < coreTickUntilMs)
 		}
 		guard connections == 0,
 			idleSeconds >= Self.idleExitTimeoutSeconds,
+			!pendingDeadline,
 			!Self.hasActiveState(snapshot: snapshot)
 		else {
 			return
 		}
-		persistStateIfChanged(sync: true)
+		if relayClient.isConnected, pollRelayEvents(nowMs: nowMs, force: true) {
+			markCoreStateMutated()
+		}
+		persistStateIfChanged(sync: true, force: true)
 		Darwin._exit(0)
 	}
 
-	private static func hasActiveState(snapshot: [String: Any]?) -> Bool {
-		guard let snap = snapshot else { return false }
+	private static func snapshotSummaryCounts(_ snapshot: [String: Any]?) -> (windows: Int, sessions: Int, lockedCacheProjects: Int, alerts: Int) {
+		guard let snap = snapshot else { return (0, 0, 0, 0) }
 		let windows = (snap["windows"] as? [Any])?.count ?? 0
 		let sessions = (snap["sessions"] as? [Any])?.count ?? 0
 		let lockedCacheProjects = (snap["lockedCacheProjects"] as? Int) ?? 0
-		return windows > 0 || sessions > 0 || lockedCacheProjects > 0
+		let alerts = (snap["alerts"] as? [Any])?.count ?? 0
+		return (windows, sessions, lockedCacheProjects, alerts)
+	}
+
+	private static func hasActiveState(snapshot: [String: Any]?) -> Bool {
+		let counts = snapshotSummaryCounts(snapshot)
+		return counts.windows > 0 || counts.sessions > 0 || counts.lockedCacheProjects > 0
 	}
 
 	private func recordActivity() {
@@ -2883,6 +3192,7 @@ final class AgentService: @unchecked Sendable {
 				identity: identity,
 				nowMs: nowMs
 			)
+			markCoreStateMutatedUnlocked(nowMs: nowMs)
 		}
 	}
 
@@ -2949,6 +3259,10 @@ final class AgentService: @unchecked Sendable {
 		handleNotice(root, identity: identity)
 	}
 
+	func processCloseSessionForTesting(_ root: [String: Any]) -> [String: Any] {
+		handleCloseSession(root)
+	}
+
 	func applyCompanionPresenceUpdate(
 		sharedService: String,
 		vaultId: String,
@@ -2985,6 +3299,7 @@ final class AgentService: @unchecked Sendable {
 		let clearReq: [String: Any] = ["action": "clear_locked_screen_cache", "vault_id": vaultId]
 		if let data = try? JSONSerialization.data(withJSONObject: clearReq) {
 			_ = try? core.handleManage(json: data, nowMs: nowMs)
+			markCoreStateMutated()
 		}
 	}
 
@@ -3780,7 +4095,9 @@ final class AgentService: @unchecked Sendable {
 		if let q = identity.agentQualifier { req["agentQualifier"] = q }
 		guard let json = try? JSONSerialization.data(withJSONObject: req) else { return }
 		let frame = AgentLPMFFrame.encode(json: json, blobs: [payload])
-		_ = try? core.windowCopyPut(frame: frame, nowMs: nowMs)
+		if (try? core.windowCopyPut(frame: frame, nowMs: nowMs)) != nil {
+			markCoreStateMutated()
+		}
 	}
 
 	private func tryLockedCacheGet(
@@ -3860,7 +4177,9 @@ final class AgentService: @unchecked Sendable {
 			"result": result,
 		]
 		if let data = try? JSONSerialization.data(withJSONObject: obj) {
-			_ = try? core.recordReplay(json: data, nowMs: nowMs)
+			if (try? core.recordReplay(json: data, nowMs: nowMs)) != nil {
+				markCoreStateMutated(extendCoreTickByMs: Self.replayTickWindowMs)
+			}
 		}
 	}
 
@@ -3921,9 +4240,5 @@ final class AgentService: @unchecked Sendable {
 			}
 		}
 		xpc_connection_send_message(peer, reply)
-	}
-
-	private static func nowMs() -> UInt64 {
-		UInt64(Date().timeIntervalSince1970 * 1000)
 	}
 }

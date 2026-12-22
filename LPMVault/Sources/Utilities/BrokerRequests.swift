@@ -410,6 +410,24 @@ enum BrokerRequests {
 		fresh: Bool = false
 	) -> [ResolvedBrokerRequest] {
 		let doc = fresh ? loadFresh(fromFolder: folder) : loadFromFolder(folder)
+		return requests(
+			inEnvironment: environment,
+			project: project,
+			document: doc,
+			protection: protection,
+			brokeredBindings: brokeredBindings,
+			schemaOverview: schemaOverview
+		)
+	}
+
+	static func requests(
+		inEnvironment environment: String,
+		project: VaultProject,
+		document doc: ParsedDocument,
+		protection: ProtectionRecord?,
+		brokeredBindings: [ProjectBindingsRecord.BindingRecord],
+		schemaOverview: ProjectEnvSchemaOverview?
+	) -> [ResolvedBrokerRequest] {
 		guard case .parsed(let envMap, let canonicalEnvs, let byEnv) = doc else {
 			return []
 		}

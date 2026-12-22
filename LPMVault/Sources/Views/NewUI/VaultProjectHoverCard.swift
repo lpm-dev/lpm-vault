@@ -125,12 +125,16 @@ struct VaultProjectHoverCard: View {
 		}
 	}
 
-	/// "2 hours ago", "yesterday", or "just now" within a minute.
-	static func relative(_ date: Date, now: Date) -> String {
-		if now.timeIntervalSince(date) < 60 { return "just now" }
+	private static let relativeFormatter: RelativeDateTimeFormatter = {
 		let formatter = RelativeDateTimeFormatter()
 		formatter.unitsStyle = .full
 		formatter.dateTimeStyle = .named
-		return formatter.localizedString(for: date, relativeTo: now)
+		return formatter
+	}()
+
+	/// "2 hours ago", "yesterday", or "just now" within a minute.
+	static func relative(_ date: Date, now: Date) -> String {
+		if now.timeIntervalSince(date) < 60 { return "just now" }
+		return relativeFormatter.localizedString(for: date, relativeTo: now)
 	}
 }

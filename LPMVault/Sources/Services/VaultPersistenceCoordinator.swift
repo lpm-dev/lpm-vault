@@ -270,25 +270,30 @@ actor VaultPersistenceCoordinator {
 		var projects = loadedMetadata.map(VaultProject.init(metadata:)).sorted {
 			$0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending
 		}
-		let metadata: [String: SyncMetadata]
-		switch loadSyncMetadataResult(projectIds: projects.map(\.id)) {
-		case .success(let value): metadata = value
-		case .failure(let error): return .failure(error)
-		}
-		let associations: [String: String]
-		switch loadOrgAssociationsResult() {
-		case .success(let value): associations = value
-		case .failure(let error): return .failure(error)
-		}
 		if strictPolicies && Task.isCancelled { return .failure(.accessDenied) }
+		// Warm the service listing before per-project metadata reads so absent
+		// sync-metadata and org-association items skip Keychain IPCs, while
+		// deferring resume-notice consumption until the snapshot is guaranteed to publish.
+		let projectIds = projects.map(\.id)
 		let states: VaultProjectStates
-		switch service.projectStatesResult(vaultIds: projects.map(\.id)) {
+		switch service.projectStatesResult(vaultIds: projectIds, consumeResumeNotices: false) {
 		case .success(let loaded): states = loaded
 		case .failure(let error) where strictPolicies: return .failure(error)
 		case .failure:
 			states = VaultProjectStates(
-				cliAccess: (try? service.readableCliAccess(vaultIds: projects.map(\.id)).get()) ?? [:],
+				cliAccess: (try? service.readableCliAccess(vaultIds: projectIds).get()) ?? [:],
 				companion: [:])
+		}
+		if strictPolicies && Task.isCancelled { return .failure(.accessDenied) }
+		let metadata: [String: SyncMetadata]
+		switch loadSyncMetadataResult(projectIds: projectIds, useListingCache: true) {
+		case .success(let value): metadata = value
+		case .failure(let error): return .failure(error)
+		}
+		let associations: [String: String]
+		switch loadOrgAssociationsResult(useListingCache: true) {
+		case .success(let value): associations = value
+		case .failure(let error): return .failure(error)
 		}
 		if strictPolicies && Task.isCancelled { return .failure(.accessDenied) }
 		var selectedProjectRefusal: CompanionRefusal?
@@ -302,6 +307,7 @@ actor VaultPersistenceCoordinator {
 			case .failure(let error): return .failure(error)
 			}
 		}
+		if strictPolicies && Task.isCancelled { return .failure(.accessDenied) }
 		var snapshot = VaultPersistenceSnapshot(
 			projects: projects,
 			syncMetadata: metadata,
@@ -310,7 +316,8 @@ actor VaultPersistenceCoordinator {
 			companion: states.companion
 		)
 		snapshot.companionUnfinished = states.unfinished
-		snapshot.companionNotices = states.resumed
+		let notices = service.takeResumeNotices()
+		snapshot.companionNotices = notices.isEmpty ? states.resumed : states.resumed.merging(notices) { _, fresh in fresh }
 		snapshot.selectedProjectRefusal = selectedProjectRefusal
 		return .success(snapshot)
 	}
@@ -495,6 +502,10 @@ actor VaultPersistenceCoordinator {
 		vaultId: String
 	) -> (protection: Result<ProtectionRecord?, KeychainError>, bindings: Result<ProjectBindingsRecord?, KeychainError>) {
 		service.protectionAndBrokerStateResult(vaultId: vaultId)
+	}
+
+	func loadSelectedProjectBundle(vaultId: String) -> VaultSelectedProjectBundle {
+		service.selectedProjectBundleResult(vaultId: vaultId)
 	}
 
 	func hasBrokeredBindings(vaultId: String) -> Result<Bool, KeychainError> {
@@ -2241,12 +2252,13 @@ actor VaultPersistenceCoordinator {
 	}
 
 	private func loadSyncMetadataResult(
-		projectIds: [String]
+		projectIds: [String],
+		useListingCache: Bool = false
 	) -> Result<[String: SyncMetadata], KeychainError> {
 		var metadata: [String: SyncMetadata] = [:]
 		metadata.reserveCapacity(projectIds.count)
 		for vaultId in Set(projectIds).sorted() {
-			switch readSyncMetadataRecordSnapshotResult(vaultId: vaultId) {
+			switch readSyncMetadataRecordSnapshotResult(vaultId: vaultId, useListingCache: useListingCache) {
 			case .success(let record):
 				if let item = record.metadata { metadata[vaultId] = item }
 			case .failure(let error): return .failure(error)
@@ -2262,10 +2274,14 @@ actor VaultPersistenceCoordinator {
 	}
 
 	nonisolated private func readSyncMetadataRecordSnapshotResult(
-		vaultId: String
+		vaultId: String,
+		useListingCache: Bool = false
 	) -> Result<SyncMetadataRecordSnapshot, KeychainError> {
 		let account = syncMetadataAccount(vaultId: vaultId)
-		switch service.readDataResult(account: account) {
+		let dataResult = useListingCache
+			? service.readSnapshotDataResult(account: account)
+			: service.readDataResult(account: account)
+		switch dataResult {
 		case .failure(let error):
 			return .failure(error)
 		case .success(nil):
@@ -2323,9 +2339,12 @@ actor VaultPersistenceCoordinator {
 	}
 
 
-	private func loadOrgAssociationsResult() -> Result<[String: String], KeychainError> {
-		decodeDataResult(
-			service.readDataResult(account: "__org_associations__"),
+	private func loadOrgAssociationsResult(useListingCache: Bool = false) -> Result<[String: String], KeychainError> {
+		let dataResult = useListingCache
+			? service.readSnapshotDataResult(account: "__org_associations__")
+			: service.readDataResult(account: "__org_associations__")
+		return decodeDataResult(
+			dataResult,
 			as: [String: String].self
 		)
 	}

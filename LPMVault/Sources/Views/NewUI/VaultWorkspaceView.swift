@@ -100,11 +100,15 @@ struct VaultWorkspaceView: View {
 		return IconWatch(projectID: project.id, folder: folder, paths: store.projectIcons.watchedPaths(for: project.id))
 	}
 
-	/// What the Schema page watches; nil off the page.
+	/// Watches `lpm.json` for external edits while a project is open (and imported
+	/// schemas too while on the Schema page), so cached broker routes and rules stay fresh.
 	private var schemaWatch: SchemaWatch? {
-		guard mode == .schema, !store.isShowingAccountPage, let descriptions = project.flatMap({ store.keyDescriptions[$0.id] }), !descriptions.folder.isEmpty
-		else { return nil }
-		return SchemaWatch(folder: descriptions.folder, imports: descriptions.importPaths)
+		guard store.isUnlocked, !store.isShowingAccountPage, let project else { return nil }
+		let descriptions = store.keyDescriptions[project.id]
+		let folder = descriptions?.folder.isEmpty == false ? descriptions!.folder : store.projectFolder(for: project)
+		guard !folder.isEmpty else { return nil }
+		let imports = mode == .schema ? (descriptions?.importPaths ?? []) : []
+		return SchemaWatch(folder: folder, imports: imports)
 	}
 
 	/// Opens a selection in the Schema page's panel as a new stretch of editing.
@@ -1903,17 +1907,14 @@ struct VaultWorkspaceView: View {
 
 	private func contentView(_ project: VaultProject, snapshot: VaultWorkspaceSnapshot) -> some View {
 		let environments = store.orderedEnvironmentNames(for: project)
-		// A table shows one environment's routes; All Keys only needs, for each environment, the keys lpm.json asks for that it doesn't hold.
-		let routes: [String: VaultBrokerRoute] = if case .environment = mode {
-			store.brokerRoutes(in: store.selectedEnvironment, of: project)
-		} else {
-			[:]
-		}
-		let unstored: [String: Set<String>] = if case .matrix = mode {
-			store.unstoredBrokerKeys(in: environments, of: project)
-		} else {
-			[store.selectedEnvironment: Set(routes.filter { $0.value.isUnstored }.keys)]
-		}
+		let isMatrix: Bool = if case .matrix = mode { true } else { false }
+		let presentation = store.workspaceContentPresentation(
+			for: project,
+			snapshot: snapshot,
+			environments: environments,
+			selectedEnvironment: store.selectedEnvironment,
+			isMatrix: isMatrix
+		)
 		return VaultContentView(
 			project: project,
 			snapshot: snapshot,
@@ -1946,44 +1947,8 @@ struct VaultWorkspaceView: View {
 			onExport: exportCurrentEnvironment,
 			onProjectSettings: { openProjectSettings(project, focusingName: false) },
 			editedKeys: store.keyDrafts.editedKeys(in: project.id),
-			publicKeys: {
-				guard store.hasLoadedProtectionState(for: project.id) else { return [] }
-				if let record = store.protectionRecords[project.id] {
-					if case .environment(let env) = mode {
-						var keys = Set(record.`public`[env] ?? [])
-						for key in project.environments[env]?.keys ?? Dictionary<String, String>().keys
-							where VaultSecretClassifier.hasPublicPrefix(key)
-						{
-							keys.insert(key)
-						}
-						return keys
-					} else {
-						var keys = Set<String>()
-						var allKeys = Set<String>()
-						for envValues in project.environments.values {
-							allKeys.formUnion(envValues.keys)
-						}
-						let publicByEnv = record.`public`.mapValues(Set.init)
-						for key in allKeys {
-							if VaultSecretClassifier.hasPublicPrefix(key) {
-								keys.insert(key)
-								continue
-							}
-							let presentEnvs = project.environments.compactMap { $0.value[key] != nil ? $0.key : nil }
-							if !presentEnvs.isEmpty && presentEnvs.allSatisfy({ publicByEnv[$0]?.contains(key) == true }) {
-								keys.insert(key)
-							}
-						}
-						return keys
-					}
-				}
-				return store.publicKeys(in: project.id)
-			}(),
-			valueChecks: VaultValueCheckPresentation(
-				check: store.valueChecks[project.id],
-				rules: store.keyDescriptions[project.id]?.schema?.overview,
-				project: project
-			),
+			publicKeys: presentation.publicKeys,
+			valueChecks: presentation.valueChecks,
 			onAddSecret: presentAddSecret,
 			onAddKey: { presentAddSecret(key: $0, environment: store.selectedEnvironment) },
 			onCopySecret: copySecret,
@@ -2002,43 +1967,13 @@ struct VaultWorkspaceView: View {
 			onClearValueSearch: { store.valueSearch.clearResults() },
 			foundValues: store.valueSearch.foundEnvironments(in: project.id),
 			onFindValue: findStoredValue,
-			protectionBadge: {
-				let record = store.protectionRecords[project.id]
-				let publicByEnv = record?.`public`.mapValues(Set.init) ?? [:]
-				let bindings = store.brokerBindings(for: project.id)
-				var brokeredByEnv: [String: Set<String>] = [:]
-				for binding in bindings {
-					brokeredByEnv[binding.environment, default: []].insert(binding.key)
-					if case .postgresql(let pg) = binding.spec, let discrete = pg.discreteKeys {
-						brokeredByEnv[binding.environment, default: []].formUnion(discrete.allKeys)
-					}
-				}
-				return { key, env in
-					guard record != nil else { return nil }
-					if brokeredByEnv[env]?.contains(key) == true { return .throughLPM }
-					if VaultSecretClassifier.hasPublicPrefix(key)
-						|| publicByEnv[env]?.contains(key) == true
-					{
-						return .publicValue
-					}
-					return .hidden
-				}
-			}(),
-			brokeredHiddenFormsByEnvironment: {
-				var map: [String: [String: String]] = [:]
-				for binding in store.brokerBindings(for: project.id) {
-					map[binding.environment, default: [:]][binding.key] = binding.hiddenForm
-					if case .postgresql(let pg) = binding.spec, let discrete = pg.discreteKeys {
-						for discreteKey in discrete.allKeys {
-							map[binding.environment, default: [:]][discreteKey] = binding.hiddenForm
-						}
-					}
-				}
-				return map
-			}(),
+			protectionBadge: presentation.protectionBadge,
+			brokeredHiddenFormsByEnvironment: presentation.brokeredHiddenFormsByEnvironment,
+			brokeredHiddenFormsByKey: presentation.brokeredHiddenFormsByKey,
 			revealedBrokerValuesByEnvironment: revealedBrokerValuesByEnvironment,
-			preparedBrokerKeysByEnvironment: unstored,
-			brokerRoutes: routes,
+			preparedBrokerKeysByEnvironment: presentation.preparedBrokerKeysByEnvironment,
+			preparedEnvironmentsByKey: presentation.preparedEnvironmentsByKey,
+			brokerRoutes: presentation.brokerRoutes,
 			showsAccessColumn: store.isProjectProtected(project.id),
 			onSendThroughLPM: store.isProjectProtected(project.id) ? { key, env in
 				brokerConversionTarget = BrokerConversionTarget(

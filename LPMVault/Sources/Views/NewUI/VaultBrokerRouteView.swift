@@ -881,6 +881,7 @@ struct VaultBrokerRouteSection: View {
 			fresh.scopeFingerprint == reviewed.scopeFingerprint,
 			let proposal = fresh.proposal
 		else {
+			store.invalidateBrokerRequestsCache(for: project.id)
 			refreshCount &+= 1
 			saveError = "lpm.json or public scope inputs changed while this panel was open. Review the updated scope and click Save & allow again."
 			return

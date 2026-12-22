@@ -69,18 +69,30 @@ final class MockKeychainService: KeychainServiceProtocol, @unchecked Sendable {
 	private var storedValuesLeavingChecks: [String] = []
 
 	func projectStatesResult(vaultIds: [String]) -> Result<VaultProjectStates, KeychainError> {
+		projectStatesResult(vaultIds: vaultIds, consumeResumeNotices: true)
+	}
+
+	func projectStatesResult(vaultIds: [String], consumeResumeNotices: Bool) -> Result<VaultProjectStates, KeychainError> {
 		// The real store reads every approval from one listing, which fails as a whole.
 		if failCompanionStates || lock.withLock({ shouldFail || failCliAccess }) { return .failure(failureError) }
 		return readableCliAccess(vaultIds: vaultIds).map { access in
 			lock.withLock {
 				let wanted = Set(vaultIds)
-				defer { storedCompanionNotices = [:] }
+				let resumed = consumeResumeNotices ? storedCompanionNotices : [:]
+				if consumeResumeNotices { storedCompanionNotices = [:] }
 				return VaultProjectStates(
 					cliAccess: access,
 					companion: storedCompanionStates.filter { wanted.contains($0.key) },
 					unfinished: storedCompanionUnfinished.filter { wanted.contains($0.key) },
-					resumed: storedCompanionNotices)
+					resumed: resumed)
 			}
+		}
+	}
+
+	func takeResumeNotices() -> [String: CompanionEngine.Plan.Notice] {
+		lock.withLock {
+			defer { storedCompanionNotices = [:] }
+			return storedCompanionNotices
 		}
 	}
 

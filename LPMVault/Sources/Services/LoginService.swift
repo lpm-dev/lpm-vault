@@ -222,6 +222,15 @@ enum LoginService {
 		}
 	}
 
+	private static let exchangeSession = URLSession(
+		configuration: BoundedHTTPResponse.ephemeralConfiguration(
+			requestTimeout: 15,
+			resourceTimeout: 30
+		),
+		delegate: PinnedSessionDelegate(),
+		delegateQueue: nil
+	)
+
 	private static func exchange(
 		code: String,
 		codeVerifier: String,
@@ -235,20 +244,12 @@ enum LoginService {
 		request.setValue("application/json", forHTTPHeaderField: "Content-Type")
 		request.httpBody = try exchangeRequestBody(code: code, codeVerifier: codeVerifier)
 
-		let session = URLSession(
-			configuration: BoundedHTTPResponse.ephemeralConfiguration(
-				requestTimeout: 15,
-				resourceTimeout: 30
-			),
-			delegate: PinnedSessionDelegate(),
-			delegateQueue: nil
-		)
 		let data: Data
 		let response: URLResponse
 		do {
 			(data, response) = try await BoundedHTTPResponse.load(
 				for: request,
-				using: session,
+				using: exchangeSession,
 				maximumBytes: maximumExchangeResponseBytes
 			)
 		} catch is BoundedHTTPResponse.LoadError {

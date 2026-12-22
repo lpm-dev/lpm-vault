@@ -1636,4 +1636,15 @@ struct CloudflareIdentityClientTests {
 		#expect(workers.map(\.name) == ["alpha", "zeta"])
 		#expect(route.requests.first?.url.path().hasSuffix("/accounts/\(CloudflareFixture.account)/workers/workers") == true)
 	}
+
+	@Test("PlatformAuthorizationClient date parsing enforces fractional RFC 3339 timestamps")
+	func platformAuthorizationDateParsingContract() {
+		#expect(PlatformAuthorizationClient.date("2026-12-22T17:01:27.123Z") != nil)
+		#expect(PlatformAuthorizationClient.date("2026-12-22T17:01:27.123456+02:00") != nil)
+		// Missing fractional seconds or out-of-range fields must be rejected.
+		#expect(PlatformAuthorizationClient.date("2026-12-22T17:01:27Z") == nil)
+		#expect(PlatformAuthorizationClient.date("2026-12-22T25:01:27.123Z") == nil)
+		#expect(PlatformAuthorizationClient.date("2026-12-22T17:01:60.123Z") == nil)
+		#expect(PlatformAuthorizationClient.date("not-a-date") == nil)
+	}
 }

@@ -427,6 +427,7 @@ struct BrokerScopeReviewSheet: View {
 			fresh.scopeFingerprint == review.request.scopeFingerprint,
 			let updated = review.approvedBinding(from: current)
 		else {
+			store.invalidateBrokerRequestsCache(for: project.id)
 			lookup = Lookup(request: fresh)
 			error = "lpm.json or the approved scope changed while this sheet was open. Review the change again before approving."
 			return

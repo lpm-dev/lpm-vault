@@ -149,13 +149,15 @@ final class AgentKeychainAccess: AgentKeychainAccessing, @unchecked Sendable {
 			kSecReturnData as String: true,
 			kSecReturnAttributes as String: true,
 		]
+		var ownedContext: LAContext?
 		if let authContext {
 			query[kSecUseAuthenticationContext as String] = authContext
 		} else {
-			let ctx = LAContext()
-			ctx.interactionNotAllowed = true
+			let ctx = Self.nonInteractiveContext()
+			ownedContext = ctx
 			query[kSecUseAuthenticationContext as String] = ctx
 		}
+		defer { ownedContext?.invalidate() }
 		_ = nonInteractive
 
 		var result: CFTypeRef?
@@ -183,7 +185,9 @@ final class AgentKeychainAccess: AgentKeychainAccessing, @unchecked Sendable {
 		account: String,
 		authContext: LAContext? = nil
 	) throws(AgentKeychainError) -> AgentKeychainAttributes? {
-		let ctx = authContext ?? Self.nonInteractiveContext()
+		let ownedContext: LAContext? = authContext == nil ? Self.nonInteractiveContext() : nil
+		defer { ownedContext?.invalidate() }
+		let ctx = authContext ?? ownedContext!
 		let query: [String: Any] = [
 			kSecClass as String: kSecClassGenericPassword,
 			kSecAttrAccessGroup as String: group,
@@ -217,13 +221,15 @@ final class AgentKeychainAccess: AgentKeychainAccessing, @unchecked Sendable {
 		matchingAccounts: Set<String>? = nil,
 		authContext: LAContext? = nil
 	) throws(AgentKeychainError) -> [(String, AgentKeychainAccessClass)] {
+		let ownedContext: LAContext? = authContext == nil ? Self.nonInteractiveContext() : nil
+		defer { ownedContext?.invalidate() }
 		let query: [String: Any] = [
 			kSecClass as String: kSecClassGenericPassword,
 			kSecAttrAccessGroup as String: group,
 			kSecAttrService as String: service,
 			kSecAttrSynchronizable as String: kCFBooleanFalse!,
 			kSecUseDataProtectionKeychain as String: true,
-			kSecUseAuthenticationContext as String: authContext ?? Self.nonInteractiveContext(),
+			kSecUseAuthenticationContext as String: authContext ?? ownedContext!,
 			kSecReturnAttributes as String: true,
 			kSecMatchLimit as String: kSecMatchLimitAll,
 		]
@@ -307,8 +313,9 @@ final class AgentKeychainAccess: AgentKeychainAccessing, @unchecked Sendable {
 				kSecAttrSynchronizable as String: kCFBooleanFalse!,
 				kSecUseDataProtectionKeychain as String: true,
 			]
-			let ctx = authContext ?? Self.nonInteractiveContext()
-			query[kSecUseAuthenticationContext as String] = ctx
+			let ownedContext: LAContext? = authContext == nil ? Self.nonInteractiveContext() : nil
+			defer { ownedContext?.invalidate() }
+			query[kSecUseAuthenticationContext as String] = authContext ?? ownedContext!
 
 			var update: [String: Any] = [kSecValueData as String: dataCopy]
 			if accessIntent != .keepExisting && (existingAttrs.access == .requireApproval) != desiredRequireApproval {
@@ -325,6 +332,8 @@ final class AgentKeychainAccess: AgentKeychainAccessing, @unchecked Sendable {
 		var dataCopy = secret.copiedData()
 		defer { dataCopy.resetBytes(in: 0..<dataCopy.count) }
 
+		let ownedContext: LAContext? = authContext == nil ? Self.nonInteractiveContext() : nil
+		defer { ownedContext?.invalidate() }
 		var attrs: [String: Any] = [
 			kSecClass as String: kSecClassGenericPassword,
 			kSecAttrAccessGroup as String: group,
@@ -333,7 +342,7 @@ final class AgentKeychainAccess: AgentKeychainAccessing, @unchecked Sendable {
 			kSecAttrSynchronizable as String: kCFBooleanFalse!,
 			kSecUseDataProtectionKeychain as String: true,
 			kSecValueData as String: dataCopy,
-			kSecUseAuthenticationContext as String: authContext ?? Self.nonInteractiveContext(),
+			kSecUseAuthenticationContext as String: authContext ?? ownedContext!,
 		]
 		let approvalAttrs = try Self.approvalAttributes(requireApproval: desiredRequireApproval)
 		attrs.merge(approvalAttrs) { _, replacement in replacement }
@@ -359,7 +368,9 @@ final class AgentKeychainAccess: AgentKeychainAccessing, @unchecked Sendable {
 			kSecAttrSynchronizable as String: kCFBooleanFalse!,
 			kSecUseDataProtectionKeychain as String: true,
 		]
-		query[kSecUseAuthenticationContext as String] = authContext ?? Self.nonInteractiveContext()
+		let ownedContext: LAContext? = authContext == nil ? Self.nonInteractiveContext() : nil
+		defer { ownedContext?.invalidate() }
+		query[kSecUseAuthenticationContext as String] = authContext ?? ownedContext!
 		let status = SecItemDelete(query as CFDictionary)
 		if status == errSecItemNotFound {
 			return false

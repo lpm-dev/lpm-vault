@@ -227,6 +227,118 @@ struct KeychainServiceTests {
 		}
 	}
 
+	@Test("snapshot loading skips Keychain reads for absent sync metadata and org associations")
+	func snapshotSkipsAbsentSyncMetadataReads() async throws {
+		let backend = KeychainServiceTestBackend()
+		let service = KeychainService(testingService: "snapshot-skip-\(UUID().uuidString)", backend: backend)
+		let coordinator = VaultPersistenceCoordinator(service: service)
+		for idx in 0..<8 {
+			let id = "local-project-\(idx)"
+			#expect(succeeded(service.createEnvironments(
+				vaultId: id,
+				projectName: "Local \(idx)",
+				projectPath: "",
+				environments: ["default": ["K": "V"]],
+				source: VaultHistorySource(.set)
+			)))
+		}
+		let syncMeta = SyncMetadata(
+			lastSyncedAt: Date(),
+			lastAction: "push",
+			lastVersion: 1,
+			isDirty: false,
+			binding: SyncPrincipalBinding(registryURL: "https://lpm.dev", principalID: "user-1", scope: "personal")
+		)
+		struct SyncRecord: Encodable {
+			let schemaVersion = VaultKeychainRecordContract.syncMetadataSchemaVersion
+			let vaultId: String
+			let metadata: SyncMetadata
+		}
+		let syncedAccount = VaultKeychainRecordContract.syncMetadataAccount(vaultId: "local-project-0")
+		#expect(service.writeData(
+			account: syncedAccount,
+			data: try JSONEncoder().encode(SyncRecord(vaultId: "local-project-0", metadata: syncMeta))
+		))
+
+		let beforeCount = backend.recordedReads.count
+		let snapshot = try await coordinator.loadSnapshot().get()
+		let reads = backend.recordedReads.dropFirst(beforeCount).map(\.account)
+
+		#expect(snapshot.projects.count == 8)
+		#expect(Set(snapshot.syncMetadata.keys) == ["local-project-0"])
+		#expect(reads.contains(syncedAccount))
+		for idx in 1..<8 {
+			let absentAccount = VaultKeychainRecordContract.syncMetadataAccount(vaultId: "local-project-\(idx)")
+			#expect(!reads.contains(absentAccount))
+		}
+		#expect(!reads.contains("__org_associations__"))
+	}
+
+	@Test("selected project bundle loads values, approval, and protection in one transaction lock scope")
+	func selectedProjectBundleUsesSingleTransactionScope() throws {
+		final class ContradictoryBackend: KeychainStoreBackend, @unchecked Sendable {
+			private let lock = NSLock()
+			private var storage: [String: Data] = [:]
+			var txMarkerReads = 0
+			var combinedReads = 0
+			var contradictoryAccounts: Set<String> = []
+
+			private func key(_ service: String, _ account: String) -> String { "\(service)\u{0}\(account)" }
+			func read(service: String, account: String) throws -> Data? {
+				lock.withLock {
+					if account == "__vault_transaction_v3__" { txMarkerReads += 1 }
+					return storage[key(service, account)]
+				}
+			}
+			func readWithAccessReading(service: String, account: String) throws -> (data: Data, access: Result<VaultCliAccess, KeychainStoreError>)? {
+				lock.withLock {
+					combinedReads += 1
+					guard let data = storage[key(service, account)] else { return nil }
+					let access: Result<VaultCliAccess, KeychainStoreError> = contradictoryAccounts.contains(account)
+						? .failure(.contradictoryApproval)
+						: .success(.automatic)
+					return (data, access)
+				}
+			}
+			func write(service: String, account: String, data: Data) throws {
+				lock.withLock { storage[key(service, account)] = data }
+			}
+			func add(service: String, account: String, data: Data) throws {
+				try lock.withLock {
+					let k = key(service, account)
+					guard storage[k] == nil else { throw KeychainStoreError.status(operation: "add", code: errSecDuplicateItem) }
+					storage[k] = data
+				}
+			}
+			func delete(service: String, account: String) throws -> Bool {
+				lock.withLock { storage.removeValue(forKey: key(service, account)) != nil }
+			}
+			func accounts(service: String) throws -> [String: VaultCliAccess] { [:] }
+		}
+
+		let backend = ContradictoryBackend()
+		let service = KeychainService(testingService: "bundle-\(UUID().uuidString)", backend: backend)
+		#expect(succeeded(service.createEnvironments(
+			vaultId: "proj-bundle",
+			projectName: "Bundle",
+			projectPath: "",
+			environments: ["default": ["API_KEY": "secret"]],
+			source: VaultHistorySource(.set)
+		)))
+		backend.contradictoryAccounts.insert("proj-bundle")
+		backend.txMarkerReads = 0
+		backend.combinedReads = 0
+
+		let bundle = service.selectedProjectBundleResult(vaultId: "proj-bundle")
+		#expect(backend.txMarkerReads == 1)
+		#expect(backend.combinedReads == 1)
+		let project = try #require(try bundle.project.get())
+		#expect(project.value(for: "API_KEY", in: "default") == "secret")
+		#expect(bundle.cliAccess == .failure(.contradictoryApproval))
+		#expect(try bundle.protection.get() == nil)
+		#expect(try bundle.bindings.get() == nil)
+	}
+
 	// MARK: - Backups
 
 	@Test("a backup reads every vault, listed or removed from the sidebar, with its CLI approval, and leaves the store's records out")
@@ -1590,6 +1702,156 @@ struct SharedKeychainMigrationTests {
 			try store.write(account: "account", data: Data("new".utf8))
 		}
 		#expect(backend.shared["account"] == nil)
+	}
+
+	@Test("general reads bypass cached negative listings and failed writes reset the listing")
+	func generalReadsBypassNegativeListingAndFailedWritesResetListing() throws {
+		final class ListingBackend: KeychainStoreBackend, @unchecked Sendable {
+			var shared: [String: Data] = [:]
+			var sharedValueUpdatedAfterAdd: Data?
+
+			func read(service: String, account: String) throws -> Data? { shared[account] }
+			func write(service: String, account: String, data: Data) throws { shared[account] = data }
+			func add(service: String, account: String, data: Data) throws {
+				shared[account] = sharedValueUpdatedAfterAdd ?? data
+			}
+			func delete(service: String, account: String) throws -> Bool {
+				shared.removeValue(forKey: account) != nil
+			}
+			func accounts(service: String) throws -> [String: VaultCliAccess] {
+				shared.mapValues { _ in .automatic }
+			}
+		}
+
+		let backend = ListingBackend()
+		let store = SharedKeychainStore(service: "service", backend: backend)
+		try VaultKeychainTransactionLock.withLock {
+			_ = try store.listing()
+			// Out-of-band creation while listing is cached must still be seen by postcondition reads.
+			backend.shared["out-of-band"] = Data("live".utf8)
+			#expect(try store.readUnlocked(account: "out-of-band") == Data("live".utf8))
+			#expect(try store.read(account: "out-of-band") == Data("live".utf8))
+			// Snapshot opt-in still uses cached listing until invalidated.
+			#expect(try store.read(account: "out-of-band", useListingCache: true) == nil)
+
+			// A failed add verification must invalidate the cached listing so snapshot reads re-query.
+			backend.sharedValueUpdatedAfterAdd = Data("concurrent".utf8)
+			#expect(throws: KeychainStoreError.concurrentModification) {
+				try store.add(account: "race-item", data: Data("requested".utf8))
+			}
+			#expect(try store.read(account: "race-item", useListingCache: true) == Data("concurrent".utf8))
+		}
+	}
+
+	@Test("a refresh interrupting initial project load still loads protection and bindings")
+	@MainActor
+	func refreshAfterLoadProjectsStillLoadsProtectionAndBindings() async throws {
+		let service = KeychainService(
+			testingService: "dev.lpm.vault.test.\(UUID().uuidString)",
+			backend: KeychainServiceTestBackend(),
+			brokerBackend: GatedBrokerBackend()
+		)
+		let project = VaultProject(
+			id: "prot-refresh-1",
+			name: "Protected",
+			path: "",
+			environments: ["default": ["SECRET": "val"]]
+		)
+		guard case .success = service.createEnvironments(
+			vaultId: project.id,
+			projectName: project.name,
+			projectPath: project.path,
+			environments: project.environments,
+			source: VaultHistorySource(.set)
+		) else {
+			Issue.record("Expected createEnvironments to succeed")
+			return
+		}
+		let record = ProtectionRecord(
+			vaultId: project.id,
+			generation: 1,
+			public: [:],
+			destinations: []
+		)
+		_ = try service.enableProtectionResult(
+			vaultId: project.id,
+			record: record,
+			home: LPMHome(defaultIn: URL(fileURLWithPath: "/tmp/lpm-test-home"))
+		).get()
+
+		let vaultStore = VaultStore(
+			keychainService: service,
+			biometricService: MockBiometricService(),
+			apiService: MockAPIService()
+		)
+		vaultStore.isUnlocked = true
+		#expect(await vaultStore.loadProjects())
+		vaultStore.selectedProjectId = project.id
+		await vaultStore.refreshLocalState()
+		try #require(try await waitUntil { vaultStore.hasLoadedProtectionState(for: project.id) })
+		#expect(vaultStore.isProjectProtected(project.id))
+	}
+
+	@Test("a missing selected project bundle does not record protection load state")
+	@MainActor
+	func missingSelectedProjectBundleLeavesNoProtectionState() async throws {
+		let backend = KeychainServiceTestBackend()
+		let service = KeychainService(
+			testingService: "dev.lpm.vault.test.\(UUID().uuidString)",
+			backend: backend
+		)
+		let project = VaultProject(id: "vanished-1", name: "Vanished", path: "", environments: ["default": ["K": "V"]])
+		guard case .success = service.createEnvironments(
+			vaultId: project.id,
+			projectName: project.name,
+			projectPath: project.path,
+			environments: project.environments,
+			source: VaultHistorySource(.set)
+		) else {
+			Issue.record("Expected createEnvironments to succeed")
+			return
+		}
+
+		let vaultStore = VaultStore(
+			keychainService: service,
+			biometricService: MockBiometricService(),
+			apiService: MockAPIService()
+		)
+		vaultStore.isUnlocked = true
+		#expect(await vaultStore.loadProjects())
+		guard case .success = service.applyVaultTransaction(
+			project: .delete(vaultId: project.id, deletePayload: true),
+			data: []
+		) else {
+			Issue.record("Expected project deletion to succeed")
+			return
+		}
+
+		vaultStore.selectedProjectId = project.id
+		try #require(try await waitUntil { vaultStore.selectedProjectId == nil })
+		#expect(!vaultStore.hasLoadedProtectionState(for: project.id))
+		#expect(vaultStore.protectionLoadStates[project.id] == nil)
+	}
+
+	@Test("a failed snapshot load preserves companion resume notices for the next snapshot")
+	func failedSnapshotPreservesResumeNotices() async throws {
+		let mock = MockKeychainService()
+		let vaultId = "notice-proj-1"
+		mock.envStorage[vaultId] = (name: "Notice", path: "", environments: ["default": ["A": "1"]])
+		mock.pendingCompanionNotices = [vaultId: CompanionEngine.Plan.Notice(kind: "restore", features: ["protection"])]
+		// Corrupt org associations so the first snapshot fails after `projectStatesResult`.
+		mock.dataStorage["__org_associations__"] = Data("not-json".utf8)
+		let coordinator = VaultPersistenceCoordinator(service: mock)
+
+		let first = await coordinator.loadSnapshot()
+		if case .success = first { Issue.record("Expected first snapshot to fail on invalid org associations") }
+		#expect(mock.pendingCompanionNotices[vaultId]?.kind == "restore")
+
+		// Repair org associations -> second snapshot succeeds and delivers the notice once.
+		mock.dataStorage.removeValue(forKey: "__org_associations__")
+		let second = try await coordinator.loadSnapshot().get()
+		#expect(second.companionNotices[vaultId]?.kind == "restore")
+		#expect(mock.pendingCompanionNotices.isEmpty)
 	}
 }
 
