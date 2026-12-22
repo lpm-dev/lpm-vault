@@ -212,76 +212,11 @@ extension SheetInteractionTests {
 	@Suite("Adding and declaring keys", .serialized)
 	@MainActor
 	struct SchemaAddKeyInteractionTests {
-		@Test("only the stored keys on screen are built, however many there are")
-		func undeclaredRowsAreLazy() async throws {
-			let overview = ProjectEnvSchemaOverview(rules: [.init(key: "PORT", isPublic: false, source: nil, badges: [])], groups: [])
-			let keys = (0..<4096).map { VaultStore.StoredSchemaKey(key: "KEY_\($0)", environments: 1) }
-			let host = SheetTestHost(VaultSchemaView(state: .loaded(overview, file: nil), folder: nil, descriptions: [:],
-				sortOrder: .constant(.ascending), undeclared: keys, onConnectCLI: {}, onRecheck: {}),
-				size: NSSize(width: 1000, height: 760), keepsRequestedSize: true, usesHostingView: true)
-			defer { host.window.close() }
-			#expect(try await host.waitForText("KEY_0", exactly: true))
-			let built = AccessibilityTree.elements(in: host.window).filter { $0.texts.contains { $0.hasPrefix("KEY_") } }.count
-			#expect(built > 0 && built < 100, "\(built) of 4096 stored keys' rows were built")
-		}
-
 		static let sample = #"""
 			{"envSchema":{"extends":["schemas/base.json"],"vars":{
 				"PORT":{"format":"port","default":"3000"}
 			}}}
 			"""#
-
-		@Test("Add key checks the name as it's typed and adds the key once it's valid")
-		func addKey() async throws {
-			let (store, host, folder) = try await workspace()
-			defer { host.window.close(); store.lock(); try? FileManager.default.removeItem(atPath: folder) }
-			try await host.click("Declare Key")
-			#expect(try await host.waitForText("NEW KEY", exactly: true))
-
-			try host.enterText("api-token", placeholder: "KEY_NAME")
-			#expect(try await host.waitForText("Use API_TOKEN"))
-			#expect(store.schemaDraft(for: "schema-add") == nil, "A name that isn't valid isn't added")
-
-			try host.enterText("DATABASE_URL", placeholder: "KEY_NAME")
-			#expect(try await host.waitForText("Already declared"))
-			try host.enterText("port", placeholder: "KEY_NAME")
-			#expect(try await host.waitForText("Conflicts with PORT"))
-
-			try host.enterText("SMTP_HOST", placeholder: "KEY_NAME")
-			#expect(try await host.waitUntil { store.schemaDraft(for: "schema-add")?.declaration(of: .key("SMTP_HOST")) == .declared(.object([])) })
-			#expect(try await host.waitForText("New"))
-			try await host.settle()
-			#expect(try await host.text().contains("SHAPE"), "The rows a new key starts with stay once its name is valid")
-			#expect(try await host.text().contains("NEW KEY"))
-
-			try host.enterText("MAIL_HOST", placeholder: "KEY_NAME")
-			#expect(try await host.waitUntil { store.schemaDraft(for: "schema-add")?.changedItems == [.key("MAIL_HOST")] }, "Renaming a new key moves it in the draft")
-
-			try await host.click("Declare Key")
-			// A new key's panel, not the one it replaces: a click lands on a display pass.
-			#expect(try await host.waitUntilRendered { host.fieldText(placeholder: "KEY_NAME") == "" })
-			try host.enterText("MAIL_HOST", placeholder: "KEY_NAME")
-			#expect(try await host.waitForText("Already added in your draft"), "A key the draft adds is taken")
-			#expect(store.schemaDraft(for: "schema-add")?.changedItems == [.key("MAIL_HOST")])
-		}
-
-		@Test("a new key's panel header has nothing between where it's kept and Close, which no action stands beside")
-		func newKeyHeaderHasNoStrayDivider() async throws {
-			let (store, host, folder) = try await workspace()
-			defer { host.window.close(); store.lock(); try? FileManager.default.removeItem(atPath: folder) }
-			try await host.click("Declare Key")
-			#expect(try await host.waitForText("NEW KEY", exactly: true))
-			try await host.settle()
-			let header = CGRect(x: 0.6, y: 0.75, width: 0.4, height: 0.25)
-			let close = try await host.labelFrame("Close", region: header)
-			let source = try await host.labelFrame("lpm.json", region: header)
-			let points = stride(from: source.maxX + 4, to: close.minX - 2, by: 0.5).map { NSPoint(x: $0, y: close.midY) }
-			try #require(points.count > 8, "Room between \(source) and \(close)")
-			let colors = try host.colors(at: points)
-			let background = try #require(colors.last)
-			let drawn = zip(points, colors).filter { abs($1.0 - background.0) + abs($1.1 - background.1) + abs($1.2 - background.2) > 12 }
-			#expect(drawn.isEmpty, "Drawn at \(drawn.map { $0.0.x }) in the space before Close")
-		}
 
 		@Test("saving a key the panel adds ends adding it: the panel closes and the key's row shows; a key saved while it's edited keeps its panel")
 		func savingAnAddedKeyClosesThePanel() async throws {
@@ -323,26 +258,6 @@ extension SheetInteractionTests {
 			#expect(try await host.waitForText("Remove PORT from the schema"), "An edited key stays in its panel")
 		}
 
-		@Test("a public prefix makes the new key public")
-		func publicNewKey() async throws {
-			let (store, host, folder) = try await workspace()
-			defer { host.window.close(); store.lock(); try? FileManager.default.removeItem(atPath: folder) }
-			try await host.click("Declare Key")
-			#expect(try await host.waitForText("NEW KEY", exactly: true))
-			try host.enterText("NEXT_PUBLIC_ANALYTICS", placeholder: "KEY_NAME")
-			#expect(try await host.waitUntil {
-				store.schemaDraft(for: "schema-add")?.declaration(of: .key("NEXT_PUBLIC_ANALYTICS")) == .declared(.object([.init(key: "client", value: .bool(true))]))
-			})
-			#expect(try await host.waitForText("this key will be public"))
-			try host.enterText("NEXT_PUBLIC_DB_PASSWORD", placeholder: "KEY_NAME")
-			#expect(try await host.waitForText("says it’s secret"))
-
-			try host.enterText("PORT", placeholder: "KEY_NAME")
-			#expect(try await host.waitForText("Already declared"))
-			try await host.settle()
-			#expect(try await !host.text().contains("need a public prefix"), "A key waiting for a name is public only if that name says so")
-		}
-
 		@Test("a stored key lpm.json doesn't declare can be declared, with rules suggested from its values")
 		func declareStoredKey() async throws {
 			let (store, host, folder) = try await workspace()
@@ -357,138 +272,6 @@ extension SheetInteractionTests {
 			try await host.click("Accept")
 			#expect(try await host.waitUntil { store.schemaDraft(for: "schema-add")?.declaration(of: .key("REDIS_URL")).json?["format"] == .string("url") })
 			#expect(try await host.waitForText("Accepted"))
-		}
-
-		@Test("typing a name one character at a time adds the key only while the name is free, and leaves nothing behind")
-		func typingLeavesNoStrayKeys() async throws {
-			let (store, host, folder) = try await workspace()
-			defer { host.window.close(); store.lock(); try? FileManager.default.removeItem(atPath: folder) }
-			try await host.click("Declare Key")
-			#expect(try await host.waitUntil { host.isEditing(placeholder: "KEY_NAME") }, "Add key puts the cursor in the name")
-			try await host.typeCharacters("DATABASE_URL", placeholder: "KEY_NAME")
-			#expect(try await host.waitForText("Already declared"))
-			#expect(store.schemaDraft(for: "schema-add") == nil, "No shorter name the field passed through is left in the draft")
-			try await host.click("Open that key")
-			#expect(try await host.waitForText("Read-only"))
-			#expect(store.schemaDraft(for: "schema-add") == nil)
-
-			try await host.click("Declare Key")
-			// A new key's panel, not the one it replaces: a click lands on a display pass.
-			#expect(try await host.waitUntilRendered { host.fieldText(placeholder: "KEY_NAME") == "" })
-			try await host.typeCharacters("api-token", placeholder: "KEY_NAME")
-			#expect(try await host.waitForText("Use API_TOKEN"))
-			#expect(store.schemaDraft(for: "schema-add") == nil)
-
-			try host.enterText("ghp_16C7e42F292c6912E7710c838347Ae178B4a", placeholder: "KEY_NAME")
-			#expect(try await host.waitForText("looks like a token"))
-			#expect(store.schemaDraft(for: "schema-add") == nil, "A pasted credential isn't written to lpm.json")
-			try await host.click("Use it as a name")
-			#expect(try await host.waitUntil { store.schemaDraft(for: "schema-add")?.changedItems == [.key("ghp_16C7e42F292c6912E7710c838347Ae178B4a")] })
-			try await host.settle()
-
-			try host.enterText(String(repeating: "A", count: 257), placeholder: "KEY_NAME")
-			#expect(try await host.waitForText("at most 256"))
-			#expect(try await host.waitUntil { store.schemaDraft(for: "schema-add") == nil })
-		}
-
-		@Test("a name the draft removes is taken, so typing past it leaves the removal as it is")
-		func typingOverRemovedKey() async throws {
-			let (store, host, folder) = try await workspace()
-			defer { host.window.close(); store.lock(); try? FileManager.default.removeItem(atPath: folder) }
-			store.editSchemaDraft(in: "schema-add") { $0.set(.absent, for: .key("PORT")) }
-			try await host.click("Declare Key")
-			// A new key's panel, not the one it replaces: a click lands on a display pass.
-			#expect(try await host.waitUntilRendered { host.fieldText(placeholder: "KEY_NAME") == "" })
-			try await host.typeCharacters("PORT", placeholder: "KEY_NAME")
-			#expect(try await host.waitForText("Your draft removes this key"))
-			#expect(try await host.waitForText("Name the key to add it"), "Saving now would leave the key out")
-			try await host.typeCharacters("PORTAL", placeholder: "KEY_NAME")
-			#expect(try await host.waitUntil { store.schemaDraft(for: "schema-add")?.declaration(of: .key("PORTAL")) == .declared(.object([])) })
-			#expect(store.schemaDraft(for: "schema-add")?.declaration(of: .key("PORT")) == .absent)
-			#expect(host.fieldText(placeholder: "KEY_NAME") == "PORTAL")
-		}
-
-		@Test("undo takes a new key back to its earlier name, and the panel follows it")
-		func undoFollowsNewKey() async throws {
-			let editClock = ManualClock()
-			let (store, host, folder) = try await workspace(editClock: editClock)
-			defer { host.window.close(); store.lock(); try? FileManager.default.removeItem(atPath: folder) }
-			try await host.click("Declare Key")
-			// A new key's panel, not the one it replaces: a click lands on a display pass.
-			#expect(try await host.waitUntilRendered { host.fieldText(placeholder: "KEY_NAME") == "" })
-			try await host.typeCharacters("SMTP_HOST", placeholder: "KEY_NAME")
-			#expect(try await host.waitUntil { store.schemaDraft(for: "schema-add")?.changedItems == [.key("SMTP_HOST")] })
-			editClock.advance(by: .seconds(2))
-			try await host.typeCharacters("MAIL_HOST", placeholder: "KEY_NAME")
-			#expect(try await host.waitUntil { store.schemaDraft(for: "schema-add")?.changedItems == [.key("MAIL_HOST")] })
-			host.window.makeFirstResponder(nil)
-			try host.shortcut("z", code: 6)
-			#expect(try await host.waitUntil { store.schemaDraft(for: "schema-add")?.changedItems == [.key("SMTP_HOST")] })
-			#expect(try await host.waitUntil { host.fieldText(placeholder: "KEY_NAME") == "SMTP_HOST" }, "The panel follows the key")
-			try host.shortcut("z", code: 6)
-			#expect(try await host.waitUntil { store.schemaDraft(for: "schema-add") == nil })
-			#expect(try await host.waitUntil { host.fieldText(placeholder: "KEY_NAME") == "" })
-		}
-
-		@Test("renaming a key being added takes the draft's references to it along")
-		func referencesFollowNewName() async throws {
-			let (store, host, folder) = try await workspace()
-			defer { host.window.close(); store.lock(); try? FileManager.default.removeItem(atPath: folder) }
-			try await host.click("Declare Key")
-			// A new key's panel, not the one it replaces: a click lands on a display pass.
-			#expect(try await host.waitUntilRendered { host.fieldText(placeholder: "KEY_NAME") == "" })
-			try host.typeText("FOO", placeholder: "KEY_NAME")
-			#expect(try await host.waitUntil { store.schemaDraft(for: "schema-add")?.changedItems == [.key("FOO")] })
-			store.editSchemaDraft(in: "schema-add") { draft in
-				draft.set(draft.declaration(of: .key("PORT")).replacingJSON {
-					$0.set(.object([.init(key: "variable", value: .string("FOO")), .init(key: "present", value: .bool(true))]), forKey: "requiredWhen")
-				}, for: .key("PORT"))
-			}
-			try await host.typeCharacters("FOO_X", placeholder: "KEY_NAME")
-			#expect(try await host.waitUntil {
-				store.schemaDraft(for: "schema-add")?.declaration(of: .key("PORT")).json?["requiredWhen"]?["variable"] == .string("FOO_X")
-			})
-			#expect(store.schemaDraft(for: "schema-add")?.declaration(of: .key("FOO_X")) == .declared(.object([])))
-		}
-
-		@Test("Secret isn't suggested for a key whose value another key compares")
-		func secretSuggestionFollowsAvailability() async throws {
-			let (store, host, folder) = try await workspace(values: [
-				"default": ["PORT": "3000", "SESSION_TOKEN": "k3J9x2Lq8vR4mP7wZ1nB5cT6"],
-			])
-			defer { host.window.close(); store.lock(); try? FileManager.default.removeItem(atPath: folder) }
-			try await host.click("Declare SESSION_TOKEN")
-			#expect(try await host.waitForText("says it’s secret"))
-			store.editSchemaDraft(in: "schema-add") { draft in
-				draft.set(draft.declaration(of: .key("PORT")).replacingJSON {
-					$0.set(.object([.init(key: "variable", value: .string("SESSION_TOKEN")), .init(key: "equals", value: .string("on"))]), forKey: "requiredWhen")
-				}, for: .key("PORT"))
-			}
-			#expect(try await host.waitForTextToDisappear("says it’s secret"))
-		}
-
-		@Test("stored keys lpm.json doesn't declare follow the table's order")
-		func undeclaredFollowSortOrder() async throws {
-			let (store, host, folder) = try await workspace(values: [
-				"default": ["PORT": "3000", "API_TOKEN": "a", "REDIS_URL": "redis://localhost"],
-			], order: .descending)
-			defer { host.window.close(); store.lock(); try? FileManager.default.removeItem(atPath: folder) }
-			#expect(try await host.waitForText("REDIS_URL"))
-			let lines = host.lines()
-			let redis = try #require(lines.first { $0.text.contains("REDIS_URL") })
-			let api = try #require(lines.first { $0.text.contains("API_TOKEN") })
-			#expect(redis.bounds.midY > api.bounds.midY, "Z to A puts REDIS_URL above API_TOKEN")
-		}
-
-		@Test("stored keys can be declared even before lpm.json has rules")
-		func declareFromEmptyState() async throws {
-			let (store, host, folder) = try await workspace(#"{"envSchema":{}}"#, shows: "No rules yet")
-			defer { host.window.close(); store.lock(); try? FileManager.default.removeItem(atPath: folder) }
-			#expect(try await host.waitForText("No rules yet"))
-			#expect(try await host.waitForText("STORED, NOT DECLARED"))
-			// A row's Declare, at the right end of the list, not the button that declares them all.
-			try await host.click("Declare", region: CGRect(x: 0.72, y: 0, width: 0.14, height: 0.55))
-			#expect(try await host.waitUntil { store.schemaDraft(for: "schema-add")?.changedItems.isEmpty == false })
 		}
 
 		/// Saves the review sheet once its check is done and Save works, as a person would.

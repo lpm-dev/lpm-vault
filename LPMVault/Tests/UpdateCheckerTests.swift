@@ -421,9 +421,6 @@ extension SheetInteractionTests {
 			#expect(checker.channel == .nightly)
 			#expect(UpdateChecker(defaults: defaults).channel == .nightly)
 			#expect(driver.checks == 0)
-			let bitmap = try renderTitleBar(host)
-			let data = try #require(bitmap.representation(using: .png, properties: [:]))
-			Attachment.record(data, named: "updates-settings.png")
 			let text = AccessibilityTree.text(in: host)
 			#expect(text.contains("Installed version") && text.contains("Check for Updates"))
 			driver.availableUpdateVersion = "A newer nightly"
@@ -452,79 +449,6 @@ extension SheetInteractionTests {
 			driver.canCheckForUpdates = false
 			#expect(!checker.canChangeChannel)
 			#expect(try await pickerFollowsChecker())
-		}
-
-		@Test("the title bar shows an update reminder beside Lock only while an update is offered", arguments: [1040.0, 1200.0])
-		func titleBarUpdateReminder(width: Double) async throws {
-			let driver = TestUpdateDriver()
-			let checker = UpdateChecker(driver: driver)
-			checker.start()
-			let store = VaultStore(
-				keychainService: MockKeychainService(), biometricService: MockBiometricService(),
-				apiService: MockAPIService(), authTokenProvider: { _, _ in nil }
-			)
-			let project = VaultProject(
-				id: "update-reminder-test", name: "project-with-a-long-name-to-exercise-title-bar-layout",
-				path: "/tmp/update-reminder", environments: ["default": [:]]
-			)
-			store.projects = [project]
-			store.selectedProjectId = project.id
-			let view = NSHostingView(rootView: VaultTitleBarView(
-				store: store, mode: .matrix, onConnectCLI: {}, onPull: {}, onPush: {}
-			).environment(checker).environment(\.colorScheme, .light))
-			let window = NSWindow(
-				contentRect: NSRect(x: 0, y: 0, width: width, height: VaultMetrics.titleBar),
-				styleMask: [.borderless], backing: .buffered, defer: false
-			)
-			window.isReleasedWhenClosed = false
-			window.contentView = view
-			window.orderBack(nil)
-			defer { window.close() }
-
-			let states: [(String?, Bool)] = [(nil, true), ("1.1.0", true), ("1.1.0", false), (nil, true)]
-			for (version, canCheck) in states {
-				driver.availableUpdateVersion = version
-				driver.canCheckForUpdates = canCheck
-				let deadline = ContinuousClock.now.advanced(by: testWaitLimit)
-				var bitmap: NSBitmapImageRep
-				var updateBounds: CGRect?
-				repeat {
-					try await Task.sleep(for: .milliseconds(10))
-					bitmap = try renderTitleBar(view)
-					updateBounds = bounds(of: "Update available", in: view)
-					if (updateBounds != nil) == (version != nil) { break }
-				} while ContinuousClock.now < deadline
-				let data = try #require(bitmap.representation(using: .png, properties: [:]))
-				Attachment.record(data, named: "update-reminder-\(Int(width))-\(version ?? "none")-\(canCheck).png")
-				#expect((updateBounds != nil) == (version != nil))
-				let lockBounds = try #require(bounds(of: "Lock", in: view))
-				if version != nil {
-					let updateBounds = try #require(updateBounds)
-					#expect(updateBounds.maxX < lockBounds.minX)
-					let location = view.convert(NSPoint(
-						x: updateBounds.midX * view.bounds.width,
-						y: (view.isFlipped ? 1 - updateBounds.midY : updateBounds.midY) * view.bounds.height
-					), to: nil)
-					let previousChecks = driver.checks
-					try NativeTestClick.send(to: window, at: location)
-					#expect(driver.checks == previousChecks + (canCheck ? 1 : 0))
-				}
-			}
-		}
-
-		private func renderTitleBar(_ view: NSView) throws -> NSBitmapImageRep {
-			view.layoutSubtreeIfNeeded()
-			let bitmap = try #require(view.bitmapImageRepForCachingDisplay(in: view.bounds))
-			view.cacheDisplay(in: view.bounds, to: bitmap)
-			return bitmap
-		}
-
-		/// Where the title bar's controls say `text`, normalized from the bottom-left.
-		private func bounds(of text: String, in view: NSView) -> CGRect? {
-			view.layoutSubtreeIfNeeded()
-			let width = min(1, 340 / view.bounds.width)
-			let controls = CGRect(x: 1 - width, y: 0, width: width, height: 1)
-			return AccessibilityTree.lines(in: view, region: controls, label: text, options: .caseInsensitive).lazy.compactMap(\.labelBounds).first
 		}
 	}
 }

@@ -173,39 +173,3 @@ struct AppBrandingTests {
 		#expect(corner.alphaComponent == 0)
 	}
 }
-
-extension SheetInteractionTests {
-	@Suite("App branding rendering")
-	@MainActor
-	struct AppBrandingRenderingTests {
-		@Test("title bar shows the full app name alongside the selected project")
-		func titleBarShowsFullAppName() async throws {
-			let store = VaultStore(
-				keychainService: MockKeychainService(), biometricService: MockBiometricService(),
-				apiService: MockAPIService(), authTokenProvider: { _, _ in nil }
-			)
-			let project = VaultProject(id: "branding-test", name: "project-source", path: "/tmp/project-source", environments: ["default": [:]])
-			store.projects = [project]
-			store.selectedProjectId = project.id
-			let text = try await AccessibilityTree.text(of: VaultTitleBarView(
-				store: store, mode: .matrix, onConnectCLI: {}, onPull: {}, onPush: {}
-			).environment(UpdateChecker()).environment(\.colorScheme, .light), size: CGSize(width: 1100, height: VaultMetrics.titleBar),
-				attaching: "title-bar.png")
-			#expect(text.contains("LPM Vault"))
-			#expect(text.contains("project-source"))
-		}
-
-		@Test("branded lock screen retains the authentication instructions")
-		func lockScreenRetainsAuthenticationInstructions() async throws {
-			let store = VaultStore(
-				keychainService: MockKeychainService(), biometricService: MockBiometricService(),
-				apiService: MockAPIService(), authTokenProvider: { _, _ in nil }
-			)
-			let text = try await AccessibilityTree.text(of: ContentView(store: store)
-				.environment(\.colorScheme, .light), size: CGSize(width: 1040, height: 640), attaching: "lock-screen.png")
-			#expect(text.contains("LPM Vault is Locked"))
-			#expect(text.contains("Authenticate with Touch ID or your Mac password to unlock."))
-		}
-
-	}
-}

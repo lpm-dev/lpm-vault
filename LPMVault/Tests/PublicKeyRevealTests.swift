@@ -31,44 +31,93 @@ struct PublicKeyRevealTests {
 	}
 }
 
+@Suite("Public key reveal in the store")
+@MainActor
+struct PublicKeyStoreRevealTests {
+	@Test("rereading unchanged rules masks public values until the read finishes")
+	func publicSchemaReread() async throws {
+		let (store, _, folder) = try await Self.publicStore()
+		defer { Self.cleanUp(store, folder: folder) }
+		let previous = store.keyDescriptions["public-review"]?.schema
+		store.reloadKeyDescriptions()
+		#expect(store.publicKeys(in: "public-review").isEmpty)
+		#expect(store.keyDescriptions["public-review"]?.schema == previous)
+		try await Self.waitForPublicRules(store)
+		#expect(store.publicKeys(in: "public-review") == ["APP_ENDPOINT"])
+	}
+
+	@Test("a changed CLI folder cannot reuse public rules", arguments: ["secret", "broken", "missing"])
+	func changedPublicSchemaFolder(state: String) async throws {
+		let (store, _, folder) = try await Self.publicStore()
+		defer { Self.cleanUp(store, folder: folder) }
+		let other = folder.appendingPathComponent("other")
+		if state != "missing" {
+			try FileManager.default.createDirectory(at: other, withIntermediateDirectories: true)
+			let json = state == "secret" ? #"{"envSchema":{"vars":{"APP_ENDPOINT":{"secret":true}}}}"# : "{invalid"
+			try json.write(to: other.appendingPathComponent("lpm.json"), atomically: true, encoding: .utf8)
+		}
+		ProjectCLILink.rememberFolder(other.path, vaultId: "public-review", defaults: store.preferences)
+		#expect(store.publicKeys(in: "public-review").isEmpty)
+		store.reloadKeyDescriptions()
+		#expect(store.publicKeys(in: "public-review").isEmpty)
+		#expect(try await waitUntil { store.keyDescriptions["public-review"]?.folder == other.path })
+		#expect(store.publicKeys(in: "public-review").isEmpty)
+	}
+
+	@Test("returning to a project waits for current public rules")
+	func reselectedPublicProject() async throws {
+		let (store, keychain, folder) = try await Self.publicStore()
+		defer { Self.cleanUp(store, folder: folder) }
+		let other = VaultProject(id: "other", name: "Other", path: "", environments: ["default": [:]])
+		store.projects.append(other)
+		keychain.envStorage[other.id] = (name: other.name, path: other.path, environments: other.environments)
+		store.openProject(id: other.id)
+		store.openProject(id: "public-review")
+		#expect(store.publicKeys(in: "public-review").isEmpty)
+		store.reloadKeyDescriptions()
+		try await Self.waitForPublicRules(store)
+		#expect(store.publicKeys(in: "public-review") == ["APP_ENDPOINT"])
+	}
+
+	static func publicStore() async throws -> (VaultStore, MockKeychainService, URL) {
+		let folder = FileManager.default.temporaryDirectory.appendingPathComponent("public-review-\(UUID().uuidString)")
+		try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+		try #"{"envSchema":{"clientPrefixes":["APP_"],"vars":{"APP_ENDPOINT":{"client":true}}}}"#
+			.write(to: folder.appendingPathComponent("lpm.json"), atomically: true, encoding: .utf8)
+		let defaults = try #require(UserDefaults(suiteName: folder.lastPathComponent))
+		let keychain = MockKeychainService()
+		let project = VaultProject(id: "public-review", name: "Review", path: folder.path,
+			environments: ["default": ["APP_ENDPOINT": "old-public-value"]])
+		keychain.envStorage[project.id] = (name: project.name, path: project.path, environments: project.environments)
+		let store = VaultStore(keychainService: keychain, biometricService: MockBiometricService(),
+			apiService: MockAPIService(), preferences: defaults)
+		store.isUnlocked = true
+		store.projects = [project]
+		store.selectedProjectId = project.id
+		store.reloadKeyDescriptions()
+		try await waitForPublicRules(store)
+		return (store, keychain, folder)
+	}
+
+	static func waitForPublicRules(_ store: VaultStore) async throws {
+		try #require(try await waitUntil { store.publicKeys(in: "public-review") == ["APP_ENDPOINT"] })
+	}
+
+	static func cleanUp(_ store: VaultStore, folder: URL) {
+		store.lock()
+		store.preferences.removePersistentDomain(forName: folder.lastPathComponent)
+		try? FileManager.default.removeItem(at: folder)
+	}
+}
+
 extension SheetInteractionTests {
 	@Suite("Public key reveal in the workspace", .serialized)
 	@MainActor
 	struct PublicKeyWorkspaceTests {
-		@Test("rereading unchanged rules masks public values until the read finishes")
-		func publicSchemaReread() async throws {
-			let (store, _, folder) = try await publicStore()
-			defer { cleanUp(store, folder: folder) }
-			let previous = store.keyDescriptions["public-review"]?.schema
-			store.reloadKeyDescriptions()
-			#expect(store.publicKeys(in: "public-review").isEmpty)
-			#expect(store.keyDescriptions["public-review"]?.schema == previous)
-			try await waitForPublicRules(store)
-			#expect(store.publicKeys(in: "public-review") == ["APP_ENDPOINT"])
-		}
-
-		@Test("a changed CLI folder cannot reuse public rules", arguments: ["secret", "broken", "missing"])
-		func changedPublicSchemaFolder(state: String) async throws {
-			let (store, _, folder) = try await publicStore()
-			defer { cleanUp(store, folder: folder) }
-			let other = folder.appendingPathComponent("other")
-			if state != "missing" {
-				try FileManager.default.createDirectory(at: other, withIntermediateDirectories: true)
-				let json = state == "secret" ? #"{"envSchema":{"vars":{"APP_ENDPOINT":{"secret":true}}}}"# : "{invalid"
-				try json.write(to: other.appendingPathComponent("lpm.json"), atomically: true, encoding: .utf8)
-			}
-			ProjectCLILink.rememberFolder(other.path, vaultId: "public-review", defaults: store.preferences)
-			#expect(store.publicKeys(in: "public-review").isEmpty)
-			store.reloadKeyDescriptions()
-			#expect(store.publicKeys(in: "public-review").isEmpty)
-			#expect(try await waitUntil { store.keyDescriptions["public-review"]?.folder == other.path })
-			#expect(store.publicKeys(in: "public-review").isEmpty)
-		}
-
 		@Test("refresh never shows a newly private value using previous public rules")
 		func refreshedPrivateValueStaysMasked() async throws {
-			let (store, keychain, folder) = try await publicStore()
-			defer { cleanUp(store, folder: folder) }
+			let (store, keychain, folder) = try await PublicKeyStoreRevealTests.publicStore()
+			defer { PublicKeyStoreRevealTests.cleanUp(store, folder: folder) }
 			var vars: [String: Any] = ["APP_ENDPOINT": ["secret": true]]
 			for index in 0..<500 { vars["KEY_\(index)"] = ["required": true] }
 			try JSONSerialization.data(withJSONObject: ["envSchema": ["vars": vars]])
@@ -85,51 +134,6 @@ extension SheetInteractionTests {
 			#expect(try await !host.text().contains("PRIVATE_FRESH_VALUE"))
 			#expect(try await host.waitUntil { store.keyDescriptions["public-review"]?.schema?.overview?.rules.count == 501 })
 			#expect(store.publicKeys(in: "public-review").isEmpty)
-		}
-
-		@Test("returning to a project waits for current public rules")
-		func reselectedPublicProject() async throws {
-			let (store, keychain, folder) = try await publicStore()
-			defer { cleanUp(store, folder: folder) }
-			let other = VaultProject(id: "other", name: "Other", path: "", environments: ["default": [:]])
-			store.projects.append(other)
-			keychain.envStorage[other.id] = (name: other.name, path: other.path, environments: other.environments)
-			store.openProject(id: other.id)
-			store.openProject(id: "public-review")
-			#expect(store.publicKeys(in: "public-review").isEmpty)
-			store.reloadKeyDescriptions()
-			try await waitForPublicRules(store)
-			#expect(store.publicKeys(in: "public-review") == ["APP_ENDPOINT"])
-		}
-
-		private func publicStore() async throws -> (VaultStore, MockKeychainService, URL) {
-			let folder = FileManager.default.temporaryDirectory.appendingPathComponent("public-review-\(UUID().uuidString)")
-			try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-			try #"{"envSchema":{"clientPrefixes":["APP_"],"vars":{"APP_ENDPOINT":{"client":true}}}}"#
-				.write(to: folder.appendingPathComponent("lpm.json"), atomically: true, encoding: .utf8)
-			let defaults = try #require(UserDefaults(suiteName: folder.lastPathComponent))
-			let keychain = MockKeychainService()
-			let project = VaultProject(id: "public-review", name: "Review", path: folder.path,
-				environments: ["default": ["APP_ENDPOINT": "old-public-value"]])
-			keychain.envStorage[project.id] = (name: project.name, path: project.path, environments: project.environments)
-			let store = VaultStore(keychainService: keychain, biometricService: MockBiometricService(),
-				apiService: MockAPIService(), preferences: defaults)
-			store.isUnlocked = true
-			store.projects = [project]
-			store.selectedProjectId = project.id
-			store.reloadKeyDescriptions()
-			try await waitForPublicRules(store)
-			return (store, keychain, folder)
-		}
-
-		private func waitForPublicRules(_ store: VaultStore) async throws {
-			try #require(try await waitUntil { store.publicKeys(in: "public-review") == ["APP_ENDPOINT"] })
-		}
-
-		private func cleanUp(_ store: VaultStore, folder: URL) {
-			store.lock()
-			store.preferences.removePersistentDomain(forName: folder.lastPathComponent)
-			try? FileManager.default.removeItem(at: folder)
 		}
 
 		@Test("public values show in the tables and inspector, and every value masks when lpm.json can't be read")

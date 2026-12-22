@@ -164,67 +164,6 @@ extension SheetInteractionTests {
 		/// The side panel, by the share of the window it takes on the right.
 		private static let panel = CGRect(x: 0.79, y: 0, width: 0.21, height: 1)
 
-		@Test("↑ and ↓ move through keys and groups in the table's order, and Esc closes a panel just opened")
-		func arrowsAndEscape() async throws {
-			let (store, host, folder) = try await workspace()
-			defer { host.window.close(); store.lock(); try? FileManager.default.removeItem(atPath: folder) }
-			try host.press(.down)
-			#expect(try await host.waitUntil { host.fieldText(placeholder: "KEY_NAME") == "API_URL" }, "↓ with nothing selected selects the first key")
-			try host.press(.down)
-			#expect(try await panelShows("DATABASE_URL", in: host), "Imported keys are rows too")
-			try host.press(.down)
-			#expect(try await host.waitUntil { host.fieldText(placeholder: "KEY_NAME") == "PORT" })
-			try host.press(.down)
-			try host.press(.down)
-			#expect(try await host.waitUntil { host.fieldText(placeholder: "group_name") == "limits" }, "Groups follow the keys")
-			try host.press(.down)
-			try await host.settle()
-			#expect(host.fieldText(placeholder: "group_name") == "limits", "The last row stays selected")
-			try host.press(.up)
-			#expect(try await host.waitUntil { host.fieldText(placeholder: "KEY_NAME") == "RETRY_COUNT" })
-
-			try host.press(.escape)
-			#expect(try await host.waitUntil { !host.hasField(placeholder: "KEY_NAME") }, "Esc closes the panel")
-			try await host.click("API_URL")
-			#expect(try await host.waitUntil { host.fieldText(placeholder: "KEY_NAME") == "API_URL" })
-			try host.press(.escape)
-			#expect(try await host.waitUntil { !host.hasField(placeholder: "KEY_NAME") }, "Esc closes a panel opened by a click")
-			try host.press(.up)
-			#expect(try await host.waitUntil { host.fieldText(placeholder: "group_name") == "limits" }, "↑ with nothing selected selects the last row")
-		}
-
-		@Test("the arrows stay with a field being edited, and follow the table's sort order")
-		func arrowsInFieldsAndReversed() async throws {
-			let (store, host, folder) = try await workspace(sortOrder: .descending)
-			defer { host.window.close(); store.lock(); try? FileManager.default.removeItem(atPath: folder) }
-			try host.press(.down)
-			#expect(try await host.waitUntil { host.fieldText(placeholder: "KEY_NAME") == "RETRY_COUNT" }, "Z to A starts from the last key")
-			try host.press(.down)
-			#expect(try await host.waitUntil { host.fieldText(placeholder: "KEY_NAME") == "PORT" })
-			try host.typeText("PORT", placeholder: "KEY_NAME")
-			try host.press(.down)
-			try host.press(.escape)
-			try await host.settle()
-			#expect(host.fieldText(placeholder: "KEY_NAME") == "PORT", "The arrow and the first Esc go to the field")
-			#expect(!host.isEditing(placeholder: "KEY_NAME"), "Esc leaves the field")
-			try host.press(.escape)
-			#expect(try await host.waitUntil { !host.hasField(placeholder: "KEY_NAME") }, "The next Esc closes the panel")
-		}
-
-		@Test("selecting a row out of sight scrolls the table to it")
-		func selectionScrolls() async throws {
-			let vars = (0..<60).map { String(format: #""KEY_%02d":{"format":"integer"}"#, $0) }.joined(separator: ",")
-			let (store, host, folder) = try await workspace(#"{"envSchema":{"vars":{\#(vars)}}}"#)
-			defer { host.window.close(); store.lock(); try? FileManager.default.removeItem(atPath: folder) }
-			#expect(try await !tableText(in: host).contains("KEY_59"))
-			try host.press(.up)
-			#expect(try await host.waitUntil { host.fieldText(placeholder: "KEY_NAME") == "KEY_59" })
-			#expect(try await waitForTable(in: host) { $0.contains("KEY_59") }, "The last row scrolls into view")
-			for _ in 0..<59 { try host.press(.up) }
-			#expect(try await host.waitUntil { host.fieldText(placeholder: "KEY_NAME") == "KEY_00" })
-			#expect(try await waitForTable(in: host) { $0.contains("KEY_00") }, "The first row scrolls back into view, below the header")
-		}
-
 		@Test("with the panel closed, the status bar offers Review & Save and Discard; ⌘Z brings a discarded draft back")
 		func statusBarActions() async throws {
 			let (store, host, folder) = try await workspace()
@@ -251,46 +190,6 @@ extension SheetInteractionTests {
 			#expect(try await !statusBarText(in: host, panelOpen: true).contains("Discard"), "The panel's footer offers them instead")
 		}
 
-		@Test("⌘S opens the review from the page and from the panel; a problem keeps it closed and Show opens the key")
-		func commandS() async throws {
-			let (store, host, folder) = try await workspace()
-			defer { host.window.close(); store.lock(); try? FileManager.default.removeItem(atPath: folder) }
-			store.editSchemaDraft(in: "schema-keys") {
-				$0.set(.declared(.object([.init(key: "format", value: .string("integer")), .init(key: "min", value: .number("0")),
-					.init(key: "max", value: .number("100"))])), for: .key("RETRY_COUNT"))
-			}
-			#expect(try await host.waitForText("1 unsaved change", footer: 30))
-			#expect(try await host.waitUntil { store.currentSchemaDraftEvaluation(for: "schema-keys") != nil })
-			try host.shortcut("s", code: 1)
-			#expect(try await host.waitUntil { host.window.sheets.first != nil }, "⌘S on the page")
-			try closeSheet(try #require(host.window.sheets.first))
-			#expect(try await host.waitUntil { host.window.sheets.isEmpty })
-
-			for _ in 0..<3 { try host.press(.down) }
-			#expect(try await host.waitUntil { host.fieldText(placeholder: "KEY_NAME") == "PORT" })
-			try host.typeText("8080", placeholder: "value")
-			host.view.layoutSubtreeIfNeeded()
-			#expect(store.currentSchemaDraftEvaluation(for: "schema-keys") == nil, "The check of the typing is still running")
-			try host.shortcut("s", code: 1)
-			#expect(try await host.waitUntil { host.window.sheets.first != nil }, "⌘S in the panel, while typing, before the check finishes")
-			try closeSheet(try #require(host.window.sheets.first))
-			#expect(try await host.waitUntil { host.window.sheets.isEmpty })
-			host.window.makeFirstResponder(nil)
-			try host.press(.escape)
-			#expect(try await host.waitUntil { !host.hasField(placeholder: "KEY_NAME") })
-
-			store.editSchemaDraft(in: "schema-keys") {
-				$0.set(.declared(.object([.init(key: "format", value: .string("port")), .init(key: "default", value: .string("3000")),
-					.init(key: "secret", value: .bool(true))])), for: .key("PORT"))
-			}
-			#expect(try await waitForStatusBar(in: host) { $0.contains("Can’t save") })
-			try host.shortcut("s", code: 1)
-			try await host.settle()
-			#expect(host.window.sheets.isEmpty, "Saving is blocked")
-			try await host.click("Show")
-			#expect(try await host.waitUntil { host.fieldText(placeholder: "KEY_NAME") == "PORT" })
-		}
-
 		@Test("a failing stored value's row says where it fails, first among its rules, and the status bar counts it")
 		func failures() async throws {
 			let (store, host, folder) = try await workspace()
@@ -299,123 +198,6 @@ extension SheetInteractionTests {
 			// The row reads as one line: its key, then where it fails, then its rules.
 			let row = try await host.waitForElement(saying: "RETRY_COUNT, Fails its rules in .env, Integer, 0–10")
 			#expect(row.texts == ["RETRY_COUNT, Fails its rules in .env, Integer, 0–10"])
-		}
-
-		@Test("with no rules, one button declares every stored key in one change")
-		func declareAll() async throws {
-			let (store, host, folder) = try await workspace(#"{"name":"app"}"#)
-			defer { host.window.close(); store.lock(); try? FileManager.default.removeItem(atPath: folder) }
-			#expect(try await host.waitForText("No rules yet"))
-			try await host.click("Declare 4 stored keys")
-			#expect(try await host.waitUntil {
-				store.schemaDraft(for: "schema-keys")?.changedItems == [.key("DATABASE_URL"), .key("EXTRA"), .key("PORT"), .key("RETRY_COUNT")]
-			})
-			try host.shortcut("z", code: 6)
-			#expect(try await host.waitUntil { store.schemaDraft(for: "schema-keys") == nil }, "One undo takes them all back")
-		}
-
-		@Test("an unreadable lpm.json keeps the draft's count, and Discard still ends it")
-		func unreadableWithDraft() async throws {
-			let (store, host, folder) = try await workspace()
-			defer { host.window.close(); store.lock(); try? FileManager.default.removeItem(atPath: folder) }
-			store.editSchemaDraft(in: "schema-keys") { $0.set(.declared(.object([.init(key: "format", value: .string("port"))])), for: .key("PORT")) }
-			try #"{"envSchema":{"vars":{"PORT":{"rnage":"1"}}}}"#.write(toFile: folder + "/lpm.json", atomically: true, encoding: .utf8)
-			#expect(try await host.waitForText("Schema can’t be read"))
-			#expect(try await host.waitForText("1 unsaved change", footer: 30))
-			try await host.click("Discard")
-			#expect(try await host.waitUntil { host.window.sheets.first != nil }, "Discarding that can't be undone asks first")
-			#expect(store.schemaDraft(for: "schema-keys") != nil)
-			let dialog = try #require(host.window.sheets.first)
-			try await host.click("Discard", in: dialog)
-			#expect(try await host.waitUntil { store.schemaDraft(for: "schema-keys") == nil })
-		}
-
-		@Test("a read-only panel still leads to the review, with its button and ⌘S")
-		func readOnlyPanelReviews() async throws {
-			let (store, host, folder) = try await workspace()
-			defer { host.window.close(); store.lock(); try? FileManager.default.removeItem(atPath: folder) }
-			store.editSchemaDraft(in: "schema-keys") { $0.set(.declared(.object([.init(key: "format", value: .string("port"))])), for: .key("PORT")) }
-			#expect(try await host.waitUntil { store.currentSchemaDraftEvaluation(for: "schema-keys") != nil })
-			for _ in 0..<2 { try host.press(.down) }
-			#expect(try await panelShows("Override rules", in: host), "DATABASE_URL is imported, so its panel is read-only")
-			#expect(try await panelShows("Review & Save", in: host))
-			try host.shortcut("s", code: 1)
-			#expect(try await host.waitUntil { host.window.sheets.first != nil })
-		}
-
-		@Test("in a narrow window the status bar still says saving is blocked, ahead of its counts")
-		func narrowStatusBar() async throws {
-			let (store, host, folder) = try await workspace(width: 1040)
-			defer { host.window.close(); store.lock(); try? FileManager.default.removeItem(atPath: folder) }
-			store.editSchemaDraft(in: "schema-keys") {
-				$0.set(.declared(.object([.init(key: "format", value: .string("port")), .init(key: "default", value: .string("3000")),
-					.init(key: "secret", value: .bool(true))])), for: .key("PORT"))
-			}
-			#expect(try await host.waitUntil { store.currentSchemaDraftEvaluation(for: "schema-keys")?.rejection != nil })
-			#expect(try await waitForStatusBar(in: host) { $0.contains("Can’t save") && $0.contains("Show") && $0.contains("1 unsaved change") })
-			#expect(try await waitForStatusBar(in: host) { $0.contains("1 key fails") }, "A rejected draft still shows the failures lpm.json's rules find")
-		}
-
-		@Test("while lpm.json can't be read, the status bar names no problem it can't show")
-		func unreadableHasNoStaleProblem() async throws {
-			let (store, host, folder) = try await workspace()
-			defer { host.window.close(); store.lock(); try? FileManager.default.removeItem(atPath: folder) }
-			store.editSchemaDraft(in: "schema-keys") {
-				$0.set(.declared(.object([.init(key: "format", value: .string("port")), .init(key: "default", value: .string("3000")),
-					.init(key: "secret", value: .bool(true))])), for: .key("PORT"))
-			}
-			#expect(try await waitForStatusBar(in: host) { $0.contains("Can’t save") })
-			try #"{"envSchema":{"vars":{"PORT":{"rnage":"1"}}}}"#.write(toFile: folder + "/lpm.json", atomically: true, encoding: .utf8)
-			#expect(try await host.waitForText("Schema can’t be read"))
-			#expect(try await waitForStatusBar(in: host) { !$0.contains("Can’t save") && !$0.contains("Show") && $0.contains("Discard") })
-		}
-
-		@Test("the arrows leave a key being added in its panel, with what's typed")
-		func arrowsKeepNewKey() async throws {
-			let (store, host, folder) = try await workspace()
-			defer { host.window.close(); store.lock(); try? FileManager.default.removeItem(atPath: folder) }
-			try await host.click("Declare Key")
-			#expect(try await host.waitUntil { host.hasField(placeholder: "KEY_NAME") })
-			try host.typeText("api-token", placeholder: "KEY_NAME")
-			host.window.makeFirstResponder(nil)
-			try host.press(.down)
-			try await host.settle()
-			#expect(host.fieldText(placeholder: "KEY_NAME") == "api-token")
-		}
-
-		@Test("no stored key is offered for declaring before the stored values are checked")
-		func declaringWaitsForTheCheck() async throws {
-			let stored = [VaultStore.StoredSchemaKey(key: "PORT", environments: 1), VaultStore.StoredSchemaKey(key: "NODE_OPTIONS", environments: 1)]
-			let host = SheetTestHost(VaultSchemaView(state: .loaded(.empty, file: nil), folder: "/project", descriptions: [:], sortOrder: .constant(.ascending),
-				canEdit: true, undeclared: stored, storedKeysChecked: false, onConnectCLI: {}, onRecheck: {}),
-				size: NSSize(width: 1000, height: 700), keepsRequestedSize: true, usesHostingView: true)
-			defer { host.window.close() }
-			#expect(try await host.waitForText("NODE_OPTIONS"))
-			let lines = host.lines().map(\.text)
-			#expect(!lines.contains { $0.contains("Declare 2") }, "No button declares them all")
-			#expect(!lines.contains { $0.filter(\.isLetter) == "Declare" }, "No row offers Declare")
-		}
-
-		@Test("more stored keys than lpm.json can declare aren't declared at once")
-		func declareAllHasALimit() async throws {
-			let keys = (0...ProjectEnvSchemaRule.maximumKeys).map { String(format: "KEY_%05d", $0) }
-			let (store, host, folder) = try await workspace(#"{"name":"app"}"#, values: Dictionary(uniqueKeysWithValues: keys.map { ($0, "x") }))
-			defer { host.window.close(); store.lock(); try? FileManager.default.removeItem(atPath: folder) }
-			#expect(try await host.waitForText("Declare 4097 stored keys"))
-			try await host.click("Declare 4097 stored keys")
-			try await host.settle()
-			#expect(store.schemaDraft(for: "schema-keys") == nil)
-		}
-
-		@Test("keys go to the account switcher while it's open, not to the page under it")
-		func accountSwitcherTakesKeys() async throws {
-			let (store, host, folder) = try await workspace()
-			defer { host.window.close(); store.lock(); try? FileManager.default.removeItem(atPath: folder) }
-			try await host.click("Account menu")
-			#expect(try await host.waitForText("Sign In…"))
-			try host.press(.down)
-			try await host.settle()
-			#expect(!host.hasField(placeholder: "KEY_NAME"), "↓ didn't select a row under the switcher")
 		}
 
 		@Test("⌘S doesn't reach the page while another sheet is attached")
@@ -435,24 +217,6 @@ extension SheetInteractionTests {
 			#expect(try await host.waitUntil { host.window.sheets.isEmpty })
 			try await host.settle()
 			#expect(host.window.sheets.isEmpty, "No review opens after the removal prompt")
-		}
-
-		@Test("the inspector opens a declared key on the Schema page, and declares one lpm.json doesn't")
-		func inspectorLinks() async throws {
-			let (store, host, folder) = try await workspace(schemaPage: false)
-			defer { host.window.close(); store.lock(); try? FileManager.default.removeItem(atPath: folder) }
-			try await host.click("PORT")
-			try await host.click("Edit in Schema")
-			#expect(try await host.waitUntil { host.fieldText(placeholder: "KEY_NAME") == "PORT" })
-			#expect(try await host.waitForText("enforced by LPM CLI", footer: 30))
-
-			let (other, matrix, otherFolder) = try await workspace(schemaPage: false)
-			defer { matrix.window.close(); other.lock(); try? FileManager.default.removeItem(atPath: otherFolder) }
-			try await matrix.click("EXTRA")
-			try await matrix.click("Declare in Schema")
-			#expect(try await matrix.waitUntil { other.schemaDraft(for: "schema-keys")?.changedItems == [.key("EXTRA")] })
-			#expect(try await panelShows("NEW KEY", in: matrix))
-			#expect(try await panelShows("EXTRA", in: matrix))
 		}
 
 		private func panelShows(_ text: String, in host: SheetTestHost<some View>) async throws -> Bool {

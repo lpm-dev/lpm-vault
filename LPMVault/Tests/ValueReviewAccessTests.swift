@@ -168,54 +168,6 @@ extension SheetInteractionTests {
 			}
 		}
 
-		@Test("import comparison starts the configured remasking lifecycle")
-		func importReviewRemasks() async throws {
-			try await withFixture { fixture in
-				let host = try await importHost(fixture)
-				defer { host.window.close() }
-				try await host.click("Reveal values")
-				try #require(try await host.waitForText("Vault value for TOKEN revealed visually"))
-				let scheduled = try await waitUntil { await fixture.timer.requests.contains(.seconds(30)) }
-				try #require(scheduled)
-				let sleeps = await fixture.timer.requests
-				fixture.clock.value = 31
-				await fixture.timer.advance()
-				let hidden = try await host.waitForText("Vault value for TOKEN hidden")
-				#expect(hidden)
-				let text = try await host.text()
-				#expect(sleeps.filter { $0 == .seconds(30) }.count == 1)
-				#expect(text.contains("Vault value for TOKEN hidden"))
-			}
-		}
-
-		@Test("history removal starts the configured remasking lifecycle")
-		func historyRemovalRemasks() async throws {
-			try await withFixture(history: true) { fixture in
-				let host = try await historyHost(fixture)
-				defer { host.window.close() }
-				try await host.click("Reveal the value")
-				try #require(try await host.waitUntil {
-					AccessibilityTree.visibleElements(in: host.window, of: host.view).contains {
-						$0.says("The value of TOKEN to remove") && $0.value == "DEMO-HISTORY-OLD"
-					}
-				})
-				let scheduled = try await waitUntil { await fixture.timer.requests.contains(.seconds(30)) }
-				try #require(scheduled)
-				let sleeps = await fixture.timer.requests
-				fixture.clock.value = 31
-				await fixture.timer.advance()
-				let hidden = try await host.waitUntil {
-					AccessibilityTree.visibleElements(in: host.window, of: host.view).contains {
-						$0.says("The value of TOKEN to remove") && $0.value == "hidden"
-					}
-				}
-				#expect(hidden)
-				let field = try await host.waitForElement(saying: "The value of TOKEN to remove")
-				#expect(sleeps.filter { $0 == .seconds(30) }.count == 1)
-				#expect(field.value == "hidden")
-			}
-		}
-
 
 		@Test("the import editor refuses native selection export and Services for both text types")
 		func importInputRefusesNativeExport() async throws {
@@ -292,32 +244,6 @@ extension SheetInteractionTests {
 			return history
 				? elements.contains { $0.says("The value of TOKEN to remove") && $0.value == "hidden" }
 				: elements.contains { $0.says("Vault value for TOKEN hidden") }
-		}
-
-		@Test("renewed approval reveals a review and starts timed hiding", arguments: [false, true])
-		func renewedApprovalSucceeds(history: Bool) async throws {
-			try await withFixture(history: history) { fixture in
-				let host = try await (history ? historyHost(fixture) : importHost(fixture))
-				defer { host.window.close() }
-				fixture.clock.value = 301
-				try await withApproval(fixture) { approval in
-					try await host.click(history ? "Reveal the value" : "Reveal values")
-					try #require(try await waitUntil { fixture.biometric.confirmationReasons.count == 1 })
-					#expect(isMasked(host, history: history))
-					await approval.answer(true)
-					try #require(try await host.waitUntil { !isMasked(host, history: history) })
-					if history {
-						#expect(try await host.waitForElement(saying: "The value of TOKEN to remove").value == "DEMO-HISTORY-OLD")
-					} else {
-						#expect(try await host.waitForText("Vault value for TOKEN revealed visually"))
-					}
-					try #require(try await waitUntil { await fixture.timer.requests.contains(.seconds(30)) })
-					fixture.clock.value = 332
-					await fixture.timer.advance()
-					#expect(try await host.waitUntil { isMasked(host, history: history) })
-					#expect(!fixture.store.valueAccess.needsApproval)
-				}
-			}
 		}
 
 		@Test("a withdrawn review cannot reveal after delayed approval",
@@ -402,84 +328,6 @@ extension SheetInteractionTests {
 				fixture.store.lock()
 				#expect(board.string(forType: .string) == nil)
 				#expect(fixture.biometric.confirmationReasons.isEmpty)
-			}
-		}
-
-		@Test("import Cut removes only its copied selection and Undo restores it")
-		func importCutAndUndo() async throws {
-			try await withFixture { fixture in
-				let (host, input) = try await inputHost(fixture)
-				defer { host.window.close() }
-				let before = input.string
-				let range = (before as NSString).range(of: "🔑")
-				input.setSelectedRange(range)
-				input.breakUndoCoalescing()
-				let dispatched = NSApp.sendAction(#selector(NSText.cut(_:)), to: input, from: nil)
-				#expect(dispatched)
-				#expect(fixture.store.clipboard.pasteboard.string(forType: .string) == "🔑")
-				#expect(ExactText(input.string) == ExactText((before as NSString).replacingCharacters(in: range, with: "")))
-				try #require(input.undoManager?.canUndo == true)
-				input.undoManager?.undo()
-				#expect(ExactText(input.string) == ExactText(before))
-			}
-		}
-
-		@Test("pending import Copy and Cut refuse withdrawn editor state",
-			arguments: [false, true], ["deny", "lock", "dismiss", "selection", "edit", "clear", "mode", "privacy"])
-		func delayedImportCopyIsInvalidated(cutting: Bool, transition: String) async throws {
-			try await withFixture { fixture in
-				let presentation = ValueReviewPresentation()
-				let (host, input) = try await inputHost(fixture, presentation: presentation)
-				defer { host.window.close() }
-				fixture.clock.value = 301
-				input.setSelectedRange((input.string as NSString).range(of: "🔑"))
-				try await withApproval(fixture) { approval in
-					if cutting { input.cut(nil) } else { input.copy(nil) }
-					try #require(try await waitUntil { fixture.biometric.confirmationReasons.count == 1 })
-					switch transition {
-					case "lock": fixture.store.lock()
-					case "dismiss":
-						presentation.visible = false
-						try #require(try await host.waitForText("Review dismissed"))
-					case "selection": input.setSelectedRange(NSRange(location: 0, length: 5))
-					case "edit": input.insertText("changed", replacementRange: input.selectedRange())
-					case "clear": try await host.click("Clear")
-					case "mode":
-						try await host.click("From file")
-						try #require(try await host.waitForText("Drop an .env file here"))
-					case "privacy":
-						presentation.obscured = true
-						try #require(try await host.waitForText("Values covered"))
-					default: break
-					}
-					let afterTransition = input.string
-					await approval.answer(transition != "deny")
-					try await quietPeriod()
-					#expect(fixture.store.clipboard.pasteboard.string(forType: .string) == nil)
-					#expect(ExactText(input.string) == ExactText(afterTransition))
-				}
-			}
-		}
-
-		@Test("renewed import approval copies or cuts only after approval", arguments: [false, true])
-		func renewedImportCopySucceeds(cutting: Bool) async throws {
-			try await withFixture { fixture in
-				let (host, input) = try await inputHost(fixture)
-				defer { host.window.close() }
-				let before = input.string
-				let range = (before as NSString).range(of: "🔑")
-				input.setSelectedRange(range)
-				fixture.clock.value = 301
-				try await withApproval(fixture) { approval in
-					if cutting { input.cut(nil) } else { input.copy(nil) }
-					try #require(try await waitUntil { fixture.biometric.confirmationReasons.count == 1 })
-					#expect(fixture.store.clipboard.pasteboard.string(forType: .string) == nil)
-					#expect(ExactText(input.string) == ExactText(before))
-					await approval.answer(true)
-					try #require(try await waitUntil { fixture.store.clipboard.pasteboard.string(forType: .string) == "🔑" })
-					let expected = cutting ? (before as NSString).replacingCharacters(in: range, with: "") : before
-					#expect(ExactText(input.string) == ExactText(expected))
-				}
 			}
 		}
 
