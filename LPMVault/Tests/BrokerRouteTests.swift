@@ -304,6 +304,37 @@ struct BrokerRouteTests {
 		#expect(BrokerScope(binding: updated) == review.change.proposed)
 	}
 
+	@Test("cached broker requests avoid repeated disk lookups during workspace queries and refresh when invalidated")
+	@MainActor
+	func cachedBrokerRequestsAvoidRepeatedDiskLookups() async throws {
+		let made = try await BrokerRouteFixture.make()
+		defer { made.cleanUp() }
+		let folder = made.store.projectFolder(for: made.project)
+		made.store.reloadKeyDescriptions()
+		try #require(try await waitUntil { made.store.brokerRequestsDocuments[made.project.id] != nil })
+
+		let readsAfterWarm = BrokerRequests.folderReads(of: folder)
+		let snapshot = VaultWorkspaceSnapshot(project: made.project)
+		let envs = made.store.orderedEnvironmentNames(for: made.project)
+		for _ in 0..<20 {
+			_ = made.store.brokerRoutes(in: "live", of: made.project)
+			_ = made.store.unstoredBrokerKeys(in: envs, of: made.project)
+			_ = made.store.environmentsWithPendingScopeChanges(of: made.project)
+			_ = made.store.workspaceContentPresentation(
+				for: made.project,
+				snapshot: snapshot,
+				environments: envs,
+				selectedEnvironment: "live",
+				isMatrix: true
+			)
+		}
+		#expect(BrokerRequests.folderReads(of: folder) == readsAfterWarm)
+
+		made.store.invalidateBrokerRequestsCache(for: made.project.id)
+		_ = made.store.brokerRoutes(in: "live", of: made.project)
+		#expect(BrokerRequests.folderReads(of: folder) == readsAfterWarm + 1)
+	}
+
 	@Test("an admin credential can't be approved for every call, and stays an admin credential")
 	func adminStaysAllowListed() throws {
 		let broad = try #require(try Self.review(admin: true, entry: #"{"presetId":"cloudflare","action":"use-api"}"#))

@@ -131,10 +131,14 @@ struct VaultContentView: View {
 	var protectionBadge: (_ key: String, _ environment: String) -> VaultKeyProtectionBadgeKind? = { _, _ in nil }
 	/// Brokered ("Through LPM") hidden display forms keyed by `(environment, key)`.
 	var brokeredHiddenFormsByEnvironment: [String: [String: String]] = [:]
+	/// Pre-indexed brokered hidden forms keyed by `(key, environment)` for O(1) matrix row lookup.
+	var brokeredHiddenFormsByKey: [String: [String: String]]? = nil
 	/// Locally revealed brokered values inside the unlocked Vault UI, keyed by `(environment, key)`.
 	var revealedBrokerValuesByEnvironment: [String: [String: String]] = [:]
 	/// Keys lpm.json asks to send through LPM that an environment neither stores nor brokers yet, by environment.
 	var preparedBrokerKeysByEnvironment: [String: Set<String>] = [:]
+	/// Pre-indexed prepared broker environments keyed by `key` for O(1) matrix row lookup.
+	var preparedEnvironmentsByKey: [String: Set<String>]? = nil
 	/// Each key's route through LPM in the selected environment.
 	var brokerRoutes: [String: VaultBrokerRoute] = [:]
 	/// Whether the environment's table shows who gets each value: in a project that hides secrets.
@@ -144,10 +148,6 @@ struct VaultContentView: View {
 
 	@State private var rawSelectedLineCount = 0
 	@State private var showsTransferMenu = false
-	/// How far the matrix has scrolled sideways, which pins its key column.
-	@State private var matrixScrollX: CGFloat = 0
-	/// Where a step to a column out of view scrolls the matrix.
-	@State private var matrixScrollTarget = VaultHorizontalScrollTarget()
 	@State private var rowClicks = VaultRowClicks()
 
 	var body: some View {
@@ -552,130 +552,64 @@ struct VaultContentView: View {
 	}
 
 	private func matrix(_ derived: VaultContentDerivation) -> some View {
-		GeometryReader { geometry in
+		let hiddenFormsByKey: [String: [String: String]] = brokeredHiddenFormsByKey ?? {
+			var map: [String: [String: String]] = [:]
+			for (env, keys) in brokeredHiddenFormsByEnvironment {
+				for (key, form) in keys { map[key, default: [:]][env] = form }
+			}
+			return map
+		}()
+		let revealedByKey: [String: [String: String]] = {
+			guard !revealedBrokerValuesByEnvironment.isEmpty else { return [:] }
+			var map: [String: [String: String]] = [:]
+			for (env, keys) in revealedBrokerValuesByEnvironment {
+				for (key, value) in keys { map[key, default: [:]][env] = value }
+			}
+			return map
+		}()
+		let preparedByKey: [String: Set<String>] = preparedEnvironmentsByKey ?? {
+			var map: [String: Set<String>] = [:]
+			for (env, keys) in preparedBrokerKeysByEnvironment {
+				for key in keys { map[key, default: []].insert(env) }
+			}
+			return map
+		}()
+		return GeometryReader { geometry in
 			// Shown values are read side by side, so their columns keep a readable width and the table scrolls instead.
 			let readsValues = derived.filteredKeys.contains(where: isShown)
 			let layout = matrixLayout(derived, width: geometry.size.width, readsValues: readsValues)
 			let tableWidth = max(geometry.size.width, layout.totalWidth + VaultMetrics.paneDividerHitWidth)
-			let hidden = layout.hiddenColumns(at: matrixScrollX)
 
-			ScrollView([.horizontal, .vertical]) {
-				LazyVStack(alignment: .leading, spacing: 0, pinnedViews: [.sectionHeaders]) {
-					Section {
-						if derived.filteredKeys.isEmpty {
-							VaultTableEmptyRow(
-								message: searchText.isEmpty ? "No keys in this view" : "No keys match your search",
-								width: tableWidth
-							)
-						} else {
-							ForEach(derived.filteredKeys, id: \.self) { key in
-								let rowBrokeredForms: [String: String] = environments.reduce(into: [:]) { acc, env in
-									if let form = brokeredHiddenFormsByEnvironment[env]?[key] {
-										acc[env] = form
-									}
-								}
-								let rowRevealedBrokerValues: [String: String] = environments.reduce(into: [:]) { acc, env in
-									if let value = revealedBrokerValuesByEnvironment[env]?[key] {
-										acc[env] = value
-									}
-								}
-								let rowPreparedEnvs: Set<String> = Set(environments.filter {
-									preparedBrokerKeysByEnvironment[$0]?.contains(key) == true
-								})
-								// In All Keys, only display a row-level Through LPM shield when
-								// every environment shares it; mixed per-environment state shows
-								// the shield inside each brokered environment cell instead.
-								let rowBadge: VaultKeyProtectionBadgeKind? = if rowBrokeredForms.isEmpty {
-									protectionBadge(key, selectedEnvironment)
-								} else if rowBrokeredForms.count == environments.count {
-									.throughLPM
-								} else {
-									nil
-								}
-								VaultMatrixRow(
-									key: key,
-									project: project,
-									snapshot: snapshot,
-									environments: environments,
-									layout: layout,
-									tableWidth: tableWidth,
-									isSelected: selectedKey == key,
-									isRevealed: isShown(key),
-									isPublic: shownPublicKeys.contains(key),
-									isEdited: editedKeys.contains(key),
-									protectionBadge: rowBadge,
-									brokeredHiddenForms: rowBrokeredForms,
-									revealedBrokerValues: rowRevealedBrokerValues,
-									preparedEnvironments: rowPreparedEnvs,
-									checks: valueChecks,
-									found: foundValues[key] ?? [],
-									pinnedOffset: matrixScrollX,
-									onSelect: {
-										if snapshot.summaries[key] == nil && rowBrokeredForms.isEmpty && rowPreparedEnvs.isEmpty {
-											onAddKey(key)
-										} else {
-											selectedKey = key
-											showsInspector = true
-											if rowPreparedEnvs.isEmpty, rowClicks.isDoubleClick(on: key) { toggleReveal(key) }
-										}
-									},
-									onReveal: { toggleReveal(key) },
-									onFindValue: { onFindValue(key, $0) },
-									onSendThroughLPM: onSendThroughLPM.map { handler in { env in handler(key, env) } }
-								)
-								.overlay(alignment: .bottom) { VaultHairline(color: VaultPalette.rowDivider) }
-							}
-						}
-					} header: {
-						VaultMatrixHeader(
-							environments: environments,
-							layout: layout,
-							tableWidth: tableWidth,
-							sortOrder: $sortOrder,
-							onResize: { column, width in columnWidths.matrix.resize(column, to: width, in: layout) },
-							onResizeActivity: onResizeColumns,
-							pinnedOffset: matrixScrollX
-						)
-						.background(VaultPalette.headerRow)
-						.overlay(alignment: .bottom) { VaultHairline(color: VaultPalette.sidebarBorder) }
-					}
-				}
-				.frame(width: tableWidth, alignment: .leading)
-				.frame(minHeight: geometry.size.height, alignment: .top)
-				.onGeometryChange(for: CGFloat.self) { max(0, -$0.frame(in: .named(vaultMatrixSpace)).minX) } action: { matrixScrollX = $0 }
-				.background { VaultHorizontalScroller(target: matrixScrollTarget) }
-			}
-			.coordinateSpace(.named(vaultMatrixSpace))
-			.defaultScrollAnchor(.topLeading)
-			// Columns out of view are named at the header's edges, where a click brings the nearest one whole into view.
-			.overlay(alignment: .topLeading) {
-				if !hidden.before.isEmpty {
-					columnStep(hidden.before.reversed(), direction: .before,
-						room: layout[.key] - VaultColumnStepButton.keyHeaderWidth - 18, layout: layout)
-						.padding(.trailing, 8)
-						.frame(width: layout[.key] - 1, height: VaultMetrics.tableHeader, alignment: .trailing)
-				}
-			}
-			.overlay(alignment: .topTrailing) {
-				if !hidden.after.isEmpty {
-					columnStep(hidden.after, direction: .after, room: roomAfterLastTitle(layout: layout, hidden: hidden.after), layout: layout)
-						.padding(.trailing, 8 + geometry.size.width - layout.available)
-						.frame(height: VaultMetrics.tableHeader)
-				}
-			}
-		}
-	}
-
-	/// The control naming `hidden`, the columns out of view on one side, nearest first, which brings the nearest whole into view.
-	private func columnStep(_ hidden: [VaultTableColumn], direction: VaultColumnStepButton.Direction, room: CGFloat,
-		layout: VaultTableColumnLayout) -> some View {
-		let environments = hidden.compactMap { column -> (name: String, color: Color)? in
-			guard case .environment(let environment) = column, let index = self.environments.firstIndex(of: environment) else { return nil }
-			return (VaultProject.displayName(for: environment), VaultPalette.environment(index))
-		}
-		return VaultColumnStepButton(direction: direction, environments: environments, room: room) {
-			guard let nearest = hidden.first else { return }
-			matrixScrollTarget.scroll(to: layout.offset(showing: nearest, from: matrixScrollX))
+			VaultMatrixScrollView(
+				project: project,
+				snapshot: snapshot,
+				filteredKeys: derived.filteredKeys,
+				environments: environments,
+				selectedEnvironment: selectedEnvironment,
+				layout: layout,
+				viewportSize: geometry.size,
+				tableWidth: tableWidth,
+				searchText: searchText,
+				sortOrder: $sortOrder,
+				selectedKey: $selectedKey,
+				showsInspector: $showsInspector,
+				shownPublicKeys: shownPublicKeys,
+				editedKeys: editedKeys,
+				valueChecks: valueChecks,
+				foundValues: foundValues,
+				protectionBadge: protectionBadge,
+				brokeredHiddenFormsByKey: hiddenFormsByKey,
+				revealedBrokerValuesByKey: revealedByKey,
+				preparedEnvironmentsByKey: preparedByKey,
+				rowClicks: rowClicks,
+				isShown: isShown,
+				onToggleReveal: toggleReveal,
+				onAddKey: onAddKey,
+				onFindValue: onFindValue,
+				onSendThroughLPM: onSendThroughLPM,
+				onResize: { column, width in columnWidths.matrix.resize(column, to: width, in: layout) },
+				onResizeActivity: onResizeColumns
+			)
 		}
 	}
 
@@ -692,17 +626,6 @@ struct VaultContentView: View {
 		let fitted = layout(available: width - VaultMetrics.paneDividerHitWidth)
 		guard columnWidths.matrix.requested.isEmpty, fitted.totalWidth > fitted.available + 0.5 else { return fitted }
 		return layout(available: width)
-	}
-
-	/// The room at the header's trailing edge past the title of the last column shown whole.
-	private func roomAfterLastTitle(layout: VaultTableColumnLayout, hidden: [VaultTableColumn]) -> CGFloat {
-		let visibleEnd = layout.available
-		guard let first = hidden.first, let index = layout.boundaries.firstIndex(where: { $0.id == first }), index > 0 else { return visibleEnd }
-		let last = layout.boundaries[index - 1]
-		guard case .environment(let environment) = last.id else { return visibleEnd - layout[.key] }
-		let titleEnd = last.position - layout[last.id] - matrixScrollX + VaultColumnStepButton.titleInset
-			+ VaultColumnStepButton.headerTitleWidth(VaultProject.displayName(for: environment))
-		return visibleEnd - titleEnd - 18
 	}
 
 
@@ -1238,6 +1161,161 @@ struct VaultContentView: View {
 		} else {
 			valueAccess.reveal { revealedKeys.insert(key) }
 		}
+	}
+}
+
+/// Isolates horizontal scroll state (`matrixScrollX`) so sideways scrolling does not
+/// invalidate `VaultContentView`, `VaultContentDerivation`, header, status bar, or column layout.
+private struct VaultMatrixScrollView: View {
+	let project: VaultProject
+	let snapshot: VaultWorkspaceSnapshot
+	let filteredKeys: [String]
+	let environments: [String]
+	let selectedEnvironment: String
+	let layout: VaultTableColumnLayout
+	let viewportSize: CGSize
+	let tableWidth: CGFloat
+	let searchText: String
+	@Binding var sortOrder: VaultKeySortOrder
+	@Binding var selectedKey: String?
+	@Binding var showsInspector: Bool
+	let shownPublicKeys: Set<String>
+	let editedKeys: Set<String>
+	let valueChecks: VaultValueCheckPresentation
+	let foundValues: [String: Set<String>]
+	let protectionBadge: (_ key: String, _ environment: String) -> VaultKeyProtectionBadgeKind?
+	let brokeredHiddenFormsByKey: [String: [String: String]]
+	let revealedBrokerValuesByKey: [String: [String: String]]
+	let preparedEnvironmentsByKey: [String: Set<String>]
+	let rowClicks: VaultRowClicks
+	let isShown: (String) -> Bool
+	let onToggleReveal: (String) -> Void
+	let onAddKey: (String) -> Void
+	let onFindValue: (_ key: String, _ environment: String) -> Void
+	let onSendThroughLPM: ((_ key: String, _ environment: String) -> Void)?
+	let onResize: (VaultTableColumn, CGFloat) -> Void
+	let onResizeActivity: () -> Void
+
+	@State private var matrixScrollX: CGFloat = 0
+	@State private var matrixScrollTarget = VaultHorizontalScrollTarget()
+
+	var body: some View {
+		let hidden = layout.hiddenColumns(at: matrixScrollX)
+		ScrollView([.horizontal, .vertical]) {
+			LazyVStack(alignment: .leading, spacing: 0, pinnedViews: [.sectionHeaders]) {
+				Section {
+					if filteredKeys.isEmpty {
+						VaultTableEmptyRow(
+							message: searchText.isEmpty ? "No keys in this view" : "No keys match your search",
+							width: tableWidth
+						)
+					} else {
+						ForEach(filteredKeys, id: \.self) { key in
+							let rowBrokeredForms = brokeredHiddenFormsByKey[key] ?? [:]
+							let rowRevealedBrokerValues = revealedBrokerValuesByKey[key] ?? [:]
+							let rowPreparedEnvs = preparedEnvironmentsByKey[key] ?? []
+							// In All Keys, only display a row-level Through LPM shield when
+							// every environment shares it; mixed per-environment state shows
+							// the shield inside each brokered environment cell instead.
+							let rowBadge: VaultKeyProtectionBadgeKind? = if rowBrokeredForms.isEmpty {
+								protectionBadge(key, selectedEnvironment)
+							} else if rowBrokeredForms.count == environments.count {
+								.throughLPM
+							} else {
+								nil
+							}
+							VaultMatrixRow(
+								key: key,
+								project: project,
+								snapshot: snapshot,
+								environments: environments,
+								layout: layout,
+								tableWidth: tableWidth,
+								isSelected: selectedKey == key,
+								isRevealed: isShown(key),
+								isPublic: shownPublicKeys.contains(key),
+								isEdited: editedKeys.contains(key),
+								protectionBadge: rowBadge,
+								brokeredHiddenForms: rowBrokeredForms,
+								revealedBrokerValues: rowRevealedBrokerValues,
+								preparedEnvironments: rowPreparedEnvs,
+								checks: valueChecks,
+								found: foundValues[key] ?? [],
+								pinnedOffset: matrixScrollX,
+								onSelect: {
+									if snapshot.summaries[key] == nil && rowBrokeredForms.isEmpty && rowPreparedEnvs.isEmpty {
+										onAddKey(key)
+									} else {
+										selectedKey = key
+										showsInspector = true
+										if rowPreparedEnvs.isEmpty, rowClicks.isDoubleClick(on: key) { onToggleReveal(key) }
+									}
+								},
+								onReveal: { onToggleReveal(key) },
+								onFindValue: { onFindValue(key, $0) },
+								onSendThroughLPM: onSendThroughLPM.map { handler in { env in handler(key, env) } }
+							)
+							.overlay(alignment: .bottom) { VaultHairline(color: VaultPalette.rowDivider) }
+						}
+					}
+				} header: {
+					VaultMatrixHeader(
+						environments: environments,
+						layout: layout,
+						tableWidth: tableWidth,
+						sortOrder: $sortOrder,
+						onResize: onResize,
+						onResizeActivity: onResizeActivity,
+						pinnedOffset: matrixScrollX
+					)
+					.background(VaultPalette.headerRow)
+					.overlay(alignment: .bottom) { VaultHairline(color: VaultPalette.sidebarBorder) }
+				}
+			}
+			.frame(width: tableWidth, alignment: .leading)
+			.frame(minHeight: viewportSize.height, alignment: .top)
+			.onGeometryChange(for: CGFloat.self) { max(0, -$0.frame(in: .named(vaultMatrixSpace)).minX) } action: { matrixScrollX = $0 }
+			.background { VaultHorizontalScroller(target: matrixScrollTarget) }
+		}
+		.coordinateSpace(.named(vaultMatrixSpace))
+		.defaultScrollAnchor(.topLeading)
+		// Columns out of view are named at the header's edges, where a click brings the nearest one whole into view.
+		.overlay(alignment: .topLeading) {
+			if !hidden.before.isEmpty {
+				columnStep(hidden.before.reversed(), direction: .before,
+					room: layout[.key] - VaultColumnStepButton.keyHeaderWidth - 18)
+					.padding(.trailing, 8)
+					.frame(width: layout[.key] - 1, height: VaultMetrics.tableHeader, alignment: .trailing)
+			}
+		}
+		.overlay(alignment: .topTrailing) {
+			if !hidden.after.isEmpty {
+				columnStep(hidden.after, direction: .after, room: roomAfterLastTitle(hidden: hidden.after))
+					.padding(.trailing, 8 + viewportSize.width - layout.available)
+					.frame(height: VaultMetrics.tableHeader)
+			}
+		}
+	}
+
+	private func columnStep(_ hidden: [VaultTableColumn], direction: VaultColumnStepButton.Direction, room: CGFloat) -> some View {
+		let environments = hidden.compactMap { column -> (name: String, color: Color)? in
+			guard case .environment(let environment) = column, let index = self.environments.firstIndex(of: environment) else { return nil }
+			return (VaultProject.displayName(for: environment), VaultPalette.environment(index))
+		}
+		return VaultColumnStepButton(direction: direction, environments: environments, room: room) {
+			guard let nearest = hidden.first else { return }
+			matrixScrollTarget.scroll(to: layout.offset(showing: nearest, from: matrixScrollX))
+		}
+	}
+
+	private func roomAfterLastTitle(hidden: [VaultTableColumn]) -> CGFloat {
+		let visibleEnd = layout.available
+		guard let first = hidden.first, let index = layout.boundaries.firstIndex(where: { $0.id == first }), index > 0 else { return visibleEnd }
+		let last = layout.boundaries[index - 1]
+		guard case .environment(let environment) = last.id else { return visibleEnd - layout[.key] }
+		let titleEnd = last.position - layout[last.id] - matrixScrollX + VaultColumnStepButton.titleInset
+			+ VaultColumnStepButton.headerTitleWidth(VaultProject.displayName(for: environment))
+		return visibleEnd - titleEnd - 18
 	}
 }
 

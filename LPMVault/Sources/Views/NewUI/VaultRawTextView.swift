@@ -271,16 +271,22 @@ struct VaultRawTextEditor: NSViewRepresentable {
 			return true
 		}
 
+		private static let problemAttributes: [NSAttributedString.Key: Any] = [
+			.font: NSFont.systemFont(ofSize: 11.5, weight: .medium),
+			.foregroundColor: NSColor(VaultPalette.redText),
+		]
+		private static let warningAttributes: [NSAttributedString.Key: Any] = [
+			.font: NSFont.systemFont(ofSize: 11.5, weight: .medium),
+			.foregroundColor: NSColor(VaultPalette.orangeTintText),
+		]
+
 		override func drawBackground(in rect: NSRect) {
 			super.drawBackground(in: rect)
 			guard !problemLines.isEmpty || !warnings.isEmpty, let layoutManager else { return }
 			let text = string as NSString
 			let starts = lineStarts
 			let tint = NSColor(VaultPalette.redTint)
-			let attributes: [NSAttributedString.Key: Any] = [
-				.font: NSFont.systemFont(ofSize: 11.5, weight: .medium),
-				.foregroundColor: NSColor(VaultPalette.redText),
-			]
+			let attributes = Self.problemAttributes
 			func row(of line: Int) -> NSRect? {
 				guard line >= 1, line <= starts.count else { return nil }
 				let start = starts[line - 1]
@@ -303,10 +309,7 @@ struct VaultRawTextEditor: NSViewRepresentable {
 				VaultLineNumberGutter.line(containing: NSMaxRange(characters), starts: starts) + 1)
 			let visible = visibleRect
 			let warningTint = NSColor(VaultPalette.orangeTint)
-			let warningAttributes: [NSAttributedString.Key: Any] = [
-				.font: NSFont.systemFont(ofSize: 11.5, weight: .medium),
-				.foregroundColor: NSColor(VaultPalette.orangeTintText),
-			]
+			let warningAttributes = Self.warningAttributes
 			for warning in warnings.on(shown) where !problemLines.contains(warning.line) {
 				guard let row = row(of: warning.line) else { continue }
 				warningTint.setFill()
@@ -356,7 +359,7 @@ class VaultCodeTextView: NSTextView {
 
 	var onCopy: (([NSRange]) -> Void)?
 
-	static var baseAttributes: [NSAttributedString.Key: Any] {
+	static let baseAttributes: [NSAttributedString.Key: Any] = {
 		let font = VaultTypography.codeNSFont(12.5)
 		let paragraph = NSMutableParagraphStyle()
 		paragraph.minimumLineHeight = lineHeight
@@ -369,15 +372,16 @@ class VaultCodeTextView: NSTextView {
 			// the baseline by half of it centers the text.
 			.baselineOffset: (lineHeight - NSLayoutManager().defaultLineHeight(for: font)) / 2,
 		]
-	}
+	}()
 
-	static var keyAttributes: [NSAttributedString.Key: Any] {
-		[.font: VaultTypography.codeNSFont(12.5, .semibold), .foregroundColor: NSColor(VaultPalette.accentText)]
-	}
+	static let keyAttributes: [NSAttributedString.Key: Any] = [
+		.font: VaultTypography.codeNSFont(12.5, .semibold),
+		.foregroundColor: NSColor(VaultPalette.accentText),
+	]
 
-	static var equalsAttributes: [NSAttributedString.Key: Any] {
-		[.foregroundColor: NSColor(VaultPalette.textTertiary)]
-	}
+	static let equalsAttributes: [NSAttributedString.Key: Any] = [
+		.foregroundColor: NSColor(VaultPalette.textTertiary),
+	]
 
 	/// Colors the lines `range` touches as `KEY=value` lines: the key in the
 	/// accent, or red when it isn't a valid name, `=` dimmed, comments dimmed.

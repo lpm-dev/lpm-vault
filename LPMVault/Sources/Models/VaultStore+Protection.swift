@@ -82,13 +82,78 @@ extension VaultStore {
 		}
 	}
 
+	struct PendingScopeChangesCacheEntry {
+		let projectId: String
+		let snapshotIdentity: UUID
+		let protection: ProtectionRecord?
+		let bindings: ProjectBindingsRecord?
+		let schemaOverview: ProjectEnvSchemaOverview?
+		let document: BrokerRequests.ParsedDocument
+		let environments: Set<String>
+	}
+
+	struct WorkspaceContentPresentation {
+		let publicKeys: Set<String>
+		let valueChecks: VaultValueCheckPresentation
+		let brokerRoutes: [String: VaultBrokerRoute]
+		let preparedBrokerKeysByEnvironment: [String: Set<String>]
+		let preparedEnvironmentsByKey: [String: Set<String>]
+		let brokeredHiddenFormsByEnvironment: [String: [String: String]]
+		let brokeredHiddenFormsByKey: [String: [String: String]]
+		let protectionBadge: (_ key: String, _ environment: String) -> VaultKeyProtectionBadgeKind?
+	}
+
+	struct WorkspaceContentPresentationCacheEntry {
+		let projectId: String
+		let snapshotIdentity: UUID
+		let environmentsOrder: [String]
+		let selectedEnvironment: String
+		let isMatrix: Bool
+		let protectionLoadState: ProtectionLoadState?
+		let protection: ProtectionRecord?
+		let bindings: ProjectBindingsRecord?
+		let valueCheck: ProjectEnvValueCheck?
+		let schemaOverview: ProjectEnvSchemaOverview?
+		let fallbackPublicKeys: Set<String>
+		let document: BrokerRequests.ParsedDocument
+		let presentation: WorkspaceContentPresentation
+	}
+
+	func invalidateBrokerRequestsCache(for projectId: String? = nil) {
+		if let projectId {
+			brokerRequestsDocuments.removeValue(forKey: projectId)
+			brokerRequestsFallbackCache.removeValue(forKey: projectId)
+		} else {
+			brokerRequestsDocuments.removeAll(keepingCapacity: true)
+			brokerRequestsFallbackCache.removeAll(keepingCapacity: true)
+		}
+		pendingScopeChangesCache = nil
+		workspaceContentPresentationCache = nil
+	}
+
+	/// Cached `brokerRequests` document for `project`, avoiding synchronous main-thread
+	/// disk syscalls during SwiftUI renders once loaded off-main-thread.
+	func brokerRequestsDocument(for project: VaultProject) -> BrokerRequests.ParsedDocument {
+		let folder = projectFolder(for: project)
+		guard !folder.isEmpty else { return .absent }
+		if let cached = brokerRequestsDocuments[project.id], cached.folder == folder {
+			return cached.document
+		}
+		if let fallback = brokerRequestsFallbackCache[project.id], fallback.folder == folder {
+			return fallback.document
+		}
+		let document = BrokerRequests.loadFromFolder(folder)
+		brokerRequestsFallbackCache[project.id] = BrokerRequestsFolderCache(folder: folder, document: document)
+		return document
+	}
+
 	/// Each key's route through LPM in `environment`, by key: its binding, the
 	/// lpm.json request for it, and the state they make together.
 	func brokerRoutes(in environment: String, of project: VaultProject) -> [String: VaultBrokerRoute] {
 		BrokerRoutes.routes(
 			in: environment,
 			project: project,
-			folder: projectFolder(for: project),
+			document: brokerRequestsDocument(for: project),
 			protection: protectionRecords[project.id],
 			bindings: brokerBindings(for: project.id),
 			schemaOverview: keyDescriptions[project.id]?.schema?.overview
@@ -97,7 +162,7 @@ extension VaultStore {
 
 	/// For each of `environments`, the keys lpm.json asks for that it neither stores nor brokers, from one read of lpm.json.
 	func unstoredBrokerKeys(in environments: [String], of project: VaultProject) -> [String: Set<String>] {
-		let document = BrokerRequests.loadFromFolder(projectFolder(for: project))
+		let document = brokerRequestsDocument(for: project)
 		guard case .parsed = document else { return [:] }
 		let bindings = brokerBindings(for: project.id)
 		var keys: [String: Set<String>] = [:]
@@ -110,13 +175,199 @@ extension VaultStore {
 
 	/// The project's environments where lpm.json asks for a scope an approved binding doesn't have yet.
 	func environmentsWithPendingScopeChanges(of project: VaultProject) -> Set<String> {
-		BrokerRoutes.environmentsWithPendingChanges(
+		let bindingsRecord = brokerBindingsByProject[project.id]
+		let bindings = bindingsRecord?.bindings ?? []
+		guard !bindings.isEmpty else { return [] }
+		let protection = protectionRecords[project.id]
+		let schemaOverview = keyDescriptions[project.id]?.schema?.overview
+		let document = brokerRequestsDocument(for: project)
+		if let cached = pendingScopeChangesCache,
+			cached.projectId == project.id,
+			cached.snapshotIdentity == project.workspaceSnapshotIdentity,
+			cached.protection == protection,
+			cached.bindings == bindingsRecord,
+			cached.schemaOverview == schemaOverview,
+			cached.document == document
+		{
+			return cached.environments
+		}
+		let environments = BrokerRoutes.environmentsWithPendingChanges(
 			project: project,
-			folder: projectFolder(for: project),
-			protection: protectionRecords[project.id],
-			bindings: brokerBindings(for: project.id),
-			schemaOverview: keyDescriptions[project.id]?.schema?.overview
+			document: document,
+			protection: protection,
+			bindings: bindings,
+			schemaOverview: schemaOverview
 		)
+		pendingScopeChangesCache = PendingScopeChangesCacheEntry(
+			projectId: project.id,
+			snapshotIdentity: project.workspaceSnapshotIdentity,
+			protection: protection,
+			bindings: bindingsRecord,
+			schemaOverview: schemaOverview,
+			document: document,
+			environments: environments
+		)
+		return environments
+	}
+
+	/// Memoized derived presentation for `VaultWorkspaceView.contentView`, so search typing,
+	/// row selection, hover, and menu changes skip rebuilding O(K*E) maps and broker routes.
+	func workspaceContentPresentation(
+		for project: VaultProject,
+		snapshot: VaultWorkspaceSnapshot,
+		environments: [String],
+		selectedEnvironment: String,
+		isMatrix: Bool
+	) -> WorkspaceContentPresentation {
+		let loadState = protectionLoadStates[project.id]
+		let protection = protectionRecords[project.id]
+		let bindingsRecord = brokerBindingsByProject[project.id]
+		let valueCheck = valueChecks[project.id]
+		let schemaOverview = keyDescriptions[project.id]?.schema?.overview
+		let fallbackPublic = (loadState == .loaded && protection == nil) ? publicKeys(in: project.id) : []
+		let document = brokerRequestsDocument(for: project)
+
+		if let cached = workspaceContentPresentationCache,
+			cached.projectId == project.id,
+			cached.snapshotIdentity == snapshot.sourceIdentity,
+			cached.environmentsOrder == environments,
+			cached.selectedEnvironment == selectedEnvironment,
+			cached.isMatrix == isMatrix,
+			cached.protectionLoadState == loadState,
+			cached.protection == protection,
+			cached.bindings == bindingsRecord,
+			cached.valueCheck == valueCheck,
+			cached.schemaOverview == schemaOverview,
+			cached.fallbackPublicKeys == fallbackPublic,
+			cached.document == document
+		{
+			return cached.presentation
+		}
+
+		let bindings = bindingsRecord?.bindings ?? []
+		let routes: [String: VaultBrokerRoute] = if !isMatrix {
+			BrokerRoutes.routes(
+				in: selectedEnvironment,
+				project: project,
+				document: document,
+				protection: protection,
+				bindings: bindings,
+				schemaOverview: schemaOverview
+			)
+		} else {
+			[:]
+		}
+		let unstored: [String: Set<String>] = if isMatrix {
+			if case .parsed = document {
+				environments.reduce(into: [:]) { acc, env in
+					let keys = BrokerRoutes.unstoredKeys(in: env, project: project, document: document, bindings: bindings)
+					if !keys.isEmpty { acc[env] = keys }
+				}
+			} else {
+				[:]
+			}
+		} else {
+			[selectedEnvironment: Set(routes.filter { $0.value.isUnstored }.keys)]
+		}
+
+		var preparedByKey: [String: Set<String>] = [:]
+		for (env, keys) in unstored {
+			for key in keys {
+				preparedByKey[key, default: []].insert(env)
+			}
+		}
+
+		var brokeredHiddenFormsByEnv: [String: [String: String]] = [:]
+		var brokeredHiddenFormsByKey: [String: [String: String]] = [:]
+		var brokeredByEnv: [String: Set<String>] = [:]
+		for binding in bindings {
+			brokeredHiddenFormsByEnv[binding.environment, default: [:]][binding.key] = binding.hiddenForm
+			brokeredHiddenFormsByKey[binding.key, default: [:]][binding.environment] = binding.hiddenForm
+			brokeredByEnv[binding.environment, default: []].insert(binding.key)
+			if case .postgresql(let pg) = binding.spec, let discrete = pg.discreteKeys {
+				for discreteKey in discrete.allKeys {
+					brokeredHiddenFormsByEnv[binding.environment, default: [:]][discreteKey] = binding.hiddenForm
+					brokeredHiddenFormsByKey[discreteKey, default: [:]][binding.environment] = binding.hiddenForm
+					brokeredByEnv[binding.environment, default: []].insert(discreteKey)
+				}
+			}
+		}
+
+		let publicByEnv = protection?.`public`.mapValues(Set.init) ?? [:]
+		let computedPublicKeys: Set<String>
+		if loadState != .loaded {
+			computedPublicKeys = []
+		} else if protection != nil {
+			if !isMatrix {
+				var keys = publicByEnv[selectedEnvironment] ?? []
+				for key in project.environments[selectedEnvironment]?.keys ?? Dictionary<String, String>().keys
+					where VaultSecretClassifier.hasPublicPrefix(key)
+				{
+					keys.insert(key)
+				}
+				computedPublicKeys = keys
+			} else {
+				var keys = Set<String>()
+				for key in snapshot.allSecretKeys {
+					if VaultSecretClassifier.hasPublicPrefix(key) {
+						keys.insert(key)
+						continue
+					}
+					var hasAny = false
+					var allPublic = true
+					for (env, values) in project.environments where values[key] != nil {
+						hasAny = true
+						if publicByEnv[env]?.contains(key) != true {
+							allPublic = false
+							break
+						}
+					}
+					if hasAny && allPublic {
+						keys.insert(key)
+					}
+				}
+				computedPublicKeys = keys
+			}
+		} else {
+			computedPublicKeys = fallbackPublic
+		}
+
+		let hasProtection = protection != nil
+		let badge: (String, String) -> VaultKeyProtectionBadgeKind? = { key, env in
+			guard hasProtection else { return nil }
+			if brokeredByEnv[env]?.contains(key) == true { return .throughLPM }
+			if VaultSecretClassifier.hasPublicPrefix(key) || publicByEnv[env]?.contains(key) == true {
+				return .publicValue
+			}
+			return .hidden
+		}
+
+		let presentation = WorkspaceContentPresentation(
+			publicKeys: computedPublicKeys,
+			valueChecks: VaultValueCheckPresentation(check: valueCheck, rules: schemaOverview, project: project),
+			brokerRoutes: routes,
+			preparedBrokerKeysByEnvironment: unstored,
+			preparedEnvironmentsByKey: preparedByKey,
+			brokeredHiddenFormsByEnvironment: brokeredHiddenFormsByEnv,
+			brokeredHiddenFormsByKey: brokeredHiddenFormsByKey,
+			protectionBadge: badge
+		)
+		workspaceContentPresentationCache = WorkspaceContentPresentationCacheEntry(
+			projectId: project.id,
+			snapshotIdentity: snapshot.sourceIdentity,
+			environmentsOrder: environments,
+			selectedEnvironment: selectedEnvironment,
+			isMatrix: isMatrix,
+			protectionLoadState: loadState,
+			protection: protection,
+			bindings: bindingsRecord,
+			valueCheck: valueCheck,
+			schemaOverview: schemaOverview,
+			fallbackPublicKeys: fallbackPublic,
+			document: document,
+			presentation: presentation
+		)
+		return presentation
 	}
 
 	/// How many sessions of the project's environment the Agent has open, nil

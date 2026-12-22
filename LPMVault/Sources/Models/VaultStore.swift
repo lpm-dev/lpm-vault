@@ -1280,6 +1280,17 @@ final class VaultStore {
       schemaReviews = [:]
     }
   }
+  struct BrokerRequestsFolderCache: Equatable, Sendable {
+    let folder: String
+    let document: BrokerRequests.ParsedDocument
+  }
+  /// Parsed `brokerRequests` from each project's `lpm.json`, loaded off the main thread.
+  var brokerRequestsDocuments: [String: BrokerRequestsFolderCache] = [:]
+  /// Cold-start fallback for synchronous views/tests before `reloadKeyDescriptions()` publishes;
+  /// kept `@ObservationIgnored` so reading during a SwiftUI body never mutates observable state.
+  @ObservationIgnored var brokerRequestsFallbackCache: [String: BrokerRequestsFolderCache] = [:]
+  @ObservationIgnored var pendingScopeChangesCache: PendingScopeChangesCacheEntry?
+  @ObservationIgnored var workspaceContentPresentationCache: WorkspaceContentPresentationCacheEntry?
   /// The app's own edits of each project's lpm.json that are in flight.
   @ObservationIgnored private var ownSchemaWrites: [String: Int] = [:]
   /// Projects whose draft merges once their own edits are published.
@@ -5102,6 +5113,7 @@ final class VaultStore {
   /// Rereads the selected project's key descriptions from its `lpm.json`.
   func reloadKeyDescriptions() {
     keyDescriptionsTask?.cancel()
+    brokerRequestsFallbackCache.removeAll(keepingCapacity: true)
     guard isUnlocked, let project = selectedProject else { return }
     let projectID = project.id
     let folder = projectFolder(for: project)
@@ -5110,10 +5122,16 @@ final class VaultStore {
     let account = selectedAccount
     keyDescriptionsTask = Task { [weak self] in
       let loaded = await ProjectEnvSchemaFile.loadRules(inFolder: folder, vaultID: projectID)
+      let brokerDoc = await BlockingWork.run { BrokerRequests.loadFromFolder(folder) }
       guard let self, !Task.isCancelled, isUnlocked, session == vaultSessionGeneration, selectedAccount == account,
         selectedProjectId == projectID, let currentProject = selectedProject,
         projectFolder(for: currentProject) == folder
       else { return }
+      let cachedBroker = BrokerRequestsFolderCache(folder: folder, document: brokerDoc)
+      if brokerRequestsDocuments[projectID] != cachedBroker {
+        brokerRequestsDocuments[projectID] = cachedBroker
+      }
+      brokerRequestsFallbackCache.removeValue(forKey: projectID)
       publishKeyDescriptions(ProjectKeyDescriptions(folder: folder, loaded: loaded), for: projectID)
       unverifiedKeyDescriptionProjects.remove(projectID)
       keyDescriptionsTask = nil
@@ -5269,6 +5287,10 @@ final class VaultStore {
     keyDescriptionsTask?.cancel()
     keyDescriptionsTask = nil
     keyDescriptions = [:]
+    brokerRequestsDocuments = [:]
+    brokerRequestsFallbackCache = [:]
+    pendingScopeChangesCache = nil
+    workspaceContentPresentationCache = nil
     unverifiedKeyDescriptionProjects = []
     clearValueChecks()
     clearSchemaDrafts()

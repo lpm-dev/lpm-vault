@@ -45,10 +45,28 @@ enum BrokerRoutes {
 		bindings: [ProjectBindingsRecord.BindingRecord],
 		schemaOverview: ProjectEnvSchemaOverview?
 	) -> [String: VaultBrokerRoute] {
+		routes(
+			in: environment,
+			project: project,
+			document: BrokerRequests.loadFromFolder(folder),
+			protection: protection,
+			bindings: bindings,
+			schemaOverview: schemaOverview
+		)
+	}
+
+	static func routes(
+		in environment: String,
+		project: VaultProject,
+		document: BrokerRequests.ParsedDocument,
+		protection: ProtectionRecord?,
+		bindings: [ProjectBindingsRecord.BindingRecord],
+		schemaOverview: ProjectEnvSchemaOverview?
+	) -> [String: VaultBrokerRoute] {
 		let requests = BrokerRequests.requests(
 			inEnvironment: environment,
 			project: project,
-			folder: folder,
+			document: document,
 			protection: protection,
 			brokeredBindings: bindings,
 			schemaOverview: schemaOverview
@@ -108,7 +126,23 @@ enum BrokerRoutes {
 		schemaOverview: ProjectEnvSchemaOverview?
 	) -> Set<String> {
 		guard !bindings.isEmpty else { return [] }
-		let document = BrokerRequests.loadFromFolder(folder)
+		return environmentsWithPendingChanges(
+			project: project,
+			document: BrokerRequests.loadFromFolder(folder),
+			protection: protection,
+			bindings: bindings,
+			schemaOverview: schemaOverview
+		)
+	}
+
+	static func environmentsWithPendingChanges(
+		project: VaultProject,
+		document: BrokerRequests.ParsedDocument,
+		protection: ProtectionRecord?,
+		bindings: [ProjectBindingsRecord.BindingRecord],
+		schemaOverview: ProjectEnvSchemaOverview?
+	) -> Set<String> {
+		guard !bindings.isEmpty else { return [] }
 		guard case .parsed = document else { return [] }
 		var environments: Set<String> = []
 		for binding in bindings where binding.state != .disabled && !environments.contains(binding.environment) {
