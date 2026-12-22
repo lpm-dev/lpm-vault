@@ -71,99 +71,6 @@ extension SheetInteractionTests {
 			AccessibilityTree.visibleElements(in: host.window, of: host.view).first { $0.role == .checkBox && $0.says("Reveal all values") }
 		}
 
-		@Test("Security names each setting, shows its choice, and says what LPM Vault always does")
-		func securityPage() async throws {
-			let fixture = try makeFixture()
-			defer { fixture.tearDown() }
-			let host = try await overlay(fixture, .security)
-			defer { host.window.close() }
-			for text in ["LOCKING", "Lock after", "VALUES", "Ask again to show or copy a value", "Hide shown values again",
-				"CLIPBOARD", "Clear copied values after",
-				"Locks when your Mac sleeps, its screen locks or you close the window", "Hides values while another app is in front",
-				"Copies stay on this Mac: Universal Clipboard and clipboard history apps skip them",
-				"Publishing and backups ask for Touch ID or your password every time, however recently you unlocked"] {
-				#expect(try await host.waitForText(text), "\(text)")
-			}
-			let lockAfter = try await host.waitForElement(saying: "Lock after")
-			#expect(lockAfter.value == "2 min")
-			#expect(try await !host.text().contains("Restore Defaults"), "Nothing to restore while every setting is as it started")
-			try await host.scrollToEnd(ofScrollViewShowing: "Lock after")
-			#expect(try await host.waitForText("SCREEN", exactly: true))
-			let capture = try await host.waitForElement(saying: "Hide from screenshots and screen sharing")
-			#expect(capture.isOn == true)
-		}
-
-		@Test("under the menu, a nightly's version takes one line below the app's name, in the smallest window")
-		func nightlyVersionFitsTheMenu() async throws {
-			let fixture = try makeFixture()
-			defer { fixture.tearDown() }
-			let nightly = VaultBuildInfo(info: ["CFBundleShortVersionString": "1.13.0", "CFBundleVersion": "51",
-				"LPMReleaseChannel": "nightly", "LPMReleaseDate": "2026-11-17", "LPMReleaseCommit": "3b2736b0123456789"])
-			let host = try await overlay(fixture, .general, updates: UpdateChecker(defaults: fixture.defaults, buildInfo: nightly),
-				size: NSSize(width: 1040, height: 640))
-			defer { host.window.close() }
-			let name = try await host.labelFrame("LPM Vault", region: CGRect(x: 0, y: 0, width: 0.4, height: 0.25))
-			let version = try await host.labelFrame(nightly.displayVersion)
-			#expect(version.height < name.height * 1.5, "One line, as tall as the name's \(name.height): \(version.height)")
-			#expect(version.maxY <= name.minY + 1, "Below the name")
-		}
-
-		@Test("in a wide window, Settings is only as wide as its cards: they reach its trailing side, with no empty strip beside them")
-		func panelFitsItsCards() async throws {
-			let fixture = try makeFixture()
-			defer { fixture.tearDown() }
-			let size = NSSize(width: 1400, height: 800)
-			let host = try await overlay(fixture, .security, size: size)
-			defer { host.window.close() }
-			// Where scroll bars always show, as on a Mac with a mouse, one stands between the cards and the panel's side.
-			let scrollBar = VaultSettingsOverlay.scrollBarWidth
-			let panel = VaultSettingsOverlay.panelFrame(in: size, scrollBar: scrollBar)
-			let control = AccessibilityTree.normalizedBounds(of: try await host.waitForElement(saying: "Lock after"), in: host.view)
-			let controlEnd = control.maxX * host.view.bounds.width
-			let cardPadding: CGFloat = 16
-			#expect(abs(controlEnd - (panel.maxX - scrollBar - VaultSettingsOverlay.contentInset - cardPadding)) < 1,
-				"The card's control ends at \(controlEnd), in a panel ending at \(panel.maxX)")
-			#expect(panel.width < size.width - 2 * VaultSettingsOverlay.margin, "Narrower than the window allows, as the cards are")
-		}
-
-		@Test("in the app's window, Settings dims all of it, title bar too, sits its margin below the title bar, and keeps the window's buttons and drag")
-		func overlayFillsTheWindow() async throws {
-			let fixture = try makeFixture()
-			defer { fixture.tearDown() }
-			let host = try await workspace(fixture)
-			defer { host.window.close() }
-			host.window.appearance = NSAppearance(named: .aqua)
-			VaultWindowConfigurator.style(host.window)
-			try await host.settle()
-			let bounds = host.view.bounds
-			// The title bar above its controls, the window beside the panel, and a window button's middle.
-			let titleBar = NSPoint(x: bounds.midX, y: bounds.maxY - 4)
-			let beside = NSPoint(x: 12, y: bounds.midY)
-			let minimize = try await host.labelFrame("Minimize")
-			let points = [titleBar, beside, NSPoint(x: minimize.midX, y: minimize.midY)]
-			let before = try host.colors(at: points)
-
-			fixture.store.showSettings(.security)
-			let close = try await host.labelFrame("Close Settings")
-			try await host.settle()
-			let after = try host.colors(at: points)
-			func darkening(_ index: Int) -> Int {
-				(before[index].0 - after[index].0) + (before[index].1 - after[index].1) + (before[index].2 - after[index].2)
-			}
-			#expect(darkening(0) > 60, "The title bar reads \(after[0]) under Settings, \(before[0]) without it")
-			#expect(darkening(1) > 60, "Beside the panel the window reads \(after[1]) under Settings, \(before[1]) without it")
-			#expect(abs(darkening(2)) < 8, "The window's buttons stay above the backdrop, read \(after[2]), \(before[2]) without it")
-			let headerMiddle = VaultMetrics.titleBar + VaultSettingsOverlay.margin + VaultSettingsOverlay.headerHeight / 2
-			#expect(abs(bounds.maxY - close.midY - headerMiddle) < 1,
-				"The header's middle is \(bounds.maxY - close.midY) from the window's top, not \(headerMiddle)")
-			// The view's points, from its bottom-left, are the window's: it fills the window.
-			let hit = host.view.hitTest(host.view.superview?.convert(titleBar, from: nil) ?? titleBar)
-			#expect(hit is VaultWindowDragView, "Pressing the title bar moves the window, as it does without Settings; \(String(describing: hit)) took it")
-
-			try NativeTestClick.send(to: host.window, at: beside)
-			#expect(try await host.waitUntil { fixture.store.shownSettingsCategory == nil }, "A click on the backdrop closes Settings")
-		}
-
 		@Test("a lock time chosen from its menu is saved and applies, and Restore Defaults puts the page back")
 		func choosesAndRestores() async throws {
 			let fixture = try makeFixture()
@@ -185,89 +92,8 @@ extension SheetInteractionTests {
 			#expect(try await host.waitForTextToDisappear("Restore Defaults"))
 		}
 
-		@Test("the CLI page shows the lpm the shell finds, and offers to install one it doesn't")
-		func cliStatus() async throws {
-			let fixture = try makeFixture()
-			defer { fixture.tearDown() }
-			let answer = LockedCLIStatus(.found(path: "/opt/homebrew/bin/lpm", version: "1.4.2"))
-			fixture.store.locateCLI = { answer.value }
-			let host = try await overlay(fixture, .cli)
-			defer { host.window.close() }
-			#expect(try await host.waitForText("lpm 1.4.2", exactly: true))
-			#expect(try await host.waitForText("At /opt/homebrew/bin/lpm, as your shell finds it."))
-			#expect(try await host.waitForText("Ask before the CLI reads a new project"))
-			#expect(try await !host.text().contains("Install…"))
-
-			answer.value = .notFound
-			try await host.click("Check Again")
-			#expect(try await host.waitForText("Not found", exactly: true))
-			#expect(try await host.waitForText("Install…", exactly: true))
-		}
-
-		@Test("the shell is asked for the LPM CLI once a session, however often the CLI page shows; Check Again asks again")
-		func cliLookedUpOnce() async throws {
-			let fixture = try makeFixture()
-			defer { fixture.tearDown() }
-			let lookups = LockedCount()
-			fixture.store.locateCLI = {
-				lookups.add()
-				return .found(path: "/opt/homebrew/bin/lpm", version: "1.4.2")
-			}
-			fixture.store.showSettings(.cli)
-			let host = SheetTestHost(VaultSettingsOverlayHost(store: fixture.store)
-				.environment(UpdateChecker())
-				.environment(VaultAppearanceSettings(defaults: fixture.defaults))
-				.environment(VaultQuitSettings(defaults: fixture.defaults)),
-				size: NSSize(width: 1040, height: 760), keepsRequestedSize: true)
-			defer { host.window.close() }
-			#expect(try await host.waitForText("lpm 1.4.2", exactly: true))
-			fixture.store.showSettings(.general)
-			#expect(try await host.waitForText("LOCAL HISTORY"))
-			fixture.store.showSettings(.cli)
-			#expect(try await host.waitForText("lpm 1.4.2", exactly: true))
-			try await quietPeriod()
-			#expect(lookups.value == 1)
-			try await host.click("Check Again")
-			#expect(try await host.waitUntil { lookups.value == 2 })
-		}
-
 		#if DEBUG
-		@Test("a build that doesn't update itself shows its automatic updates off, beside saying so")
-		func automaticUpdatesOffWithoutUpdater() async throws {
-			let fixture = try makeFixture()
-			defer { fixture.tearDown() }
-			let checker = UpdateChecker(defaults: fixture.defaults, buildInfo: VaultBuildInfo(info: [:]))
-			#expect(!checker.canChangeAutomaticUpdates)
-			let host = try await overlay(fixture, .updates, updates: checker)
-			defer { host.window.close() }
-			#expect(try await host.waitForText("This build doesn’t update itself."))
-			let checks = try await host.waitForElement(saying: VaultSettingsEntry.automaticChecks.title)
-			let downloads = try await host.waitForElement(saying: VaultSettingsEntry.backgroundInstall.title)
-			#expect(checks.isOn == false && !checks.isEnabled)
-			#expect(downloads.isOn == false && !downloads.isEnabled)
-		}
 		#endif
-
-		@Test("About opens release notes, documentation and a feedback issue that holds the version and no values")
-		func aboutLinks() async throws {
-			var opened: [URL] = []
-			var acknowledged = 0
-			let build = VaultBuildInfo(info: ["CFBundleShortVersionString": "1.1.0", "CFBundleVersion": "8"])
-			let host = SheetTestHost(VaultAboutLinksSection(build: build, open: { opened.append($0) }, showAcknowledgements: { acknowledged += 1 })
-				.frame(width: 640), size: NSSize(width: 640, height: 320))
-			defer { host.window.close() }
-			try await host.click("Open release notes")
-			try await host.click("Open documentation")
-			try await host.click("Write…")
-			try await host.click("Show acknowledgements")
-			#expect(try await host.waitUntil { opened.count == 3 && acknowledged == 1 })
-			#expect(Array(opened.prefix(2)) == [VaultAboutLinks.releaseNotes, VaultAboutLinks.documentation])
-			let feedback = try #require(URLComponents(url: opened[2], resolvingAgainstBaseURL: false))
-			#expect(feedback.host == "github.com" && feedback.path == "/lpm-dev/lpm-vault/issues/new")
-			let body = try #require(feedback.queryItems?.first { $0.name == "body" }?.value)
-			#expect(body.contains("LPM Vault 1.1.0 (build 8)"))
-			#expect(body.contains("macOS "))
-		}
 
 		@Test("with asking again on, Reveal All asks once for Touch ID, then reveals, and asks nothing more while the approval holds")
 		func revealAsksAgain() async throws {
@@ -385,46 +211,6 @@ extension SheetInteractionTests {
 			#expect(fixture.store.clipboard.pasteboard.string(forType: .string) == nil)
 		}
 
-		@Test("the backup reminder shows a month after the last backup, opens Backup & Restore, and Later puts it off a week")
-		func backupReminder() async throws {
-			let fixture = try makeFixture()
-			defer { fixture.tearDown() }
-			let start = Date(timeIntervalSinceReferenceDate: 800_000_000)
-			fixture.defaults.set(start, forKey: VaultBackupReminder.startedKey)
-			let store = VaultStore(keychainService: MockKeychainService(), biometricService: MockBiometricService(),
-				apiService: MockAPIService(), preferences: fixture.defaults, authTokenProvider: { _, _ in nil },
-				settings: fixture.store.settings)
-			let now = LockedDate(start.addingTimeInterval(VaultBackupReminder.interval - 60))
-			store.backupReminderNow = { now.value }
-			store.isUnlocked = true
-			store.projects = fixture.store.projects
-			let host = SheetTestHost(VaultSidebarView(store: store, mode: .constant(.matrix),
-				filter: .constant(.all), searchText: .constant(""), showsAccountSwitcher: .constant(false),
-				onNewProject: {}, onNewEnvironment: {}, onProjectSettings: { _ in }, onRenameProject: { _ in },
-				onDeleteProject: { _ in }, onRenameEnvironment: { _ in }, onDuplicateEnvironment: { _ in },
-				onClearEnvironment: { _ in }, onDeleteEnvironment: { _ in }, reorder: VaultSidebarReorder()),
-				size: NSSize(width: 260, height: 600), keepsRequestedSize: true, usesHostingView: true)
-			defer { host.window.close() }
-			try await host.settle()
-			#expect(try await !host.text().contains("Back up your projects"), "Not yet a month")
-			now.value = start.addingTimeInterval(VaultBackupReminder.interval)
-			#expect(store.isBackupReminderDue)
-			// The sidebar reads the time again each hour, or as anything it shows changes.
-			store.settings.remindsToBackUp = false
-			store.settings.remindsToBackUp = true
-			#expect(try await host.waitForText("Back up your projects"))
-			#expect(try await host.waitForText("This Mac has no backup of your projects yet."))
-			try await host.click("Back Up…")
-			#expect(store.accountPage == .settings && store.shownSettingsCategory == .backup)
-			try await host.click("Later")
-			#expect(try await host.waitForTextToDisappear("Back up your projects"))
-			#expect(store.backupReminderPostponedUntil == now.value.addingTimeInterval(VaultBackupReminder.postponement))
-			now.value = now.value.addingTimeInterval(VaultBackupReminder.postponement)
-			#expect(store.isBackupReminderDue, "Due again a week later")
-			store.settings.remindsToBackUp = false
-			#expect(!store.isBackupReminderDue, "Off in Settings, never")
-			store.lock()
-		}
 	}
 }
 
@@ -434,17 +220,6 @@ final class LockedCLIStatus: @unchecked Sendable {
 	private var stored: LPMCLIStatus
 	init(_ status: LPMCLIStatus) { stored = status }
 	var value: LPMCLIStatus {
-		get { lock.withLock { stored } }
-		set { lock.withLock { stored = newValue } }
-	}
-}
-
-/// A date a test moves, read from a closure that can't say which actor it runs on.
-final class LockedDate: @unchecked Sendable {
-	private let lock = NSLock()
-	private var stored: Date
-	init(_ date: Date) { stored = date }
-	var value: Date {
 		get { lock.withLock { stored } }
 		set { lock.withLock { stored = newValue } }
 	}

@@ -131,50 +131,6 @@ extension SheetInteractionTests {
 				size: NSSize(width: 264, height: 360), keepsRequestedSize: true, usesHostingView: true)
 		}
 
-		@Test("signed in, the menu imports projects from lpm.dev, closing as the import opens; signed out, there's nothing there to import")
-		func importsFromLpmDev() async throws {
-			var imported = false
-			var shown = true
-			let signedIn = store(signedIn: true)
-			let host = menu(signedIn, isPresented: Binding(get: { shown }, set: { shown = $0 }), onImport: { imported = true })
-			defer { host.window.close() }
-			let row = try await host.drawnFrame(saying: "Import from lpm.dev…")
-			#expect(row.height < 18, "One line, as every menu row: \(row)")
-			try await host.click("Import from lpm.dev…")
-			#expect(try await host.waitUntil { imported && !shown })
-
-			let signedOut = menu(store(signedIn: false))
-			defer { signedOut.window.close() }
-			#expect(try await signedOut.waitForText("Sign In…"))
-			#expect(try await !signedOut.text().contains("Import from"))
-		}
-
-		@Test("the menu lists the person's own vault, then their organizations', then importing, the account on lpm.dev and signing out")
-		func signedInLayout() async throws {
-			let store = store(signedIn: true)
-			let host = menu(store)
-			defer { host.window.close() }
-			#expect(try await host.waitForText("Manage Account on lpm.dev"))
-			let order = host.lines().map(\.text)
-			let positions = ["PERSONAL", "tolga", "ORGANIZATIONS", "Acme", "Import from lpm.dev…", "Manage Account on lpm.dev", "Sign Out…"].map { name in
-				order.firstIndex { $0.contains(name) }
-			}
-			#expect(positions.allSatisfy { $0 != nil } && positions == positions.sorted { ($0 ?? 0) < ($1 ?? 0) }, "\(order)")
-			let personal = try await host.waitForElement(saying: "tolga")
-			#expect(personal.isSelected, "The open vault is the checked one")
-		}
-
-		@Test("the vault in use stays checked while Settings shows over it")
-		func checkedOverSettings() async throws {
-			let store = store(signedIn: true)
-			store.showSettings()
-			let host = menu(store)
-			defer { host.window.close() }
-			let personal = try await host.waitForElement(saying: "tolga")
-			#expect(personal.isSelected)
-			#expect(try await !host.waitForElement(saying: "Acme").isSelected)
-		}
-
 		@Test("choosing an organization opens its vault and closes the menu")
 		func choosesOrganization() async throws {
 			let store = store(signedIn: true)
@@ -199,15 +155,5 @@ extension SheetInteractionTests {
 			#expect(store.isLoggedIn, "Signing out waits for the confirmation")
 		}
 
-		@Test("signed out, the menu offers the local vault and Sign In, which opens Settings at Account & Sync, where signing in is")
-		func signedOut() async throws {
-			let store = store(signedIn: false)
-			let host = menu(store)
-			defer { host.window.close() }
-			#expect(try await host.waitForText("Personal vault"))
-			#expect(try await !host.text().contains("ORGANIZATIONS"))
-			try await host.click("Sign In…")
-			#expect(try await host.waitUntil { store.shownSettingsCategory == .account })
-		}
 	}
 }

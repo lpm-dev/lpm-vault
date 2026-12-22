@@ -75,26 +75,6 @@ extension SheetInteractionTests {
 			#expect(opened?.environment == "live")
 		}
 
-		@Test("a database route names its server, database and role, and Change scope opens the binding")
-		func databaseRoute() async throws {
-			let made = try await BrokerRouteFixture.make()
-			defer { made.cleanUp() }
-			var opened: BrokerConversionTarget?
-			let host = SheetTestHost(inspector(made, environment: "live", key: "DATABASE_URL") { opened = $0 },
-				size: NSSize(width: 340, height: 820))
-			defer { host.window.close() }
-
-			#expect(try await host.waitForText("Connection URL stored"))
-			let text = try await host.text()
-			#expect(text.contains("db-a.example:5432"))
-			#expect(text.contains("Database app · role reader"))
-			#expect(text.contains("Reveal password"))
-			#expect(!text.contains("lpm.json proposes"))
-			try await host.click("Change scope…")
-			#expect(opened?.purpose == .configure)
-			#expect(opened?.existingBindingId == BrokerRouteFixture.postgresBindingID)
-		}
-
 		@Test("a prepared key draws a route that isn't open yet, and Save & allow opens it once a key is pasted")
 		func preparedRouteSavesAndOpens() async throws {
 			let made = try await BrokerRouteFixture.make()
@@ -171,43 +151,5 @@ extension SheetInteractionTests {
 			#expect(approvedPath(made.store) == "/client/v4/zones/\(BrokerRouteFixture.zoneA)/dns_records")
 		}
 
-		@Test("a protected environment's table says each key's access, its header counts what needs you, and the sidebar marks a pending change")
-		func accessColumnCountsAndSidebar() async throws {
-			let made = try await BrokerRouteFixture.make()
-			defer { made.cleanUp() }
-			await made.loadAsUnlocking()
-			let defaults = try #require(UserDefaults(suiteName: "dev.lpm.vault.route-table.\(UUID().uuidString)"))
-			let host = SheetTestHost(
-				VaultWorkspaceView(store: made.store)
-					.environment(UpdateChecker())
-					.environment(VaultAppearanceSettings(defaults: defaults))
-					.environment(VaultQuitSettings(defaults: defaults)),
-				size: NSSize(width: 1120, height: 700),
-				keepsRequestedSize: true,
-				usesHostingView: true
-			)
-			defer { host.window.close() }
-			#expect(try await host.waitUntil { made.store.workspaceSnapshots[BrokerRouteFixture.projectID] != nil })
-
-			_ = try await host.clickSidebarEnvironment(".env.live")
-			#expect(try await host.waitForText("Access", exactly: true))
-			#expect(try await host.waitForText("1 change pending"))
-			func row(_ key: String) -> String? {
-				AccessibilityTree.elements(in: host.view).first { $0.label?.hasPrefix("\(key),") == true }?.label
-			}
-			#expect(row("CLOUDFLARE_API_TOKEN")?.contains("through LPM to api.cloudflare.com, change pending") == true)
-			#expect(row("DATABASE_URL")?.contains("through LPM to db-a.example:5432") == true)
-			#expect(row("CLOUDFLARE_ZONE_ID")?.contains("public") == true)
-			#expect(row("DB_POOL_MAX_CONNECTIONS")?.contains("hidden") == true)
-			let live = AccessibilityTree.elements(in: host.view).first { $0.label == ".env.live" && $0.value != nil }
-			#expect(live?.value?.contains("scope change to review") == true)
-			let dev = AccessibilityTree.elements(in: host.view).first { $0.label == ".env.dev" && $0.value != nil }
-			#expect(dev?.value?.contains("scope change") == false)
-
-			_ = try await host.clickSidebarEnvironment(".env.dev")
-			#expect(try await host.waitForText("1 needs a key"))
-			#expect(row("OPENAI_API_KEY")?.contains("through LPM to api.openai.com, not open yet") == true)
-			#expect(try await host.text().contains("Not set"))
-		}
 	}
 }

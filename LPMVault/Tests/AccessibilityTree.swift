@@ -90,11 +90,6 @@ enum AccessibilityTree {
 			object.accessibilityPerformPress?() ?? false
 		}
 
-		/// The names of its own actions, as VoiceOver's Actions rotor lists them.
-		var actionNames: [String] {
-			(object.accessibilityCustomActions?() ?? nil)?.map(\.name) ?? []
-		}
-
 		/// Runs its own action named `name`, as VoiceOver's Actions rotor does.
 		/// Returns false when it has no such action.
 		@discardableResult

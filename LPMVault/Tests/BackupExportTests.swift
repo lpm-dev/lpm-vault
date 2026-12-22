@@ -26,7 +26,7 @@ struct BackupExportTests {
 		}
 	}
 
-	private func fixture() throws -> Fixture {
+	private func fixture(codec: BackupEngine.Codec = TestBackupCodec.fast) throws -> Fixture {
 		let folder = FileManager.default.temporaryDirectory.appending(path: "lpm-backup-export-\(UUID().uuidString)", directoryHint: .isDirectory)
 		try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
 		let defaults = try #require(UserDefaults(suiteName: folder.lastPathComponent))
@@ -43,15 +43,19 @@ struct BackupExportTests {
 			apiService: MockAPIService(),
 			preferences: defaults,
 			projectIconsDirectory: folder.appending(path: "icons", directoryHint: .isDirectory),
-			backupKeys: .inMemory(keys, home: try testLPMHome(in: folder)))
+			backupKeys: .inMemory(keys, home: try testLPMHome(in: folder)),
+			backupCodec: codec)
 		store.projects = [VaultProject(id: "vault-a", name: "api", path: "/tmp/api", environments: environments)]
 		store.isUnlocked = true
 		return Fixture(store: store, keychain: keychain, keys: keys, biometric: biometric, defaults: defaults, folder: folder)
 	}
 
 	/// The payload a saved backup holds.
-	private func opened(_ file: URL) throws -> LPMConfigJSON {
-		let payload = try BackupEngine.open(try Data(contentsOf: file), passphrase: Self.passphrase).get()
+	private func opened(_ file: URL, live: Bool = false) throws -> LPMConfigJSON {
+		let data = try Data(contentsOf: file)
+		let payload = live
+			? try BackupEngine.open(data, passphrase: Self.passphrase).get()
+			: try TestBackupCodec.open(data, passphrase: Self.passphrase).get()
 		return try payload.withUnsafeBytes { try LPMConfigJSON(parsing: Data($0), rejectDuplicateKeys: true) }
 	}
 
@@ -65,7 +69,7 @@ struct BackupExportTests {
 
 	@Test("a backup carries every project, removed ones too, with values, CLI approval, and the app's settings, icons and destinations")
 	func everything() async throws {
-		let fixture = try fixture()
+		let fixture = try fixture(codec: .live)
 		defer { fixture.tearDown() }
 		let store = fixture.store
 		fixture.defaults.set(VaultAppearance.dark.rawValue, forKey: VaultAppearanceSettings.defaultsKey)
@@ -89,7 +93,7 @@ struct BackupExportTests {
 		#expect(result.bytes == (attributes[.size] as? Int))
 		#expect(result.summary == .init(projects: 1, removedProjects: 1, keys: 4, destinations: 1, settings: true, unusableItems: 0))
 
-		let payload = try opened(fixture.destination)
+		let payload = try opened(fixture.destination, live: true)
 		let projects = projects(payload)
 		#expect(projects["vault-a"]?["name"] == .string("api"))
 		#expect(projects["vault-a"]?["folder"] == .string("/tmp/api"))
@@ -132,7 +136,7 @@ struct BackupExportTests {
 
 	@Test("a backup carries this Mac's sync keys as their stores keep them, and none when they're left out")
 	func syncKeys() async throws {
-		let fixture = try fixture()
+		let fixture = try fixture(codec: .live)
 		defer { fixture.tearDown() }
 		try BackupKeysTests.seed(fixture.keys, floorsIn: try testLPMHome(in: fixture.folder))
 		let authorization = try #require(await fixture.store.authorizeBackupExport())
@@ -140,7 +144,7 @@ struct BackupExportTests {
 		let result = try await fixture.store.exportBackup(
 			BackupExporter.Contents(), passphrase: Self.passphrase, to: fixture.destination, authorization: authorization)
 		#expect(result.summary.syncKeys == 5)
-		let keys = try #require(try opened(fixture.destination)["keys"])
+		let keys = try #require(try opened(fixture.destination, live: true)["keys"])
 		let entries = { (list: String) -> [LPMConfigJSON] in
 			guard case .array(let items)? = keys[list] else { return [] }
 			return items
@@ -164,7 +168,7 @@ struct BackupExportTests {
 		let other = fixture.folder.appending(path: "Without keys.lpmbackup")
 		let plain = try await fixture.store.exportBackup(without, passphrase: Self.passphrase, to: other, authorization: authorization)
 		#expect(plain.summary.syncKeys == 0)
-		#expect(try opened(other)["keys"] == nil)
+		#expect(try opened(other, live: true)["keys"] == nil)
 	}
 
 	@Test("without destinations, settings and icons, a backup carries only the projects")
@@ -211,7 +215,7 @@ struct BackupExportTests {
 
 	@Test("a project the CLI couldn't store is named when the engine refuses it")
 	func tooLarge() async throws {
-		let fixture = try fixture()
+		let fixture = try fixture(codec: .live)
 		defer { fixture.tearDown() }
 		fixture.keychain.envStorage["vault-a"]?.environments = ["default": ["BIG": String(repeating: "x", count: 110 * 1024)]]
 		let authorization = try #require(await fixture.store.authorizeBackupExport())

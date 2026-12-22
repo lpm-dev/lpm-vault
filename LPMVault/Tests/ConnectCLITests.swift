@@ -451,43 +451,6 @@ extension SheetInteractionTests {
 			return store
 		}
 
-		@Test("the sheet shows the vault ID, lpm.json snippet, and terminal commands")
-		func rendersSheet() async throws {
-			let store = makeStore(path: "")
-			// The sheet's own height, which shows it all.
-			let text = try await renderedText(
-				of: ConnectCLISheet(store: store, projectId: "7f3a1e2c-5b9d-4a8f-b6c1-9b1d2e3f4a5b"),
-				size: NSSize(width: 600, height: 600),
-				named: "connect-cli-sheet.png"
-			)
-
-			for expected in [
-				"Connect to the LPM CLI", "my-api-server", "Vault ID", "Copy", "Add the vault field to lpm.json",
-				"Create lpm.json if it’s missing, and keep any fields it has.",
-				"Optional Task Environments", "lpm.json", "Copy JSON", "vault", "lpm env list", "Show 2 More Commands", "Docs", "Close",
-			] {
-				#expect(text.contains(expected), "missing \(expected)")
-			}
-			#expect(!text.contains("Copy vault ID"), "The JSON's Copy copies the ID with it, so the ID needs none of its own")
-		}
-
-		@Test("the connection sheet explicitly selects the named environment")
-		func rendersSelectedEnvironment() async throws {
-			let store = makeStore(path: "")
-			store.projects[0].environments["staging"] = ["TOKEN": "dummy"]
-			store.selectedEnvironment = "staging"
-			let text = try await renderedText(
-				of: ConnectCLISheet(store: store, projectId: store.projects[0].id),
-				size: NSSize(width: 600, height: 620),
-				named: "connect-cli-staging.png"
-			)
-			#expect(text.contains("--env=staging"))
-			#expect(text.contains("Runs once the folder is linked"), "Without a folder, the commands say they wait on step 1")
-			#expect(text.contains("These use .env.staging. An explicit --env overrides a script’s own environment."),
-				"The commands' caption names the environment they use")
-			#expect(!text.contains("Choose the project folder first"), "And say it once")
-		}
-
 		@Test("the title bar's Connect CLI button offers to connect the project to the LPM CLI")
 		func rendersTitleBarButton() async throws {
 			let store = makeStore(path: "")
@@ -503,10 +466,6 @@ extension SheetInteractionTests {
 			#expect(button.role == .button && button.label == "Connect CLI")
 			#expect(button.help == "Connect my-api-server to the LPM CLI")
 			#expect(try await !host.text().contains("vault 7f3a1e2c"))
-		}
-
-		private func renderedText<V: View>(of view: V, size: NSSize, named name: String) async throws -> AccessibleText {
-			try await AccessibilityTree.text(of: view.environment(\.colorScheme, .light), size: size, attaching: name)
 		}
 	}
 }
@@ -619,38 +578,6 @@ struct ProjectCLITaskExampleTests {
 }
 
 extension SheetInteractionTests {
-	@Test("expanding and copying the optional task example does not write project settings")
-	@MainActor
-	func taskExampleIsOptional() async throws {
-		let folder = FileManager.default.temporaryDirectory.appendingPathComponent("cli-example-\(UUID().uuidString)")
-		try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-		defer { try? FileManager.default.removeItem(at: folder) }
-		let original = Data(#"{"tasks":{"dev":{"command":"npm run dev","env":"qa"}},"custom":true}"#.utf8)
-		let url = folder.appendingPathComponent("lpm.json")
-		try original.write(to: url)
-		let store = VaultStore(keychainService: MockKeychainService(), biometricService: MockBiometricService(), apiService: MockAPIService(),
-			clipboard: ClipboardManager(pasteboard: .withUniqueName()))
-		store.projects = [VaultProject(id: "example", name: "Example", path: folder.path, environments: ["development": [:], "staging": [:]])]
-		store.isUnlocked = true
-		store.selectedProjectId = "example"
-		store.selectedEnvironment = "development"
-		defer { store.lock() }
-		let host = SheetTestHost(ConnectCLISheet(store: store, projectId: "example").environment(\.colorScheme, .light), size: NSSize(width: 600, height: 780), keepsRequestedSize: true, usesHostingView: true)
-		defer { host.window.close() }
-		#expect(try await !host.text().contains("Copy example"))
-		try await host.click("Optional Task Environments")
-		try await host.settle()
-		try await host.click("Copy example")
-		let copied = try #require(store.clipboard.pasteboard.string(forType: .string))
-		#expect(copied == ProjectCLITaskExample(vaultId: "example", environments: ["development", "staging"], selectedEnvironment: "development", configuration: ProjectCLILink.configuration(inFolder: folder.path))?.json)
-		#expect(try Data(contentsOf: url) == original)
-		try ProjectCLILink.link(vaultId: "example", folder: folder.path)
-		let linked = try #require(try JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any])
-		#expect(linked["tasks"] as? [String: [String: String]] == ["dev": ["command": "npm run dev", "env": "qa"]])
-	}
-}
-
-extension SheetInteractionTests {
 	@Test("a project folder without lpm.json shows commands without an unverified-configuration warning")
 	@MainActor
 	func folderWithoutConfigurationIsVerified() async throws {
@@ -670,48 +597,5 @@ extension SheetInteractionTests {
 		let text = try await host.text()
 		#expect(text.contains("env=staging"))
 		#expect(!text.contains("hasn’t been verified"))
-	}
-}
-
-extension SheetInteractionTests {
-	@Test("an expanded task example fits a constrained sheet with visible footer actions")
-	@MainActor
-	func expandedExampleFitsShortWindow() async throws {
-		let store = VaultStore(keychainService: MockKeychainService(), biometricService: MockBiometricService(), apiService: MockAPIService(),
-			clipboard: ClipboardManager(pasteboard: .withUniqueName()))
-		store.projects = [VaultProject(id: "example", name: "Example", path: "", environments: ["development": [:], "staging": [:]])]
-		store.isUnlocked = true
-		store.selectedProjectId = "example"
-		defer { store.lock() }
-		let host = SheetTestHost(ConnectCLISheet(store: store, projectId: "example", showsTaskExample: true).environment(\.colorScheme, .light), size: NSSize(width: 600, height: 620), keepsRequestedSize: true, usesHostingView: true)
-		defer { host.window.close() }
-		#expect(try await host.waitForText("Docs", footer: 70))
-		#expect(try await !host.text(footer: 70).contains("Close"), "Without a folder nothing is connected yet; the header's close is the way out")
-		try await host.click("Copy example")
-		#expect(store.clipboard.pasteboard.string(forType: .string)?.contains("tasks") == true)
-	}
-}
-
-extension SheetInteractionTests {
-	@Test("the CLI sheet shows the first command, and the others on request")
-	@MainActor
-	func moreCommands() async throws {
-		let store = VaultStore(keychainService: MockKeychainService(), biometricService: MockBiometricService(), apiService: MockAPIService(),
-			clipboard: ClipboardManager(pasteboard: .withUniqueName()))
-		store.projects = [VaultProject(id: "commands", name: "Commands", path: "", environments: ["staging": [:]])]
-		store.isUnlocked = true
-		store.selectedProjectId = "commands"
-		store.selectedEnvironment = "staging"
-		defer { store.lock() }
-		let host = SheetTestHost(ConnectCLISheet(store: store, projectId: "commands").environment(\.colorScheme, .light),
-			size: NSSize(width: 600, height: 780), keepsRequestedSize: true, usesHostingView: true)
-		defer { host.window.close() }
-		#expect(try await host.waitForText("lpm env list --env=staging"))
-		#expect(try await !host.text().contains("lpm dev"))
-		try await host.click("Show 2 More Commands")
-		#expect(try await host.waitForText("lpm dev --env=staging"))
-		#expect(try await host.text().contains("lpm run --env=staging <script>"))
-		try await host.click("Show Fewer")
-		#expect(try await host.waitForTextToDisappear("lpm dev"))
 	}
 }

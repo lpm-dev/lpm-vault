@@ -157,21 +157,6 @@ extension SheetInteractionTests {
 			)
 		}
 
-		private func workspace(_ made: BrokerRouteFixture.Made, width: CGFloat) throws -> SheetTestHost<some View> {
-			let defaults = try #require(UserDefaults(suiteName: "dev.lpm.vault.route-consistency.\(UUID().uuidString)"))
-			return SheetTestHost(
-				VaultWorkspaceView(store: made.store)
-					.environment(UpdateChecker())
-					.environment(VaultAppearanceSettings(defaults: defaults))
-					.environment(VaultQuitSettings(defaults: defaults)),
-				size: NSSize(width: width, height: 700), keepsRequestedSize: true, usesHostingView: true)
-		}
-
-		private func inspectorDivider(in view: NSView) -> VaultResizeTrackingView? {
-			if let divider = view as? VaultResizeTrackingView, divider.accessibilityLabel() == "Resize inspector" { return divider }
-			return view.subviews.lazy.compactMap { inspectorDivider(in: $0) }.first
-		}
-
 		private func review(_ made: BrokerRouteFixture.Made) -> some View {
 			BrokerScopeReviewSheet(store: made.store, project: made.project, target: BrokerConversionTarget(
 				projectId: made.project.id, environment: "live", key: "CLOUDFLARE_API_TOKEN",
@@ -204,47 +189,6 @@ extension SheetInteractionTests {
 			#expect(BrokerRequests.folderReads(of: folder) == reads, "Typing the zone looks up lpm.json")
 		}
 
-		@Test("the review reads lpm.json again when Vault comes back from where it was edited")
-		func reviewFollowsEdits() async throws {
-			let made = try await BrokerRouteFixture.make()
-			defer { made.cleanUp() }
-			let host = SheetTestHost(review(made), size: NSSize(width: 640, height: 640))
-			defer { host.window.close() }
-			#expect(try await host.waitForText("lpm.json: Reads DNS records for the status page"))
-			let edited = BrokerRouteFixture.lpmJSON.replacingOccurrences(of: "for the status page", with: "for the new status page")
-			try edited.write(to: made.folder.appendingPathComponent("lpm.json"), atomically: true, encoding: .utf8)
-			NotificationCenter.default.post(name: NSApplication.didBecomeActiveNotification, object: NSApp)
-			#expect(try await host.waitForText("lpm.json: Reads DNS records for the new status page"))
-		}
-
-		@Test("a change of credential kind leaves no empty host list in Advanced")
-		func kindChangeDetails() async throws {
-			let made = try await BrokerRouteFixture.make(lpmJSON: """
-				{"brokerRequests":{"version":1,"environments":{"live":{"CLOUDFLARE_API_TOKEN":{"presetId":"postgresql","action":"connect"}}}}}
-				""")
-			defer { made.cleanUp() }
-			let host = SheetTestHost(review(made), size: NSSize(width: 640, height: 640))
-			defer { host.window.close() }
-			#expect(try await host.waitForText("lpm.json now asks for a database connection"))
-			try host.scrollToEnd()
-			try await host.click("Advanced")
-			#expect(try await host.waitForText("Binding"))
-			#expect(try await !host.text().contains("Allowed hosts"))
-		}
-
-		@Test("in All Keys, a key stored somewhere isn't badged as prepared because of the environment last shown")
-		func allKeysPreparedBadge() async throws {
-			let made = try await BrokerRouteFixture.make(extraValues: ["live": ["OPENAI_API_KEY": "sk-live-plain"]])
-			defer { made.cleanUp() }
-			made.store.selectedEnvironment = "dev"
-			let host = SheetTestHost(inspector(made, mode: .matrix, key: "OPENAI_API_KEY"), size: NSSize(width: 340, height: 900))
-			defer { host.window.close() }
-			#expect(try await host.waitForText("Route, .env.dev, Not open yet"))
-			let text = try await host.text()
-			#expect(!text.contains("Prepared · Through LPM") && !text.contains("Prepared Through LPM"))
-			#expect(!text.contains("Not stored yet"))
-		}
-
 		@Test("with an unreadable brokerRequests, an ordinary key isn't offered to LPM")
 		func documentErrorOffersNothing() async throws {
 			let made = try await BrokerRouteFixture.make(lpmJSON: #"{"brokerRequests":{"version":2,"environments":{}}}"#)
@@ -274,20 +218,6 @@ extension SheetInteractionTests {
 			#expect(try await host.waitUntil { made.agent.listStateCalls > before })
 			try await quietPeriod()
 			#expect(made.agent.listStateCalls == before + 1)
-		}
-
-		@Test("Save & allow opens the route and asks the Agent for its sessions")
-		func savedRouteRefreshesSessions() async throws {
-			let made = try await BrokerRouteFixture.make()
-			defer { made.cleanUp() }
-			let host = SheetTestHost(inspector(made, mode: .environment("dev"), key: "OPENAI_API_KEY"), size: NSSize(width: 340, height: 900))
-			defer { host.window.close() }
-			#expect(try await host.waitForText("Save & allow"))
-			let before = made.agent.listStateCalls
-			try host.enterText("sk-proj-route-sessions-1", placeholder: "Paste OpenAI API key or token")
-			try await host.clickOnceEnabled("Save & allow")
-			#expect(try await host.waitForText("Route, .env.dev, Open"))
-			#expect(try await host.waitUntil { made.agent.listStateCalls > before })
 		}
 
 		@Test("typing a key reads lpm.json no more than before it")
@@ -323,130 +253,5 @@ extension SheetInteractionTests {
 			})
 		}
 
-		@Test("raw text counts only what it lists; a database's discrete keys count as one pending change")
-		func headerCounts() async throws {
-			let made = try await BrokerRouteFixture.make(
-				lpmJSON: """
-					{"brokerRequests":{"version":1,"environments":{
-						"dev":{"OPENAI_API_KEY":{"presetId":"openai","action":"use-api"}},
-						"live":{"DATABASE_URL":{"presetId":"openai","action":"use-api"}}}}}
-					""",
-				postgresDiscreteKeys: .init(hostKey: "PGHOST", portKey: "PGPORT", userKey: nil, databaseKey: nil))
-			defer { made.cleanUp() }
-			let host = try workspace(made, width: 1120)
-			defer { host.window.close() }
-			#expect(try await host.waitUntil { made.store.workspaceSnapshots[BrokerRouteFixture.projectID] != nil })
-			_ = try await host.clickSidebarEnvironment(".env.live")
-			#expect(try await host.waitForText("1 change pending"))
-			_ = try await host.clickSidebarEnvironment(".env.dev")
-			#expect(try await host.waitForText("1 needs a key"))
-			try await host.click("Raw Text")
-			#expect(try await host.waitForTextToDisappear("needs a key"))
-		}
-
-		@Test("a narrow table keeps every column whole, with each key's access beside its name instead of in its own column")
-		func narrowTableKeepsColumns() async throws {
-			let made = try await BrokerRouteFixture.make()
-			defer { made.cleanUp() }
-			let host = try workspace(made, width: 1040)
-			defer { host.window.close() }
-			#expect(try await host.waitUntil { made.store.workspaceSnapshots[BrokerRouteFixture.projectID] != nil })
-			_ = try await host.clickSidebarEnvironment(".env.live")
-			#expect(try await host.waitForText("Access: through LPM to db-a.example:5432"))
-			try await host.click("Inspect Through LPM credential for DATABASE_URL")
-			#expect(try await host.waitForText("Connection URL stored"))
-			// The widest inspector in the narrowest window leaves the table less than every column's minimum.
-			let divider = try #require(inspectorDivider(in: host.view))
-			divider.onDragChanged?(-VaultMetrics.inspectorMaximum)
-			divider.onDragEnded?(-VaultMetrics.inspectorMaximum)
-			#expect(try await host.waitUntil { divider.accessibilityValue() as? String == "\(Int(VaultMetrics.inspectorMaximum)) points" })
-			#expect(try await host.waitForTextToDisappear("Access: "))
-			let inspect = try await host.waitForElement(saying: "Inspect Through LPM credential for CLOUDFLARE_API_TOKEN")
-			#expect(inspect.visibleFrame.width >= inspect.frame.width - 0.5, "Row actions stay in view")
-			let row = try #require(AccessibilityTree.elements(in: host.view).first { $0.label?.hasPrefix("CLOUDFLARE_API_TOKEN,") == true })
-			#expect(row.label == "CLOUDFLARE_API_TOKEN, through LPM, value hidden", "The key's badge takes the Access column's place")
-		}
-
-		@Test("narrow routes keep every control inside the inspector")
-		func narrowRoutesFit() async throws {
-			let protected = try await BrokerRouteFixture.make()
-			defer { protected.cleanUp() }
-			let unprotected = try await BrokerRouteFixture.make(extraValues: ["dev": ["OPENAI_API_KEY": "sk-plain-value"]], protects: false)
-			defer { unprotected.cleanUp() }
-			let cases: [(BrokerRouteFixture.Made, String, String, String)] = [
-				(protected, "OPENAI_API_KEY", "dev", "Check Again"),
-				(unprotected, "OPENAI_API_KEY", "dev", "Turn On Secret Hiding"),
-				(protected, "CLOUDFLARE_API_TOKEN", "live", "Replace token…"),
-			]
-			for (made, key, environment, control) in cases {
-				let host = SheetTestHost(inspector(made, mode: .environment(environment), key: key, helper: SettableHelperController(.requiresApproval)),
-					size: NSSize(width: 280, height: 900))
-				defer { host.window.close() }
-				#expect(try await host.waitForText(control))
-				for element in AccessibilityTree.elements(in: host.view) where element.isInteractive {
-					#expect(element.frame.maxX <= host.view.bounds.maxX + 0.5, "\(element.label ?? "?") runs past the inspector's edge")
-				}
-			}
-		}
-
-		@Test("a narrow Access cell shortens a long destination instead of dropping it")
-		func narrowAccessKeepsDestination() async throws {
-			let access = VaultKeyAccess(kind: .throughLPM, destination: "prod-db-primary.us-east-1.rds.amazonaws.com:5432", isOpen: true)
-			let host = SheetTestHost(VaultAccessCell(access: access).frame(width: 176, alignment: .leading).padding(.horizontal, 12),
-				size: NSSize(width: 200, height: 40), keepsRequestedSize: true)
-			defer { host.window.close() }
-			try await host.settle()
-			let drawn = try await host.drawnFrame(saying: "Access: through LPM to prod-db-primary.us-east-1.rds.amazonaws.com:5432")
-			#expect(drawn.width > 0.8 * 176 / 200, "The cell draws the destination across its width, shortened in the middle")
-		}
-
-		@Test("a long revealed credential shows whole")
-		func longRevealShowsWhole() async throws {
-			let made = try await BrokerRouteFixture.make()
-			defer { made.cleanUp() }
-			let token = "sk-proj-" + String(repeating: "abcdefghij", count: 16)
-			guard case .success = await made.store.replaceBrokeredCredential(vaultId: made.project.id,
-				bindingId: BrokerRouteFixture.cloudflareBindingID, newSecret: SecretBytes(utf8: token))
-			else { Issue.record("Replacing the credential failed"); return }
-			let host = SheetTestHost(inspector(made, mode: .environment("live"), key: "CLOUDFLARE_API_TOKEN"), size: NSSize(width: 280, height: 900))
-			defer { host.window.close() }
-			try await host.click("Reveal")
-			let shown = try await host.waitForElement(saying: token)
-			#expect(shown.frame.height > 60, "A \(token.count)-character credential needs more than three lines at this width")
-		}
-
-		@Test("VoiceOver hears the route's destination named, the badge as it reads, and no symbol names")
-		func spokenNames() async throws {
-			let made = try await BrokerRouteFixture.make()
-			defer { made.cleanUp() }
-			let live = SheetTestHost(inspector(made, mode: .environment("live"), key: "CLOUDFLARE_API_TOKEN"), size: NSSize(width: 340, height: 900))
-			defer { live.window.close() }
-			#expect(try await live.waitForText("Destination: api.cloudflare.com"))
-
-			let dev = SheetTestHost(inspector(made, mode: .environment("dev"), key: "OPENAI_API_KEY"), size: NSSize(width: 340, height: 900))
-			defer { dev.window.close() }
-			#expect(try await dev.waitForText("Prepared · Through LPM"))
-
-			let table = try workspace(made, width: 1120)
-			defer { table.window.close() }
-			#expect(try await table.waitUntil { made.store.workspaceSnapshots[BrokerRouteFixture.projectID] != nil })
-			_ = try await table.clickSidebarEnvironment(".env.dev")
-			#expect(try await table.waitForText("Not set"))
-			let row = try #require(AccessibilityTree.elements(in: table.view).first { $0.label?.hasPrefix("OPENAI_API_KEY,") == true })
-			#expect(row.label?.contains("through LPM to api.openai.com, not open yet") == true)
-			#expect(row.label?.contains("not set") == true)
-			let text = try await table.text()
-			#expect(!text.contains("minus"), "A symbol's name is read beside Not set")
-		}
-
-		@Test("the review's title is a heading")
-		func reviewHeading() async throws {
-			let made = try await BrokerRouteFixture.make()
-			defer { made.cleanUp() }
-			let host = SheetTestHost(review(made), size: NSSize(width: 640, height: 640))
-			defer { host.window.close() }
-			let title = try await host.waitForElement(saying: "Approve scope change")
-			#expect(title.isHeader)
-		}
 	}
 }

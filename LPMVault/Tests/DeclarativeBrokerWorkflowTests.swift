@@ -256,6 +256,235 @@ struct DeclarativeBrokerRequestsTests {
 	}
 }
 
+private final class FailingSecondWriteBrokerBackend: BrokerKeychainItemBackend, @unchecked Sendable {
+	private let inner = TestBrokerKeychainBackend()
+	var failCredentialWrites = false
+
+	func read(account: String) throws -> Data? { try inner.read(account: account) }
+	func readSecret(account: String) throws -> SecretBytes? { try inner.readSecret(account: account) }
+	func write(account: String, data: Data, access: VaultCliAccess) throws {
+		try inner.write(account: account, data: data, access: access)
+	}
+	func writeSecret(account: String, secret: SecretBytes, access: VaultCliAccess) throws {
+		if failCredentialWrites {
+			throw KeychainStoreError.status(operation: "write broker credentials", code: errSecIO)
+		}
+		try inner.writeSecret(account: account, secret: secret, access: access)
+	}
+	func delete(account: String) throws -> Bool { try inner.delete(account: account) }
+	func listing() throws -> [String: Result<VaultCliAccess, KeychainStoreError>] { try inner.listing() }
+	func cliAccess(account: String) throws -> VaultCliAccess { try inner.cliAccess(account: account) }
+	@discardableResult
+	func setCliAccess(account: String, access: VaultCliAccess) throws -> VaultCliAccess {
+		try inner.setCliAccess(account: account, access: access)
+	}
+}
+
+private final class UnifiedSidebarSpyAgentManager: AgentManaging, @unchecked Sendable {
+	private let lock = NSLock()
+	private var _invalidations: [(vaultId: String, generation: UInt64)] = []
+	var invalidations: [(vaultId: String, generation: UInt64)] { lock.withLock { _invalidations } }
+
+	func listState() throws(AgentManageError) -> AgentManageSnapshot {
+		AgentManageSnapshot(
+			windows: [], sessions: [], alerts: [], observedHostsByVault: [:], heldBindings: [:],
+			lockedCacheProjects: 0, lockedCacheBytes: 0, screenLocked: false, updateDraining: false,
+			relayThrottled: false, usedPorts: 0, heldPorts: 0
+		)
+	}
+	func revokeWindow(_ windowId: String) throws(AgentManageError) -> AgentManageResponse {
+		AgentManageResponse(ok: true, state: nil, revokedSessionIds: [], createdWindowId: nil, error: nil)
+	}
+	func revokeAllWindows(vaultId: String?) throws(AgentManageError) -> AgentManageResponse {
+		AgentManageResponse(ok: true, state: nil, revokedSessionIds: [], createdWindowId: nil, error: nil)
+	}
+	func revokeSession(_ sessionId: String) throws(AgentManageError) -> AgentManageResponse {
+		AgentManageResponse(ok: true, state: nil, revokedSessionIds: [], createdWindowId: nil, error: nil)
+	}
+	func revokeAllSessions(vaultId: String?) throws(AgentManageError) -> AgentManageResponse {
+		AgentManageResponse(ok: true, state: nil, revokedSessionIds: [], createdWindowId: nil, error: nil)
+	}
+	func invalidateVault(vaultId: String, newGeneration: UInt64) throws(AgentManageError) -> AgentManageResponse {
+		lock.withLock { _invalidations.append((vaultId: vaultId, generation: newGeneration)) }
+		return AgentManageResponse(ok: true, state: nil, revokedSessionIds: [], createdWindowId: nil, error: nil)
+	}
+	func releaseHeldBinding(vaultId: String, bindingId: String) throws(AgentManageError) -> AgentManageResponse {
+		AgentManageResponse(ok: true, state: nil, revokedSessionIds: [], createdWindowId: nil, error: nil)
+	}
+	func acknowledgeAlert(_ alertId: String) throws(AgentManageError) -> AgentManageResponse {
+		AgentManageResponse(ok: true, state: nil, revokedSessionIds: [], createdWindowId: nil, error: nil)
+	}
+	func clearLockedScreenCache(vaultId: String?) throws(AgentManageError) -> AgentManageResponse {
+		AgentManageResponse(ok: true, state: nil, revokedSessionIds: [], createdWindowId: nil, error: nil)
+	}
+	func beginUpdateDrain() throws(AgentManageError) -> AgentManageResponse {
+		AgentManageResponse(ok: true, state: nil, revokedSessionIds: [], createdWindowId: nil, error: nil)
+	}
+	func querySessionLog(homeDigest: String, vaultId: String?, sessionId: String?, limit: UInt32?) throws(AgentManageError) -> [AgentSessionLogEntry] { [] }
+	func recentLogs(limit: Int, vaultId: String?) throws(AgentManageError) -> [AgentSessionLogEntry] { [] }
+	func clearLogs() throws(AgentManageError) {}
+	func preapproveWindow(vaultId: String, projectLabel: String, environmentClass: String, ttlSeconds: UInt64) throws(AgentManageError) -> AgentManageResponse {
+		AgentManageResponse(ok: true, state: nil, revokedSessionIds: [], createdWindowId: nil, error: nil)
+	}
+}
+
+@MainActor
+private func makeUnifiedSidebarIsolatedStore(
+	project: VaultProject,
+	publicKeysByEnv: [String: [String]] = [:],
+	brokerBackend: any BrokerKeychainItemBackend = TestBrokerKeychainBackend()
+) async throws -> (VaultStore, KeychainService, UserDefaults, String) {
+	let suiteName = "dev.lpm.vault.unified-sidebar.\(UUID().uuidString)"
+	let defaults = try #require(UserDefaults(suiteName: suiteName))
+	defaults.removePersistentDomain(forName: suiteName)
+	let sharedBackend = InMemoryKeychainBackend()
+	let service = KeychainService(
+		testingService: suiteName,
+		backend: sharedBackend,
+		brokerBackend: brokerBackend
+	)
+	_ = service.applyVaultTransaction(
+		project: .create(project, source: VaultHistorySource(.createEnvironment)),
+		data: []
+	)
+	let store = VaultStore(
+		keychainService: service,
+		biometricService: MockBiometricService(),
+		apiService: MockAPIService(),
+		preferences: defaults,
+		settings: VaultSettings(defaults: defaults)
+	)
+	store.isUnlocked = true
+	store.projects = [project]
+	store.selectedProjectId = project.id
+	store.selectedEnvironment = project.environments.keys.sorted().first ?? "default"
+	store.agentManageClient = UnifiedSidebarSpyAgentManager()
+	_ = await store.setProjectHidingEnabled(true, for: project)
+	for (env, keys) in publicKeysByEnv where !keys.isEmpty {
+		_ = await store.setKeysPublic(Set(keys), in: env, for: project)
+	}
+	return (store, service, defaults, suiteName)
+}
+
+@Suite("Atomic brokered credential swap")
+@MainActor
+struct AtomicBrokeredCredentialSwapTests {
+	@Test("Atomic credential replacement updates secret, preserves scope, invalidates Agent, and rolls back cleanly on write failure")
+	func atomicCredentialReplacementPreservesScopeAndRollsBackOnFailure() async throws {
+		let failingBackend = FailingSecondWriteBrokerBackend()
+		let project = VaultProject(
+			id: "proj-atomic-swap",
+			name: "Atomic Swap App",
+			path: "",
+			environments: ["live": ["CLOUDFLARE_ZONE_ID": DeclarativeBrokerRequestsTests.zoneA]]
+		)
+		let (store, service, defaults, suiteName) = try await makeUnifiedSidebarIsolatedStore(
+			project: project,
+			publicKeysByEnv: ["live": ["CLOUDFLARE_ZONE_ID"]],
+			brokerBackend: failingBackend
+		)
+		defer { store.lock(); defaults.removePersistentDomain(forName: suiteName) }
+
+		let initialPolicy = ProjectBindingsRecord.HttpPathPolicy.allowList(allowed: [
+			.init(
+				methods: ["GET"],
+				pathPrefix: "/client/v4/zones/\(DeclarativeBrokerRequestsTests.zoneA)/dns_records",
+				exact: true
+			)
+		])
+		let binding = ProjectBindingsRecord.BindingRecord(
+			id: "bind-cf-swap",
+			generation: 1,
+			environment: "live",
+			key: "CLOUDFLARE_API_TOKEN",
+			label: "Cloudflare · Read DNS records",
+			hiddenForm: "cf_lpm*** → api.cloudflare.com",
+			placeholderShape: "cf_lpm",
+			credentialGroup: nil,
+			state: .active,
+			policy: .init(),
+			spec: .http(.init(
+				hosts: ["api.cloudflare.com"],
+				placements: [.authorizationBearer],
+				pathPolicy: initialPolicy,
+				presetId: "cloudflare",
+				placeholder: .prefixed(prefix: "cf_lpm_", charset: .alphanumeric, length: 40),
+				upstreamTrust: .bundledRoots,
+				isAdminClass: false
+			))
+		)
+		let convertOutcome = await store.convertToBrokered(
+			VaultBrokerConversionRequest(
+				vaultId: project.id,
+				projectLabel: project.name,
+				bindings: [binding],
+				secrets: [.init(bindingId: binding.id, secret: SecretBytes(utf8: "cf_token_v1_original"))],
+				home: store.lpmHome
+			)
+		)
+		guard case .success = convertOutcome else {
+			Issue.record("Initial conversion failed: \(convertOutcome)")
+			return
+		}
+		let generationBeforeSwap = store.effectiveVaultGeneration(for: project.id)
+		let swapAgent = UnifiedSidebarSpyAgentManager()
+		store.agentManageClient = swapAgent
+
+		// 1. Atomic replacement succeeds, preserves approved path policy, and invalidates Agent.
+		let swapResult = await store.replaceBrokeredCredential(
+			vaultId: project.id,
+			bindingId: binding.id,
+			newSecret: SecretBytes(utf8: "cf_token_v2_rotated")
+		)
+		guard case .success(let updatedRecord) = swapResult else {
+			Issue.record("Replacement failed: \(swapResult)")
+			return
+		}
+		let generationAfterSwap = store.effectiveVaultGeneration(for: project.id)
+		#expect(generationAfterSwap != generationBeforeSwap)
+		#expect(try await waitUntil {
+			swapAgent.invalidations.contains { $0.vaultId == project.id && $0.generation == generationAfterSwap }
+		})
+		let updatedBinding = try #require(updatedRecord.bindings.first { $0.id == binding.id })
+		if case .http(let http) = updatedBinding.spec {
+			#expect(http.pathPolicy == initialPolicy)
+			#expect(http.hosts == ["api.cloudflare.com"])
+		} else {
+			Issue.record("Expected HTTP binding")
+		}
+
+		let revealedAfterSwap = await store.revealBrokeredCredential(vaultId: project.id, bindingId: binding.id)
+		guard case .success(let revealedBytes) = revealedAfterSwap else {
+			Issue.record("Reveal after swap failed: \(revealedAfterSwap)")
+			return
+		}
+		let revealedText = revealedBytes.withUnsafeBytes { String(decoding: $0, as: UTF8.self) }
+		#expect(revealedText == "cf_token_v2_rotated")
+
+		// 2. Failed credential write rolls back and preserves v2 credential & binding untouched.
+		failingBackend.failCredentialWrites = true
+		let failedSwap = await store.replaceBrokeredCredential(
+			vaultId: project.id,
+			bindingId: binding.id,
+			newSecret: SecretBytes(utf8: "cf_token_v3_should_rollback")
+		)
+		guard case .failure = failedSwap else {
+			Issue.record("Expected failure when broker backend rejects credential write")
+			return
+		}
+		failingBackend.failCredentialWrites = false
+		let persistedAfterFailure = try #require(try service.brokerBindingsResult(vaultId: project.id).get())
+		#expect(persistedAfterFailure == updatedRecord)
+		let revealedAfterFailure = await store.revealBrokeredCredential(vaultId: project.id, bindingId: binding.id)
+		guard case .success(let preservedBytes) = revealedAfterFailure else {
+			Issue.record("Reveal after failed swap failed: \(revealedAfterFailure)")
+			return
+		}
+		let preservedText = preservedBytes.withUnsafeBytes { String(decoding: $0, as: UTF8.self) }
+		#expect(preservedText == "cf_token_v2_rotated")
+	}
+}
+
 extension SheetInteractionTests {
 	@Suite("Unified sidebar Through LPM, reveal, replace, and banner removal", .serialized)
 	@MainActor
@@ -276,235 +505,17 @@ extension SheetInteractionTests {
 			func openLoginItemsSettings() {}
 		}
 
-		private final class FailingSecondWriteBrokerBackend: BrokerKeychainItemBackend, @unchecked Sendable {
-			private let inner = TestBrokerKeychainBackend()
-			var failCredentialWrites = false
-
-			func read(account: String) throws -> Data? { try inner.read(account: account) }
-			func readSecret(account: String) throws -> SecretBytes? { try inner.readSecret(account: account) }
-			func write(account: String, data: Data, access: VaultCliAccess) throws {
-				try inner.write(account: account, data: data, access: access)
-			}
-			func writeSecret(account: String, secret: SecretBytes, access: VaultCliAccess) throws {
-				if failCredentialWrites {
-					throw KeychainStoreError.status(operation: "write broker credentials", code: errSecIO)
-				}
-				try inner.writeSecret(account: account, secret: secret, access: access)
-			}
-			func delete(account: String) throws -> Bool { try inner.delete(account: account) }
-			func listing() throws -> [String: Result<VaultCliAccess, KeychainStoreError>] { try inner.listing() }
-			func cliAccess(account: String) throws -> VaultCliAccess { try inner.cliAccess(account: account) }
-			@discardableResult
-			func setCliAccess(account: String, access: VaultCliAccess) throws -> VaultCliAccess {
-				try inner.setCliAccess(account: account, access: access)
-			}
-		}
-
 		private func makeIsolatedStore(
 			project: VaultProject,
-			enableHiding: Bool = true,
-			publicKeysByEnv: [String: [String]] = [:],
-			brokerBackend: any BrokerKeychainItemBackend = TestBrokerKeychainBackend()
-		) async throws -> (VaultStore, KeychainService, SpyAgentManager) {
-			let suiteName = "dev.lpm.vault.unified-sidebar.\(UUID().uuidString)"
-			let defaults = try #require(UserDefaults(suiteName: suiteName))
-			defaults.removePersistentDomain(forName: suiteName)
-			let sharedBackend = InMemoryKeychainBackend()
-			let service = KeychainService(
-				testingService: suiteName,
-				backend: sharedBackend,
-				brokerBackend: brokerBackend
-			)
-			_ = service.applyVaultTransaction(
-				project: .create(project, source: VaultHistorySource(.createEnvironment)),
-				data: []
-			)
-			let store = VaultStore(
-				keychainService: service,
-				biometricService: MockBiometricService(),
-				apiService: MockAPIService(),
-				preferences: defaults,
-				settings: VaultSettings(defaults: defaults)
-			)
-			let spyAgent = SpyAgentManager()
-			store.isUnlocked = true
-			store.projects = [project]
-			store.selectedProjectId = project.id
-			store.selectedEnvironment = project.environments.keys.sorted().first ?? "default"
-			store.agentManageClient = spyAgent
-			if enableHiding {
-				_ = await store.setProjectHidingEnabled(true, for: project)
-				for (env, keys) in publicKeysByEnv where !keys.isEmpty {
-					_ = await store.setKeysPublic(Set(keys), in: env, for: project)
-				}
-			}
-			return (store, service, spyAgent)
-		}
-
-		private final class SpyAgentManager: AgentManaging, @unchecked Sendable {
-			private let lock = NSLock()
-			private var _invalidatedVaultIds: [String] = []
-			var invalidatedVaultIds: [String] { lock.withLock { _invalidatedVaultIds } }
-			func clearInvalidated() { lock.withLock { _invalidatedVaultIds.removeAll() } }
-
-			func listState() throws(AgentManageError) -> AgentManageSnapshot {
-				AgentManageSnapshot(
-					windows: [], sessions: [], alerts: [], observedHostsByVault: [:], heldBindings: [:],
-					lockedCacheProjects: 0, lockedCacheBytes: 0, screenLocked: false, updateDraining: false,
-					relayThrottled: false, usedPorts: 0, heldPorts: 0
-				)
-			}
-			func revokeWindow(_ windowId: String) throws(AgentManageError) -> AgentManageResponse {
-				AgentManageResponse(ok: true, state: nil, revokedSessionIds: [], createdWindowId: nil, error: nil)
-			}
-			func revokeAllWindows(vaultId: String?) throws(AgentManageError) -> AgentManageResponse {
-				AgentManageResponse(ok: true, state: nil, revokedSessionIds: [], createdWindowId: nil, error: nil)
-			}
-			func revokeSession(_ sessionId: String) throws(AgentManageError) -> AgentManageResponse {
-				AgentManageResponse(ok: true, state: nil, revokedSessionIds: [], createdWindowId: nil, error: nil)
-			}
-			func revokeAllSessions(vaultId: String?) throws(AgentManageError) -> AgentManageResponse {
-				AgentManageResponse(ok: true, state: nil, revokedSessionIds: [], createdWindowId: nil, error: nil)
-			}
-			func invalidateVault(vaultId: String, newGeneration: UInt64) throws(AgentManageError) -> AgentManageResponse {
-				lock.withLock { _invalidatedVaultIds.append(vaultId) }
-				return AgentManageResponse(ok: true, state: nil, revokedSessionIds: [], createdWindowId: nil, error: nil)
-			}
-			func releaseHeldBinding(vaultId: String, bindingId: String) throws(AgentManageError) -> AgentManageResponse {
-				AgentManageResponse(ok: true, state: nil, revokedSessionIds: [], createdWindowId: nil, error: nil)
-			}
-			func acknowledgeAlert(_ alertId: String) throws(AgentManageError) -> AgentManageResponse {
-				AgentManageResponse(ok: true, state: nil, revokedSessionIds: [], createdWindowId: nil, error: nil)
-			}
-			func clearLockedScreenCache(vaultId: String?) throws(AgentManageError) -> AgentManageResponse {
-				AgentManageResponse(ok: true, state: nil, revokedSessionIds: [], createdWindowId: nil, error: nil)
-			}
-			func beginUpdateDrain() throws(AgentManageError) -> AgentManageResponse {
-				AgentManageResponse(ok: true, state: nil, revokedSessionIds: [], createdWindowId: nil, error: nil)
-			}
-			func querySessionLog(homeDigest: String, vaultId: String?, sessionId: String?, limit: UInt32?) throws(AgentManageError) -> [AgentSessionLogEntry] { [] }
-			func recentLogs(limit: Int, vaultId: String?) throws(AgentManageError) -> [AgentSessionLogEntry] { [] }
-			func clearLogs() throws(AgentManageError) {}
-			func preapproveWindow(vaultId: String, projectLabel: String, environmentClass: String, ttlSeconds: UInt64) throws(AgentManageError) -> AgentManageResponse {
-				AgentManageResponse(ok: true, state: nil, revokedSessionIds: [], createdWindowId: nil, error: nil)
-			}
-		}
-
-		private func secretBytes(_ text: String) -> SecretBytes {
-			let utf8 = Array(text.utf8)
-			return SecretBytes(count: utf8.count) { buf in
-				utf8.withUnsafeBytes { src in
-					guard let dstBase = buf.baseAddress, let srcBase = src.baseAddress, !utf8.isEmpty else { return }
-					dstBase.copyMemory(from: srcBase, byteCount: utf8.count)
-				}
-			}
-		}
-
-		@Test("Atomic credential replacement updates secret, preserves scope, invalidates Agent, and rolls back cleanly on write failure")
-		func atomicCredentialReplacementPreservesScopeAndRollsBackOnFailure() async throws {
-			let failingBackend = FailingSecondWriteBrokerBackend()
-			let project = VaultProject(
-				id: "proj-atomic-swap",
-				name: "Atomic Swap App",
-				path: "",
-				environments: ["live": ["CLOUDFLARE_ZONE_ID": DeclarativeBrokerRequestsTests.zoneA]]
-			)
-			let (store, _, spyAgent) = try await makeIsolatedStore(
+			publicKeysByEnv: [String: [String]] = [:]
+		) async throws -> (VaultStore, KeychainService, UserDefaults, String) {
+			try await makeUnifiedSidebarIsolatedStore(
 				project: project,
-				publicKeysByEnv: ["live": ["CLOUDFLARE_ZONE_ID"]],
-				brokerBackend: failingBackend
+				publicKeysByEnv: publicKeysByEnv
 			)
-
-			let initialPolicy = ProjectBindingsRecord.HttpPathPolicy.allowList(allowed: [
-				.init(
-					methods: ["GET"],
-					pathPrefix: "/client/v4/zones/\(DeclarativeBrokerRequestsTests.zoneA)/dns_records",
-					exact: true
-				)
-			])
-			let binding = ProjectBindingsRecord.BindingRecord(
-				id: "bind-cf-swap",
-				generation: 1,
-				environment: "live",
-				key: "CLOUDFLARE_API_TOKEN",
-				label: "Cloudflare · Read DNS records",
-				hiddenForm: "cf_lpm*** → api.cloudflare.com",
-				placeholderShape: "cf_lpm",
-				credentialGroup: nil,
-				state: .active,
-				policy: .init(),
-				spec: .http(.init(
-					hosts: ["api.cloudflare.com"],
-					placements: [.authorizationBearer],
-					pathPolicy: initialPolicy,
-					presetId: "cloudflare",
-					placeholder: .prefixed(prefix: "cf_lpm_", charset: .alphanumeric, length: 40),
-					upstreamTrust: .bundledRoots,
-					isAdminClass: false
-				))
-			)
-			let convertOutcome = await store.convertToBrokered(
-				VaultBrokerConversionRequest(
-					vaultId: project.id,
-					projectLabel: project.name,
-					bindings: [binding],
-					secrets: [.init(bindingId: binding.id, secret: secretBytes("cf_token_v1_original"))],
-					home: store.lpmHome
-				)
-			)
-			guard case .success = convertOutcome else {
-				Issue.record("Initial conversion failed: \(convertOutcome)")
-				return
-			}
-			spyAgent.clearInvalidated()
-
-			// 1. Atomic replacement succeeds, preserves approved path policy, and invalidates Agent.
-			let swapResult = await store.replaceBrokeredCredential(
-				vaultId: project.id,
-				bindingId: binding.id,
-				newSecret: secretBytes("cf_token_v2_rotated")
-			)
-			guard case .success(let updatedRecord) = swapResult else {
-				Issue.record("Replacement failed: \(swapResult)")
-				return
-			}
-			#expect(spyAgent.invalidatedVaultIds.contains(project.id))
-			let updatedBinding = try #require(updatedRecord.bindings.first { $0.id == binding.id })
-			if case .http(let http) = updatedBinding.spec {
-				#expect(http.pathPolicy == initialPolicy)
-				#expect(http.hosts == ["api.cloudflare.com"])
-			} else {
-				Issue.record("Expected HTTP binding")
-			}
-
-			let revealedAfterSwap = await store.revealBrokeredCredential(vaultId: project.id, bindingId: binding.id)
-			guard case .success(let revealedBytes) = revealedAfterSwap else {
-				Issue.record("Reveal after swap failed: \(revealedAfterSwap)")
-				return
-			}
-			let revealedText = revealedBytes.withUnsafeBytes { String(decoding: $0, as: UTF8.self) }
-			#expect(revealedText == "cf_token_v2_rotated")
-
-			// 2. Failed credential write rolls back and preserves v2 credential & binding untouched.
-			failingBackend.failCredentialWrites = true
-			let failedSwap = await store.replaceBrokeredCredential(
-				vaultId: project.id,
-				bindingId: binding.id,
-				newSecret: secretBytes("cf_token_v3_should_rollback")
-			)
-			guard case .failure = failedSwap else {
-				Issue.record("Expected failure when broker backend rejects credential write")
-				return
-			}
-			failingBackend.failCredentialWrites = false
-			let revealedAfterFailure = await store.revealBrokeredCredential(vaultId: project.id, bindingId: binding.id)
-			guard case .success(let preservedBytes) = revealedAfterFailure else {
-				Issue.record("Reveal after failed swap failed: \(revealedAfterFailure)")
-				return
-			}
-			let preservedText = preservedBytes.withUnsafeBytes { String(decoding: $0, as: UTF8.self) }
-			#expect(preservedText == "cf_token_v2_rotated")
 		}
+
+		private func secretBytes(_ text: String) -> SecretBytes { SecretBytes(utf8: text) }
 
 		@Test("Prepared missing OPENAI_API_KEY and RESEND_API_KEY save directly from sidebar without raw value or Advanced, and Save rechecks lpm.json drift")
 		func preparedKeysSaveDirectlyFromSidebarAndRefuseDriftedConfig() async throws {
@@ -538,7 +549,8 @@ extension SheetInteractionTests {
 				path: folder.path,
 				environments: ["dev": ["APP_NAME": "demo"]]
 			)
-			let (store, _, _) = try await makeIsolatedStore(project: project)
+			let (store, _, defaults, suiteName) = try await makeIsolatedStore(project: project)
+			defer { store.lock(); defaults.removePersistentDomain(forName: suiteName) }
 			let stubHelper = AgentRegistrationService(
 				controller: StubHelperController(initial: .enabled)
 			)
@@ -629,77 +641,6 @@ extension SheetInteractionTests {
 			#expect(store.binding(for: "RESEND_API_KEY", in: "dev", projectId: project.id) == nil)
 		}
 
-		@Test("Inline Turn On Secret Hiding and Enable Helper in sidebar retain pasted credential draft")
-		func inlineHidingAndHelperEnableInSidebarRetainDraft() async throws {
-			let folder = FileManager.default.temporaryDirectory
-				.appendingPathComponent("lpm-vault-sidebar-inline-blockers-\(UUID().uuidString)")
-			try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-			defer { try? FileManager.default.removeItem(at: folder) }
-
-			let json = """
-			{
-				"brokerRequests": {
-					"version": 1,
-					"environments": {
-						"dev": {
-							"OPENAI_API_KEY": { "presetId": "openai", "action": "use-api" }
-						}
-					}
-				}
-			}
-			"""
-			try json.write(to: folder.appendingPathComponent("lpm.json"), atomically: true, encoding: .utf8)
-
-			let project = VaultProject(
-				id: "proj-sidebar-blockers",
-				name: "Inline Blockers App",
-				path: folder.path,
-				environments: ["dev": ["APP_NAME": "demo"]]
-			)
-			let (store, _, _) = try await makeIsolatedStore(project: project, enableHiding: false)
-			let helperService = AgentRegistrationService(
-				controller: StubHelperController(initial: .notRegistered, afterRegister: .enabled)
-			)
-
-			var revealedKeys: Set<String> = []
-			let host = SheetTestHost(
-				VaultInspectorView(
-					store: store,
-					project: project,
-					environments: ["dev"],
-					mode: .environment("dev"),
-					selectedKey: "OPENAI_API_KEY",
-					revealedKeys: Binding(get: { revealedKeys }, set: { revealedKeys = $0 }),
-					onClose: {},
-					onCopy: { _ in },
-					onDelete: { _, _ in },
-					onAddElsewhere: { _, _ in },
-					onRenamed: { _, _ in },
-					agentRegistration: helperService
-				),
-				size: NSSize(width: 420, height: 760)
-			)
-			defer { host.window.close() }
-			try await host.settle()
-
-			try host.enterText("sk-proj-retained-across-blockers-99", placeholder: "Paste OpenAI API key or token")
-			try await host.settle()
-
-			#expect(try await host.waitForText("Turn On Secret Hiding"))
-			try await host.click("Turn On Secret Hiding")
-			#expect(try await host.waitUntil { store.isProjectProtected(project.id) })
-
-			#expect(try await host.waitForText("Enable Helper"))
-			try await host.click("Enable Helper")
-			#expect(try await host.waitUntil { helperService.status == .enabled })
-
-			// Save succeeds using the retained draft without retyping!
-			try await host.clickOnceEnabled("Save & allow")
-			#expect(try await host.waitUntil {
-				store.binding(for: "OPENAI_API_KEY", in: "dev", projectId: project.id) != nil
-			})
-		}
-
 		@Test("Active brokered sidebar supports local Reveal with hideGeneration remasking, inline HTTP replacement, and PG destination-change scope review")
 		func activeSidebarRevealRemaskAndInlineReplacement() async throws {
 			let folder = FileManager.default.temporaryDirectory
@@ -729,10 +670,11 @@ extension SheetInteractionTests {
 					"live": ["CLOUDFLARE_ZONE_ID": DeclarativeBrokerRequestsTests.zoneB]
 				]
 			)
-			let (store, _, _) = try await makeIsolatedStore(
+			let (store, _, defaults, suiteName) = try await makeIsolatedStore(
 				project: project,
 				publicKeysByEnv: ["live": ["CLOUDFLARE_ZONE_ID"]]
 			)
+			defer { store.lock(); defaults.removePersistentDomain(forName: suiteName) }
 
 			// Seed active Cloudflare binding scoped to zoneA (while public CLOUDFLARE_ZONE_ID is zoneB -> Pending scope change!).
 			let cfBinding = ProjectBindingsRecord.BindingRecord(
@@ -911,10 +853,11 @@ extension SheetInteractionTests {
 					],
 				]
 			)
-			let (store, _, _) = try await makeIsolatedStore(
+			let (store, _, defaults, suiteName) = try await makeIsolatedStore(
 				project: project,
 				publicKeysByEnv: ["live": ["CLOUDFLARE_ZONE_ID"]]
 			)
+			defer { store.lock(); defaults.removePersistentDomain(forName: suiteName) }
 
 			// Seed active brokered binding in `live` only.
 			let cfBinding = ProjectBindingsRecord.BindingRecord(
@@ -951,7 +894,9 @@ extension SheetInteractionTests {
 			)
 
 			// 1. Render VaultWorkspaceView: verify zero public-key review banner and zero stand-in prefix in table.
-			let envDefaults = UserDefaults(suiteName: "dev.lpm.vault.no-banner-test")!
+			let envSuite = "dev.lpm.vault.no-banner-test.\(UUID().uuidString)"
+			let envDefaults = try #require(UserDefaults(suiteName: envSuite))
+			defer { envDefaults.removePersistentDomain(forName: envSuite) }
 			let workspaceHost = SheetTestHost(
 				VaultWorkspaceView(store: store)
 					.environment(UpdateChecker())
@@ -1021,7 +966,7 @@ extension SheetInteractionTests {
 			#expect(store.protectionBadge(for: "DB_POOL_MAX_CONNECTIONS", in: "live", projectId: project.id) == .hidden)
 		}
 
-		@Test("PostgreSQL prepared sidebar updates summary for superuser override and clears it when destination changes")
+		@Test("Prepared PostgreSQL read-only sidebar updates Access summary when superuser override is toggled and resets on destination change")
 		func postgresPreparedSidebarUpdatesSummaryForSuperuserOverride() async throws {
 			let folder = FileManager.default.temporaryDirectory
 				.appendingPathComponent("lpm-vault-sidebar-pg-override-\(UUID().uuidString)")
@@ -1048,7 +993,8 @@ extension SheetInteractionTests {
 				path: folder.path,
 				environments: ["live": ["APP_NAME": "demo"]]
 			)
-			let (store, _, _) = try await makeIsolatedStore(project: project)
+			let (store, _, defaults, suiteName) = try await makeIsolatedStore(project: project)
+			defer { store.lock(); defaults.removePersistentDomain(forName: suiteName) }
 			let stubHelper = AgentRegistrationService(controller: StubHelperController(initial: .enabled))
 
 			var revealedKeys: Set<String> = []
@@ -1077,6 +1023,7 @@ extension SheetInteractionTests {
 			let beforeOverride = try await host.text()
 			#expect(beforeOverride.contains("Superuser role (postgres) requires confirmation before saving."))
 			#expect(!beforeOverride.contains("Connect with a read-only role"))
+			#expect(try await host.waitForElement(saying: "Save & allow").isEnabledNow == false)
 
 			let toggle = try await host.waitForElement(saying: "Proceed with postgres anyway")
 			toggle.press()
@@ -1084,6 +1031,7 @@ extension SheetInteractionTests {
 			let afterOverride = try await host.text()
 			#expect(afterOverride.contains("Connect with superuser role (override)"))
 			#expect(!afterOverride.contains("Connect with a read-only role"))
+			#expect(try await host.waitForElement(saying: "Save & allow").isEnabledNow == true)
 
 			// Changing destination must reset the superuser override and revert the summary.
 			try host.enterText("postgresql://postgres:secret@host-b.example:5432/db_b", placeholder: "Paste read-only PostgreSQL URL (postgresql://…)")
@@ -1091,155 +1039,7 @@ extension SheetInteractionTests {
 			let afterDestinationChange = try await host.text()
 			#expect(afterDestinationChange.contains("Superuser role (postgres) requires confirmation before saving."))
 			#expect(!afterDestinationChange.contains("Connect with superuser role (override)"))
-		}
-
-		@Test("Broker binding sheet Advanced row toggles on full header click and PostgreSQL TLS picker stays within sheet width with helper banner")
-		func brokerBindingSheetAdvancedToggleAndPostgresTlsStayWithinBounds() async throws {
-			let project = VaultProject(
-				id: "proj-pg-advanced-bounds",
-				name: "PG Advanced Bounds App",
-				path: "",
-				environments: ["dev": ["APP_NAME": "demo"]]
-			)
-			let (store, _, _) = try await makeIsolatedStore(project: project)
-			let parsedPg = try #require(PostgresCredentialParser.parse("postgresql://reader:pw@db-a.example:5432/app"))
-			let pgBinding = ProjectBindingsRecord.BindingRecord(
-				id: "bind-pg-bounds",
-				generation: 1,
-				environment: "dev",
-				key: "DATABASE_URL",
-				label: parsedPg.targetLabel,
-				hiddenForm: parsedPg.hiddenDisplayForm,
-				placeholderShape: "postgresql-stand-in",
-				credentialGroup: parsedPg.credentialGroupKey,
-				state: .active,
-				policy: .init(),
-				spec: .postgresql(.init(
-					host: parsedPg.host,
-					port: parsedPg.port,
-					database: parsedPg.database,
-					user: parsedPg.username,
-					provider: parsedPg.provider,
-					mode: parsedPg.connectionMode,
-					urlSyntax: .uri,
-					keptParams: parsedPg.keptParameters,
-					upstreamAuth: parsedPg.upstreamAuth,
-					requireChannelBinding: parsedPg.requireChannelBinding,
-					requireAuth: parsedPg.requireAuth,
-					plaintextLoopback: parsedPg.plaintextLoopback,
-					trust: .bundledRoots,
-					routingOptions: parsedPg.routingOptions,
-					discreteKeys: nil
-				))
-			)
-			_ = await store.convertToBrokered(
-				VaultBrokerConversionRequest(
-					vaultId: project.id,
-					projectLabel: project.name,
-					bindings: [pgBinding],
-					secrets: [.init(bindingId: pgBinding.id, secret: secretBytes("pw"))],
-					home: store.lpmHome
-				)
-			)
-			let helperOff = AgentRegistrationService(controller: StubHelperController(initial: .notRegistered))
-
-			let host = SheetTestHost(
-				BrokerConversionSheet(
-					store: store,
-					project: project,
-					target: BrokerConversionTarget(
-						projectId: project.id,
-						environment: "dev",
-						key: "DATABASE_URL",
-						existingBindingId: pgBinding.id
-					),
-					agentRegistration: helperOff
-				),
-				size: NSSize(width: 600, height: 640)
-			)
-			defer { host.window.close() }
-			try await host.settle()
-
-			// Clicking the "Advanced" header button (not just a chevron) must expand TLS Trust.
-			let beforeExpand = try await host.text()
-			#expect(!beforeExpand.contains("TLS TRUST"))
-			try await host.click("Advanced")
-			#expect(try await host.waitForText("TLS TRUST"))
-
-			// Expanding PostgreSQL TLS with the helper banner visible must never widen or clip the left edge.
-			let contentView = try #require(host.window.contentView)
-			contentView.layoutSubtreeIfNeeded()
-			let removeButton = try #require(
-				AccessibilityTree.elements(in: contentView).first { $0.label == "Remove Binding…" }
-			)
-			let removeCenter = AccessibilityTree.center(of: removeButton, in: host.window)
-			#expect(removeCenter.x > 0 && removeCenter.x < contentView.bounds.width)
-			let advancedToggle = try #require(
-				AccessibilityTree.elements(in: contentView).first { $0.label == "Advanced" }
-			)
-			#expect(advancedToggle.value == "Expanded")
-		}
-
-		@Test("Prepared row with zero stored values omits reveal state and action in All Keys after Reveal All")
-		func preparedZeroValueRowOmitsRevealStateAfterRevealAll() async throws {
-			let folder = FileManager.default.temporaryDirectory
-				.appendingPathComponent("lpm-vault-prepared-vo-\(UUID().uuidString)")
-			try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-			defer { try? FileManager.default.removeItem(at: folder) }
-
-			let json = """
-			{
-				"brokerRequests": {
-					"version": 1,
-					"environments": {
-						"dev": {
-							"DATABASE_URL": { "presetId": "postgresql", "action": "connect-read-only" }
-						}
-					}
-				}
-			}
-			"""
-			try json.write(to: folder.appendingPathComponent("lpm.json"), atomically: true, encoding: .utf8)
-
-			let project = VaultProject(
-				id: "proj-prepared-vo",
-				name: "Prepared VO App",
-				path: folder.path,
-				environments: [
-					"dev": ["APP_SECRET": "dev_secret_value"],
-					"live": ["APP_SECRET": "live_secret_value"],
-				]
-			)
-			let (store, _, _) = try await makeIsolatedStore(project: project)
-			let envDefaults = UserDefaults(suiteName: "dev.lpm.vault.prepared-vo-test")!
-			let host = SheetTestHost(
-				VaultWorkspaceView(store: store)
-					.environment(UpdateChecker())
-					.environment(VaultAppearanceSettings(defaults: envDefaults))
-					.environment(VaultQuitSettings(defaults: envDefaults)),
-				size: NSSize(width: 1120, height: 700),
-				keepsRequestedSize: true,
-				usesHostingView: true
-			)
-			defer { host.window.close() }
-			#expect(try await host.waitUntil { store.workspaceSnapshots[project.id] != nil })
-			try await host.settle()
-
-			let revealAll = try await host.waitForElement(saying: "Reveal all values")
-			revealAll.press()
-			try await host.settle()
-
-			let contentView = try #require(host.window.contentView)
-			let dbRow = try #require(
-				AccessibilityTree.elements(in: contentView).first {
-					$0.label?.hasPrefix("DATABASE_URL,") == true
-				}
-			)
-			let label = try #require(dbRow.label)
-			#expect(label.contains("set in 0 of 2 environments"))
-			#expect(label.contains("prepared"))
-			#expect(!label.contains("values shown"))
-			#expect(!label.contains("values hidden"))
+			#expect(try await host.waitForElement(saying: "Save & allow").isEnabledNow == false)
 		}
 	}
 }

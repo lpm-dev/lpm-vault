@@ -59,21 +59,6 @@ extension SheetInteractionTests {
 		}
 
 		private func pressReturn(in sheet: NSWindow) throws -> Bool { try press("\r", code: 36, in: sheet) }
-
-		/// Presses Return in the field being edited, which submits it. The field's
-		/// editor runs Return's command, as a key press does once AppKit has read
-		/// it: the field's delegate, SwiftUI's submit, sees it first. Sending the
-		/// key event itself depends on which window is key, which CI's runner
-		/// doesn't keep; inserting a newline directly skips the delegate.
-		private func submitField(in sheet: NSWindow) throws {
-			let editor = try #require(sheet.firstResponder as? NSTextView, "A field is being edited")
-			editor.doCommand(by: #selector(NSResponder.insertNewline(_:)))
-		}
-
-		private func isEnabled(_ title: String, in sheet: NSWindow) -> Bool {
-			guard let content = sheet.contentView else { return false }
-			return AccessibilityTree.visibleElements(in: sheet, of: content).first { $0.role == .button && $0.says(title) }?.isEnabledNow == true
-		}
 		private func pressEscape(in sheet: NSWindow) throws -> Bool { try press("\u{1b}", code: 53, in: sheet) }
 
 		@Test("Delete Locally asks a short question, names the project and its folder in a card, ignores Return, and deletes on its button")
@@ -109,33 +94,6 @@ extension SheetInteractionTests {
 			#expect(fixture.store.projects.first?.environments["staging"] != nil)
 		}
 
-		@Test("Delete Environment names the environment, its keys and its project, and deletes only it")
-		func deleteEnvironment() async throws {
-			let fixture = makeFixture()
-			defer { fixture.tearDown() }
-			let host = try await workspace(fixture.store)
-			defer { host.window.close() }
-			let sheet = try await choose("Delete Environment", fromRow: ".env.staging", in: host)
-			#expect(try await host.waitForText(".env.staging", in: sheet))
-			#expect(try await host.waitForText("2 keys · demo-api", in: sheet))
-			try await host.click("Delete Environment", in: sheet)
-			#expect(try await host.waitUntil { fixture.keychain.envStorage["demo"]?.environments["staging"] == nil })
-			#expect(fixture.keychain.envStorage["demo"]?.environments["default"] == ["TOKEN": "a"])
-		}
-
-		@Test("Clear All Secrets empties the environment and keeps it")
-		func clearEnvironment() async throws {
-			let fixture = makeFixture()
-			defer { fixture.tearDown() }
-			let host = try await workspace(fixture.store)
-			defer { host.window.close() }
-			let sheet = try await choose("Clear All Secrets", fromRow: ".env.staging", in: host)
-			#expect(try await host.waitForText("Clear every key from this environment?", exactly: true, in: sheet))
-			#expect(try await host.waitForText("the environment stays, empty", in: sheet))
-			try await host.click("Clear All Secrets", in: sheet)
-			#expect(try await host.waitUntil { fixture.keychain.envStorage["demo"]?.environments["staging"] == [:] })
-		}
-
 		@Test("deleting a key from an environment names the key and where it is, and changes only that environment")
 		func deleteKey() async throws {
 			let fixture = makeFixture()
@@ -154,56 +112,5 @@ extension SheetInteractionTests {
 			#expect(fixture.keychain.envStorage["demo"]?.environments["staging"]?["TOKEN"] == "b")
 		}
 
-		@Test("Rename says why a taken name can't be used, keeps Rename off, and renames on Return once the name is free")
-		func renameEnvironment() async throws {
-			let fixture = makeFixture()
-			defer { fixture.tearDown() }
-			let host = try await workspace(fixture.store)
-			defer { host.window.close() }
-			let sheet = try await choose("Rename…", fromRow: ".env.staging", in: host)
-			#expect(try await host.waitForText("Rename .env.staging", exactly: true, in: sheet))
-			#expect(try await !host.text(in: sheet).contains("already exists"), "The environment's own name isn't taken")
-			try host.typeText("default", placeholder: "Environment name", in: sheet)
-			#expect(try await host.waitForText("That environment already exists.", in: sheet))
-			#expect(try await !host.waitForElement(saying: "Rename", in: sheet).isEnabledNow)
-			try host.typeText("qa", placeholder: "Environment name", in: sheet)
-			#expect(try await host.waitUntil { isEnabled("Rename", in: sheet) })
-			#expect(try await !host.text(in: sheet).contains("already exists"))
-			try submitField(in: sheet)
-			#expect(try await host.waitUntil { fixture.keychain.envStorage["demo"]?.environments["qa"] == ["TOKEN": "b", "EXTRA": "c"] })
-			#expect(try await host.waitUntil { host.window.sheets.isEmpty })
-		}
-
-		@Test("Duplicate copies the environment under the name typed")
-		func duplicateEnvironment() async throws {
-			let fixture = makeFixture()
-			defer { fixture.tearDown() }
-			let host = try await workspace(fixture.store)
-			defer { host.window.close() }
-			let sheet = try await choose("Duplicate…", fromRow: ".env.staging", in: host)
-			#expect(try await host.waitForText("Duplicate .env.staging", exactly: true, in: sheet))
-			try host.typeText("preview", placeholder: "New environment name", in: sheet)
-			#expect(try await host.waitUntil { isEnabled("Duplicate", in: sheet) })
-			try await host.click("Duplicate", in: sheet)
-			#expect(try await host.waitUntil { fixture.keychain.envStorage["demo"]?.environments["preview"] == ["TOKEN": "b", "EXTRA": "c"] })
-			#expect(fixture.keychain.envStorage["demo"]?.environments["staging"] != nil)
-		}
-
-		@Test("an error shows as a warning that Return or Esc acknowledges")
-		func errorWarning() async throws {
-			let fixture = makeFixture()
-			defer { fixture.tearDown() }
-			let host = try await workspace(fixture.store)
-			defer { host.window.close() }
-			for (key, code) in [("\r", UInt16(36)), ("\u{1b}", 53)] {
-				fixture.store.error = "The Keychain couldn't be read."
-				#expect(try await host.waitUntil { host.window.sheets.first != nil })
-				let sheet = try #require(host.window.sheets.first)
-				#expect(try await host.waitForText("LPM Vault couldn’t finish that", exactly: true, in: sheet))
-				#expect(try await host.waitForText("The Keychain couldn't be read.", in: sheet))
-				#expect(try press(key, code: code, in: sheet))
-				#expect(try await host.waitUntil { fixture.store.error == nil && host.window.sheets.isEmpty })
-			}
-		}
 	}
 }

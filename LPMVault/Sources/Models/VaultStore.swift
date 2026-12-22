@@ -1246,6 +1246,7 @@ final class VaultStore {
   let projectIcons: ProjectIconStore
   /// The credential stores sync keys live in, which backups read and restores write.
   let backupKeys: BackupKeyStore
+  private let backupCodec: BackupEngine.Codec
   /// Where values are copied, and cleared from when the vault locks.
   let clipboard: ClipboardManager
   /// LPM Vault's own settings: locking, guarding values, new projects' defaults and the backup reminder.
@@ -2464,10 +2465,12 @@ final class VaultStore {
     schemaEditNow: @escaping @Sendable () -> ContinuousClock.Instant = { .now },
     projectIconsDirectory: URL = ProjectIconStore.defaultImagesDirectory,
     backupKeys: BackupKeyStore = .live(),
+    backupCodec: BackupEngine.Codec = .live,
     clipboard: ClipboardManager = ClipboardManager()
   ) {
     self.keychainService = keychainService
     self.backupKeys = backupKeys
+    self.backupCodec = backupCodec
     self.clipboard = clipboard
     let settings = settings ?? VaultSettings(defaults: preferences)
     self.settings = settings
@@ -6619,7 +6622,7 @@ final class VaultStore {
     guard isUnlocked, authorization.sessionGeneration == vaultSessionGeneration else { throw CancellationError() }
     let exporter = BackupExporter(
       persistence: persistence, publishing: publishing, imagesDirectory: projectIcons.imagesDirectory,
-      keyStore: backupKeys)
+      keyStore: backupKeys, codec: backupCodec)
     let appState = BackupExporter.AppState(
       settings: backupSettings(), iconChoices: projectIcons.savedChoices(for: projects.map(\.id)),
       folders: projects.reduce(into: [:]) { folders, project in
@@ -6687,11 +6690,12 @@ final class VaultStore {
   func openBackup(at url: URL, passphrase: String) async throws -> BackupRestoreReview {
     guard canUseLocalSecrets else { throw CancellationError() }
     let sessionGeneration = vaultSessionGeneration
+    let backupCodec = self.backupCodec
     let opened = try await BlockingWork.run { () throws -> (file: BackupFileReader.File, contents: BackupContents) in
       let file: BackupFileReader.File
       do throws(BackupFileReader.Failure) { file = try BackupFileReader.read(url) } catch { throw BackupRestoreFailure.file(error) }
       let opened: (payload: SecretBytes, keys: BackupKeys)
-      switch BackupEngine.openSplit(file.data, passphrase: passphrase) {
+      switch backupCodec.openSplit(file.data, passphrase) {
       case .success(let value): opened = value
       case .failure(let failure): throw BackupRestoreFailure.engine(failure)
       }

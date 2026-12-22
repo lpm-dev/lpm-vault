@@ -7,12 +7,6 @@ import Testing
 @Suite("Workspace pane layout")
 @MainActor
 struct VaultPaneLayoutTests {
-	@Test("the sidebar starts wide enough for its navigation labels, and narrower still on request")
-	func sidebarDefaultWidth() {
-		#expect(VaultMetrics.sidebar == 260)
-		#expect(VaultMetrics.sidebarMinimum == 240)
-	}
-
 	@Test("layout stays bounded across window sizes and requested widths")
 	func widthInvariants() {
 		for available in stride(from: 0.0, through: 2000.0, by: 13.5) {

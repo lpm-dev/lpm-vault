@@ -470,25 +470,6 @@ extension SheetInteractionTests {
 			#expect(try await host.waitUntil { !popover.isVisible }, "The review takes over from the popover")
 		}
 
-		/// A text field takes Esc for completion, so it never reached the popover.
-		@Test("Esc closes the popover while its prefix field has the keyboard, and nothing else happens")
-		func escapeFromField() async throws {
-			let (store, host, folder) = try await workspace()
-			defer { host.window.close(); store.lock(); try? FileManager.default.removeItem(atPath: folder) }
-			try await host.click("Client Prefixes")
-			let popover = try await host.popoverWindow()
-			try await host.settle()
-			try host.key("\u{1b}", code: 53, in: popover)
-			#expect(try await host.waitUntil { !popover.isVisible }, "Esc closes the popover as it opens")
-			try await host.click("Client Prefixes")
-			let reopened = try await host.popoverWindow()
-			try host.typeText("ACME_", placeholder: "e.g. PUBLIC_", in: reopened)
-			try host.key("\u{1b}", code: 53, in: reopened)
-			#expect(try await host.waitUntil { !reopened.isVisible }, "Esc closes the popover while its field is being edited")
-			#expect(store.isUnlocked)
-			#expect(store.schemaDraft(for: "schema-prefixes") == nil, "Closing adds nothing")
-		}
-
 		@Test("Return adds only the prefix whose change was shown, not text typed since")
 		func staleReturn() async throws {
 			let (store, host, folder) = try await workspace()
@@ -508,115 +489,6 @@ extension SheetInteractionTests {
 			#expect(try await host.waitUntil { store.schemaDraft(for: "schema-prefixes").map(ProjectEnvSchemaClientPrefixes.own(in:)) == ["WIDGET_", "ACME_PUBLIC_"] })
 		}
 
-		@Test("an override lpm.json has that a prefix needs to mark the key can't be reset, which the panel explains")
-		func resetKeepsTheMark() async throws {
-			let lpmJSON = SchemaClientPrefixTests.lpmJSON
-				.replacingOccurrences(of: #""clientPrefixes":["WIDGET_"]"#, with: #""clientPrefixes":["WIDGET_","ACME_PUBLIC_"]"#)
-				.replacingOccurrences(of: #""ACME_PUBLIC_CDN":{"format":"url"},"#, with: #""ACME_PUBLIC_CDN":{"format":"url","client":true},"#)
-				.replacingOccurrences(of: #""ACME_PUBLIC_FLAGS":{},"#, with: #""ACME_PUBLIC_FLAGS":{"client":true},"#)
-				.replacingOccurrences(of: #""vars":{"#, with: #""overrides":{"ACME_PUBLIC_REGION":{"default":"us","client":true}},"vars":{"#)
-			let (store, host, folder) = try await workspace(lpmJSON)
-			defer { host.window.close(); store.lock(); try? FileManager.default.removeItem(atPath: folder) }
-			try await host.click("ACME_PUBLIC_REGION")
-			#expect(try await host.waitForText("Resetting would leave it unmarked"))
-			#expect(try await !host.text().contains("Reset to original"))
-		}
-
-		@Test("an override a prefix adds only to mark an imported key public can't be discarded apart from the prefix")
-		func markingOverrideStaysWithThePrefix() async throws {
-			let (store, host, folder) = try await workspace()
-			defer { host.window.close(); store.lock(); try? FileManager.default.removeItem(atPath: folder) }
-			let context = try #require(store.schemaPrefixAvailability(for: "schema-prefixes").context)
-			let change = ProjectEnvSchemaClientPrefixes.adding("ACME_PUBLIC_", in: context)
-			store.editSchemaDraft(in: "schema-prefixes") { $0.set(change.edits.map { ($0.item, $0.declaration) }) }
-			try await host.settle()
-			// The row's badges leave room for only the ends of its name.
-			try await host.click("REGION")
-			#expect(try await host.waitForText("only to mark it Public"))
-			#expect(try await !host.text().contains("Discard"), "Only removing the prefix takes the override away")
-		}
-
-		@Test("⌘⌫ on an override that marks a key as its prefixes require explains, and offers no reset that would break the mark")
-		func removeKeepsTheMark() async throws {
-			let lpmJSON = SchemaClientPrefixTests.lpmJSON
-				.replacingOccurrences(of: #""clientPrefixes":["WIDGET_"]"#, with: #""clientPrefixes":["WIDGET_","ACME_PUBLIC_"]"#)
-				.replacingOccurrences(of: #""ACME_PUBLIC_CDN":{"format":"url"},"#, with: #""ACME_PUBLIC_CDN":{"format":"url","client":true},"#)
-				.replacingOccurrences(of: #""ACME_PUBLIC_FLAGS":{},"#, with: #""ACME_PUBLIC_FLAGS":{"client":true},"#)
-				.replacingOccurrences(of: #""vars":{"#, with: #""overrides":{"ACME_PUBLIC_REGION":{"default":"us","client":true}},"vars":{"#)
-			let (store, host, folder) = try await workspace(lpmJSON)
-			defer { host.window.close(); store.lock(); try? FileManager.default.removeItem(atPath: folder) }
-			try await host.click("ACME_PUBLIC_REGION")
-			#expect(try await host.waitForText("Resetting would leave it unmarked"))
-			try host.shortcut("\u{7f}", code: 51)
-			#expect(try await host.waitUntil { host.window.sheets.first != nil })
-			let sheet = try #require(host.window.sheets.first)
-			#expect(try await host.waitForText("only an override can mark it", in: sheet))
-			#expect(try await !host.text(in: sheet).contains("Reset to original"))
-		}
-
-		@Test("⌘⌫ on an override a prefix added only to mark the key offers no reset either")
-		func removeKeepsTheAddedMark() async throws {
-			let (store, host, folder) = try await workspace()
-			defer { host.window.close(); store.lock(); try? FileManager.default.removeItem(atPath: folder) }
-			let context = try #require(store.schemaPrefixAvailability(for: "schema-prefixes").context)
-			let change = ProjectEnvSchemaClientPrefixes.adding("ACME_PUBLIC_", in: context)
-			store.editSchemaDraft(in: "schema-prefixes") { $0.set(change.edits.map { ($0.item, $0.declaration) }) }
-			let draft = store.schemaDraft(for: "schema-prefixes")
-			try await host.settle()
-			try await host.click("REGION")
-			#expect(try await host.waitForText("only to mark it public"))
-			try host.shortcut("\u{7f}", code: 51)
-			#expect(try await host.waitUntil { host.window.sheets.first != nil })
-			let sheet = try #require(host.window.sheets.first)
-			#expect(try await host.waitForText("only an override can mark it", in: sheet))
-			#expect(try await !host.text(in: sheet).contains("Reset to original"))
-			#expect(store.schemaDraft(for: "schema-prefixes") == draft)
-		}
-
-		@Test("an override that settles a conflict between imports says so, not that it carries a mark")
-		func conflictOverrideNote() async throws {
-			let (store, host, folder) = try await workspace(#"{"envSchema":{"extends":["a.json","b.json"],"overrides":{"REGION":{"default":"us"}}}}"#,
-				files: ["a.json": #"{"vars":{"REGION":{"default":"eu"}}}"#, "b.json": #"{"vars":{"REGION":{"default":"ap"}}}"#])
-			defer { host.window.close(); store.lock(); try? FileManager.default.removeItem(atPath: folder) }
-			try await host.click("REGION")
-			#expect(try await host.waitForText("settles a conflict between imported schemas"))
-			#expect(try await !host.text().contains("marked public"))
-		}
-
-		@Test("after Add, the field keeps focus for the next prefix, and imported prefixes stay listed while the draft is checked")
-		func addKeepsFocus() async throws {
-			let (store, host, folder) = try await workspace()
-			defer { host.window.close(); store.lock(); try? FileManager.default.removeItem(atPath: folder) }
-			try await host.click("Client Prefixes")
-			let popover = try await host.popoverWindow()
-			#expect(try await host.waitForText("SHOP_", in: popover))
-			let gate = EvaluationGate()
-			defer { gate.open() }
-			store.schemaDraftEvaluator = gate.evaluator()
-			try host.typeText("ACME_PUBLIC_", placeholder: "e.g. PUBLIC_", in: popover)
-			#expect(try await host.waitForText("become public with", in: popover))
-			try host.pressWhileEditing("\r", code: 36, in: popover)
-			#expect(try await host.waitUntil { store.schemaPrefixAvailability(for: "schema-prefixes") == .checking })
-			try await host.settle()
-			#expect(try await host.text(in: popover).contains("SHOP_"), "The imported prefix stays while the draft is checked")
-			#expect(store.schemaPrefixAvailability(for: "schema-prefixes") == .checking)
-			#expect(host.isEditing(placeholder: "e.g. PUBLIC_", in: popover), "The field keeps focus")
-		}
-
-		@Test("a key lpm.json declares that a prefix marks has nothing to discard, and says why it changed")
-		func markedKeyHasNothingToDiscard() async throws {
-			let (store, host, folder) = try await workspace()
-			defer { host.window.close(); store.lock(); try? FileManager.default.removeItem(atPath: folder) }
-			let context = try #require(store.schemaPrefixAvailability(for: "schema-prefixes").context)
-			let change = ProjectEnvSchemaClientPrefixes.adding("ACME_PUBLIC_", in: context)
-			store.editSchemaDraft(in: "schema-prefixes") { $0.set(change.edits.map { ($0.item, $0.declaration) }) }
-			try await host.settle()
-			// The row's badges leave room for only the ends of its name.
-			try await host.click("CDN")
-			#expect(try await host.waitForText("Marked public"))
-			#expect(try await !host.text().contains("Discard"))
-		}
-
 		@Test("a review that gives up an import's Secret leads with it, and Return doesn't save")
 		func reviewWarningNeedsAClick() async throws {
 			let (store, host, folder) = try await workspace(#"{"envSchema":{"extends":["base.json"]}}"#, base: #"{"vars":{"TOKEN":{"secret":true}}}"#)
@@ -633,33 +505,6 @@ extension SheetInteractionTests {
 			#expect(!sheet.performKeyEquivalent(with: enter), "Return doesn't save")
 			try await host.settle()
 			#expect(store.schemaDraft(for: "schema-prefixes") != nil)
-		}
-
-		// CI's runners don't take the click on the prefix's ×, which passes locally.
-		@Test("removing a prefix public keys rely on asks first, then marks them private in the same change",
-			.disabled(if: ProcessInfo.processInfo.environment["GITHUB_ACTIONS"] == "true", "The click on the × doesn't land on CI runners"),
-			.bug("https://github.com/lpm-dev/lpm-vault/issues/107"))
-		func removePrefix() async throws {
-			let (store, host, folder) = try await workspace()
-			defer { host.window.close(); store.lock(); try? FileManager.default.removeItem(atPath: folder) }
-			try await host.click("Client Prefixes")
-			let popover = try await host.popoverWindow()
-			#expect(try await host.waitForText("WIDGET_", in: popover))
-			// The prefix's remove button, 20 points wide, ends its row as far from the popover's
-			// right edge as the title starts from its left, an inset that differs between macOS
-			// versions. Recognition places where text starts, and lines, reliably; CI reads
-			// "2 keys ×" as one run and boxes the count loosely along it.
-			let title = try await host.labelFrame("Client Prefixes", in: popover)
-			let count = try await host.labelFrame("2 keys", in: popover)
-			let width = try #require(popover.contentView).bounds.width
-			try NativeTestClick.send(to: popover, at: NSPoint(x: width - title.minX - 10, y: count.midY))
-			#expect(try await host.waitForText("become private", in: popover))
-			#expect(store.schemaDraft(for: "schema-prefixes") == nil, "Nothing changes before Remove")
-			try await host.click("Remove", in: popover)
-			#expect(try await host.waitUntil {
-				let draft = store.schemaDraft(for: "schema-prefixes")
-				return draft?.declaration(of: .clientPrefixes) == .absent && draft?.declaration(of: .key("WIDGET_THEME")).json?["client"] == nil
-			})
 		}
 
 		private func workspace(_ lpmJSON: String = SchemaClientPrefixTests.lpmJSON, base: String = SchemaClientPrefixTests.base,

@@ -26,7 +26,11 @@ struct BackupRestoreTests {
 	}
 
 	/// A store on a Mac holding `local` projects, listed in its sidebar.
-	private func fixture(_ local: [String: [String: [String: String]]] = [:], keyBackend: (any KeychainStoreBackend)? = nil) throws -> Fixture {
+	private func fixture(
+		_ local: [String: [String: [String: String]]] = [:],
+		keyBackend: (any KeychainStoreBackend)? = nil,
+		codec: BackupEngine.Codec = TestBackupCodec.fast
+	) throws -> Fixture {
 		let folder = FileManager.default.temporaryDirectory.appending(path: "lpm-backup-restore-\(UUID().uuidString)", directoryHint: .isDirectory)
 		try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
 		let defaults = try #require(UserDefaults(suiteName: folder.lastPathComponent))
@@ -43,7 +47,8 @@ struct BackupRestoreTests {
 		let store = VaultStore(
 			keychainService: keychain, biometricService: biometric, apiService: MockAPIService(), preferences: defaults,
 			projectIconsDirectory: folder.appending(path: "icons", directoryHint: .isDirectory),
-			backupKeys: keyStore)
+			backupKeys: keyStore,
+			backupCodec: codec)
 		store.projects = local.keys.sorted().map { VaultProject(id: $0, name: $0, path: "", environments: local[$0] ?? [:]) }
 		store.isUnlocked = true
 		return Fixture(store: store, keychain: keychain, keys: keys, home: home, biometric: biometric, defaults: defaults, folder: folder)
@@ -56,15 +61,16 @@ struct BackupRestoreTests {
 		.init(vaultId: id, name: id, folder: folder, hidden: hidden, cliAccess: .automatic, environments: environments, sync: sync)
 	}
 
-	/// A backup file of `projects`, sealed by the engine.
+	/// A backup file of `projects`, sealed with `codec`.
 	private func backup(
-		_ projects: [BackupPayload.Project], app: BackupAppSection? = nil, keys: BackupKeys? = nil, in folder: URL
+		_ projects: [BackupPayload.Project], app: BackupAppSection? = nil, keys: BackupKeys? = nil, in folder: URL,
+		codec: BackupEngine.Codec = TestBackupCodec.fast
 	) throws -> URL {
 		let payload = BackupPayload(
 			createdAt: Date(timeIntervalSince1970: 1_761_171_075), producerVersion: "1.0.2", deviceName: "Studio", projects: projects, app: app,
 			keys: keys)
 		let encoded = try #require(payload.encoded())
-		let file = try BackupEngine.seal(payload: encoded.bytes, passphrase: Self.passphrase).get()
+		let file = try codec.seal(encoded.bytes, Self.passphrase).get()
 		let url = folder.appending(path: "backup-\(UUID().uuidString).lpmbackup")
 		try file.write(to: url)
 		return url
@@ -217,7 +223,7 @@ struct BackupRestoreTests {
 
 	@Test("a backup's sync keys are added where this Mac has none, so its synced projects sync, an organization's associated")
 	func syncKeysRestore() async throws {
-		let fixture = try fixture()
+		let fixture = try fixture(codec: .live)
 		defer { fixture.tearDown() }
 		let account = try personalRootAccount()
 		var keys = BackupKeys()
@@ -227,7 +233,7 @@ struct BackupRestoreTests {
 		let url = try backup([
 			project("personal", environments: ["default": ["A": "1"]], sync: Self.personalSync),
 			project("team", environments: ["default": ["B": "2"]], sync: Self.organizationSync),
-		], keys: keys, in: fixture.folder)
+		], keys: keys, in: fixture.folder, codec: .live)
 
 		let review = try await fixture.store.openBackup(at: url, passphrase: Self.passphrase)
 		#expect(
@@ -477,9 +483,9 @@ struct BackupRestoreTests {
 
 	@Test("a wrong passphrase, a file that isn't a backup, and a link each say what's wrong")
 	func openingFailures() async throws {
-		let fixture = try fixture()
+		let fixture = try fixture(codec: .live)
 		defer { fixture.tearDown() }
-		let url = try backup([project("vault-a", environments: ["default": ["TOKEN": "a"]])], in: fixture.folder)
+		let url = try backup([project("vault-a", environments: ["default": ["TOKEN": "a"]])], in: fixture.folder, codec: .live)
 		await #expect(throws: BackupRestoreFailure.engine(.wrongPassphrase)) {
 			try await fixture.store.openBackup(at: url, passphrase: Self.passphrase + " typo")
 		}

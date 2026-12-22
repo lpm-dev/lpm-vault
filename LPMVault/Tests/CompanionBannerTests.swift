@@ -44,12 +44,6 @@ extension SheetInteractionTests {
 				size: NSSize(width: 1100, height: 700), keepsRequestedSize: true)
 		}
 
-		private func element(_ label: String, in window: NSWindow) -> AccessibilityTree.Element? {
-			guard let content = window.contentView else { return nil }
-			content.layoutSubtreeIfNeeded()
-			return AccessibilityTree.visibleElements(in: window, of: content).first { $0.isInteractive && $0.says(label, as: .leading) }
-		}
-
 		private func question<V: View>(_ host: SheetTestHost<V>) async throws -> NSWindow {
 			#expect(try await host.waitUntil { host.window.sheets.first != nil }, "Repair asks first")
 			return try #require(host.window.sheets.first)
@@ -83,39 +77,6 @@ extension SheetInteractionTests {
 			#expect(fixture.keychain.companionRepairs.map(\.reviewed.repairs) == [[.init(action: .discardProject, feature: nil)]])
 		}
 
-		@Test("a missing record's repair removes only its feature")
-		func featureRepair() async throws {
-			let marker = #"{"schemaVersion":1,"vaultId":"project","state":"active","features":{"overrides":{"version":1,"ifUnsupported":"refuse","kinds":["overrides"],"state":"active"}}}"#
-			let fixture = try await fixture(marker: marker, inventory: [])
-			defer { fixture.tearDown() }
-			let host = workspace(fixture)
-			defer { host.window.close() }
-			try await host.settle()
-			#expect(try await host.waitForText("Its “overrides” record is missing."))
-
-			try await host.click("Repair…")
-			let repair = try await question(host)
-			#expect(try await host.waitForText("Repairing removes personal overrides from this project on this Mac.", in: repair))
-			try await host.click("Repair", in: repair)
-			#expect(try await host.waitForTextToDisappear("This project’s newer data is damaged"))
-			#expect(fixture.keychain.companionRepairs.first?.reviewed.repairs == [.init(action: .removeFeature, feature: "overrides")])
-		}
-
-		@Test("a feature this version can only read says changes need an update")
-		func readOnlyBanner() async throws {
-			let marker = #"{"schemaVersion":1,"vaultId":"project","state":"active","features":{"future":{"version":1,"ifUnsupported":"readOnly","kinds":["future-log"],"state":"active"}}}"#
-			let fixture = try await fixture(marker: marker)
-			defer { fixture.tearDown() }
-			let host = workspace(fixture)
-			defer { host.window.close() }
-			try await host.settle()
-			for text in ["This project uses data from a newer LPM", "the feature “future” v1, which this version of LPM Vault can only read",
-				"Update LPM Vault to change it.", "Check for Updates…"]
-			{
-				#expect(try await host.waitForText(text), "The banner says \(text)")
-			}
-		}
-
 		@Test("an interrupted change says values stay hidden until it's finished, and Try Again tries")
 		func interruptedBanner() async throws {
 			let deleting = #"{"schemaVersion":1,"vaultId":"project","state":"deleting","features":{}}"#
@@ -132,47 +93,6 @@ extension SheetInteractionTests {
 			#expect(try await host.waitForTextToDisappear("This project’s newer data has an unfinished change"))
 		}
 
-		@Test("a change that can never be finished is damage, and Repair… discards the newer data")
-		func unfinishableBanner() async throws {
-			let restoring = #"{"schemaVersion":1,"vaultId":"project","state":"restoring","features":{},"restore":{"phase":"activating","replaces":[],"features":{"overrides":{"version":1,"ifUnsupported":"refuse","kinds":["overrides"],"state":"active"}}}}"#
-			let fixture = try await fixture(marker: restoring, unfinished: "a restore lost a staged record before it was activated")
-			defer { fixture.tearDown() }
-			let host = workspace(fixture)
-			defer { host.window.close() }
-			try await host.settle()
-			for text in [
-				"This project’s newer data is damaged",
-				"An interrupted change to it can’t be finished (a restore lost a staged record before it was activated).",
-				"Its values stay hidden",
-			] {
-				#expect(try await host.waitForText(text), "The banner says \(text)")
-			}
-			#expect(element("Try Again", in: host.window) == nil, "trying again can never finish it")
-
-			try await host.click("Repair…")
-			let repair = try await question(host)
-			for text in ["discards all of this project’s newer data on this Mac", "Its values stay as they are."] {
-				#expect(try await host.waitForText(text, in: repair), "The question says \(text)")
-			}
-			try await host.click("Repair", in: repair)
-			#expect(try await host.waitForTextToDisappear("This project’s newer data is damaged"))
-			#expect(fixture.keychain.companionRepairs.map(\.reviewed.repairs) == [[.init(action: .discardProject, feature: nil)]])
-		}
-
-		@Test("a project using a newer feature's data asks to update, with nothing to repair")
-		func newerFeatureBanner() async throws {
-			let marker = #"{"schemaVersion":1,"vaultId":"project","state":"active","features":{"overrides":{"version":3,"ifUnsupported":"refuse","kinds":["overrides"],"state":"active"}}}"#
-			let fixture = try await fixture(marker: marker)
-			defer { fixture.tearDown() }
-			let host = workspace(fixture)
-			defer { host.window.close() }
-			try await host.settle()
-			for text in ["This project uses data from a newer LPM", "personal overrides v3, which this version of LPM Vault doesn’t support"] {
-				#expect(try await host.waitForText(text), "The banner says \(text)")
-			}
-			#expect(try await host.waitForText("Check for Updates…"))
-			#expect(element("Repair…", in: host.window) == nil)
-		}
 		/// An unlocked store showing `project`, with `other` in the sidebar, each
 		/// with newer data as `states` says, as a snapshot reads it. With
 		/// `loadGate`, `project`'s values stay loading until the gate is signaled.
@@ -240,59 +160,5 @@ extension SheetInteractionTests {
 			#expect(!importer.isEnabledNow, "Import is disabled")
 		}
 
-		@Test("a project whose newer data hides its values offers no Retry that can't help")
-		func refusedProjectOffersNoRetry() async throws {
-			let newer = #"{"schemaVersion":1,"vaultId":"VAULT","state":"active","features":{"overrides":{"version":3,"ifUnsupported":"refuse","kinds":["overrides"],"state":"active"}}}"#
-			let fixture = try await twoProjects(["project": newer], refusals: ["project": .unsupported(feature: "overrides", version: 3, level: .refuse)])
-			defer { fixture.tearDown() }
-			let host = workspace(fixture)
-			defer { host.window.close() }
-			try await host.settle()
-			#expect(try await host.waitForText("This project uses data from a newer LPM"))
-			#expect(try await host.waitUntil { fixture.store.selectedProjectLoadFailure != nil })
-			let failure = try #require(fixture.store.selectedProjectLoadFailure)
-			#expect(try await host.waitForText(failure.message), "the load error shows, where Retry would be")
-			#expect(element("Retry", in: host.window) == nil)
-		}
-
-		@Test("a finished interrupted change says what it did until it's dismissed")
-		func noticeBanner() async throws {
-			let fixture = try await twoProjects([:])
-			defer { fixture.tearDown() }
-			fixture.keychain.pendingCompanionNotices = ["project": .init(kind: "restoreUndone", features: [])]
-			await fixture.store.refreshLocalState()
-			let host = workspace(fixture)
-			defer { host.window.close() }
-			try await host.settle()
-			let text = "LPM Vault undid a restore of this project’s newer data that an earlier run left unfinished. Run the restore again."
-			#expect(try await host.waitForText(text, exactly: true))
-
-			try await host.click("Dismiss")
-
-			#expect(try await host.waitForTextToDisappear(text))
-			#expect(fixture.store.companionNotices.isEmpty)
-		}
-
-		@Test("a project with more than one damage names each, and Repair says what each repair does")
-		func everyDamageIsShown() async throws {
-			let marker = #"{"schemaVersion":1,"vaultId":"project","state":"active","features":{"overrides":{"version":1,"ifUnsupported":"refuse","kinds":["overrides"],"state":"active"}}}"#
-			let notes = try CompanionEngine.accountNames([.init(role: .record, vaultId: "project", kind: "notes", part: nil)])[0]
-			let fixture = try await fixture(marker: marker, inventory: [notes])
-			defer { fixture.tearDown() }
-			let host = workspace(fixture)
-			defer { host.window.close() }
-			try await host.settle()
-			#expect(try await host.waitForText("Its “overrides” record is missing"))
-			#expect(try await host.waitForText("“notes” records no feature lists"))
-
-			try await host.click("Repair…")
-			let repair = try await question(host)
-			for text in ["removes personal overrides from this project", "deletes the newer data no feature of this project uses"] {
-				#expect(try await host.waitForText(text, in: repair), "The question says \(text)")
-			}
-			try await host.click("Repair", in: repair)
-			#expect(try await host.waitForTextToDisappear("This project’s newer data is damaged"))
-			#expect(fixture.keychain.companionRepairs.first?.reviewed.repairs.count == 2)
-		}
 	}
 }

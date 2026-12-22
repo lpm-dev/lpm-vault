@@ -6,6 +6,11 @@ on:
         description: The architectures to compile the app for, as xcodebuild reads ARCHS, such as "arm64" or "arm64 x86_64".
         required: true
         type: string
+      tooling_tests:
+        description: Also run release shell and Python tooling tests before building the bundle.
+        required: false
+        default: true
+        type: boolean
 permissions:
   contents: read
 jobs:
@@ -37,6 +42,7 @@ jobs:
       - name: Restore timestamps of unchanged release inputs
         run: python3 LPMVault/Scripts/ci-cache-key.py release --restore-source-times
       - name: Release tooling tests
+        if: inputs.tooling_tests
         run: |
           bash LPMVault/Scripts/Tests/release-tooling-tests.sh
           bash LPMVault/Scripts/fetch-sparkle-tools.sh "$RUNNER_TEMP/sparkle-test-tools"

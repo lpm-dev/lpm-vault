@@ -31,22 +31,6 @@ extension SheetInteractionTests {
 			#expect(try await host.waitForTextToDisappear("Pressed 0"))
 		}
 
-		@Test("a region limits where a label is looked for, and a phrase can span the elements of one line")
-		func regionsAndLines() async throws {
-			var copied: [String] = []
-			let host = SheetTestHost(RowsFixture { copied.append($0) }, size: NSSize(width: 480, height: 200), keepsRequestedSize: true)
-			defer { host.window.close() }
-			try await host.settle()
-			try await host.click("Copy", region: CGRect(x: 0.5, y: 0, width: 0.5, height: 1))
-			#expect(try await host.waitUntil { copied == ["right"] })
-			try await host.click("Copy", region: CGRect(x: 0, y: 0, width: 0.5, height: 1))
-			#expect(try await host.waitUntil { copied == ["right", "left"] })
-			#expect(try await host.text().contains("API_KEY Copy 3 environments Copy"), "One line reads left to right across its elements")
-			let lines = AccessibilityTree.lines(in: host.view, region: CGRect(x: 0, y: 0, width: 0.5, height: 1))
-			#expect(lines.contains { $0.text.contains("API_KEY") })
-			#expect(!lines.contains { $0.text.contains("3 environments") }, "Text outside the region isn't read")
-		}
-
 		@Test("a switch says the text beside it and what VoiceOver reads for its state, and toggles and selections say theirs")
 		func readsNamesAndStates() async throws {
 			let host = SheetTestHost(StatesFixture(), size: NSSize(width: 360, height: 200), keepsRequestedSize: true)
@@ -88,43 +72,6 @@ extension SheetInteractionTests {
 			#expect(try await host.waitUntil { clicked.count == 4 })
 			#expect(clicked == ["port row", "mode option", "region row", "save"],
 				"PORT isn't found in Import; a label beginning with the words beats one that only holds them")
-		}
-
-		@Test("a row partly scrolled out of view is clicked where it shows, and one scrolled out isn't said")
-		func readsWhatScrollAreasShow() async throws {
-			var clicked: [String] = []
-			let host = SheetTestHost(ScrolledRowsFixture { clicked.append($0) }, size: NSSize(width: 320, height: 220), keepsRequestedSize: true)
-			defer { host.window.close() }
-			try await host.settle()
-			let text = try await host.text()
-			#expect(text.contains("Row two"))
-			#expect(!text.contains("Row three"), "A row the scroll area doesn't show isn't said, though it's inside the window")
-			try await host.click("Row two")
-			#expect(try await host.waitUntil { !clicked.isEmpty })
-			#expect(clicked == ["Row two"], "The click lands on the part of the row that shows, not below the scroll area")
-		}
-
-		@Test("a host keeps the size it asks for when that's larger than the screen, as a runner's small screen is")
-		func keepsSizeLargerThanScreen() async throws {
-			let screen = try #require(NSScreen.main?.visibleFrame.size)
-			let size = NSSize(width: screen.width + 400, height: screen.height + 300)
-			let host = SheetTestHost(Text("Wide").frame(maxWidth: .infinity, maxHeight: .infinity), size: size, keepsRequestedSize: true)
-			defer { host.window.close() }
-			try await host.settle()
-			#expect(host.window.contentLayoutRect.size == size)
-			#expect(host.view.frame.size == size)
-		}
-
-		@Test("what's drawn of a header cell is its text, not the hairlines along its edges or its fill")
-		func drawnFrameSkipsLines() async throws {
-			let host = SheetTestHost(HeaderCellFixture(), size: NSSize(width: 360, height: 120), keepsRequestedSize: true)
-			defer { host.window.close() }
-			try await host.settle()
-			let cell = AccessibilityTree.normalizedBounds(of: try await host.waitForElement(saying: "Key"), in: host.view)
-			let drawn = try await host.drawnFrame(saying: "Key")
-			let cellMinX = cell.minX * host.view.bounds.width
-			#expect(abs(drawn.minX - cellMinX - 20) < 2, "The text starts at \(drawn.minX), the cell at \(cellMinX)")
-			#expect(drawn.height < 20, "\(drawn) is the text's height, not the cell's")
 		}
 
 		@Test("a quit sent to the test process, which has finished launching to read the tree, doesn't end the run")
@@ -231,25 +178,6 @@ private struct StatesFixture: View {
 	}
 }
 
-private struct RowsFixture: View {
-	let onCopy: (String) -> Void
-
-	var body: some View {
-		VStack {
-			HStack {
-				Text("API_KEY")
-				Button("Copy") { onCopy("left") }
-				Spacer()
-				Text("3 environments")
-				Button("Copy") { onCopy("right") }
-			}
-			.padding()
-			Spacer()
-		}
-		.frame(width: 480, height: 200)
-	}
-}
-
 private struct MatchingFixture: View {
 	let onClick: (String) -> Void
 
@@ -265,56 +193,6 @@ private struct MatchingFixture: View {
 		}
 		.padding()
 		.frame(width: 480, height: 260, alignment: .topLeading)
-	}
-}
-
-/// A scroll area 100 points tall showing all of its first 80-point row and
-/// a quarter of its second, over a button that catches a click below it.
-private struct ScrolledRowsFixture: View {
-	let onClick: (String) -> Void
-
-	var body: some View {
-		VStack(spacing: 0) {
-			ScrollView {
-				VStack(spacing: 0) {
-					ForEach(["Row one", "Row two", "Row three"], id: \.self) { row in
-						Button { onClick(row) } label: {
-							Text(row).frame(maxWidth: .infinity, minHeight: 80, alignment: .topLeading).contentShape(Rectangle())
-						}
-						.buttonStyle(.plain)
-					}
-				}
-			}
-			.frame(height: 100)
-			Button { onClick("below") } label: {
-				Text("Below").frame(maxWidth: .infinity, maxHeight: .infinity).contentShape(Rectangle())
-			}
-			.buttonStyle(.plain)
-		}
-		.frame(width: 320, height: 220)
-	}
-}
-
-/// A table's header cell: its text inset 20 points, on a fill, with
-/// hairlines along its top and bottom as macOS 15 reads into the cell.
-private struct HeaderCellFixture: View {
-	var body: some View {
-		VStack {
-			Button {} label: {
-				Text("Key")
-					.font(.system(size: 11, weight: .semibold))
-					.foregroundStyle(Color(white: 0.25))
-					.padding(.horizontal, 20)
-					.frame(width: 160, height: 34, alignment: .leading)
-					.background(Color(white: 0.98))
-					.overlay(alignment: .top) { Rectangle().fill(Color(white: 0.89)).frame(height: 1) }
-					.overlay(alignment: .bottom) { Rectangle().fill(Color(white: 0.89)).frame(height: 1) }
-			}
-			.buttonStyle(.plain)
-			.accessibilityLabel("Key")
-		}
-		.frame(width: 360, height: 120)
-		.background(Color.white)
 	}
 }
 

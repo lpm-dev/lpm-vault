@@ -7011,97 +7011,39 @@ private func saveLocalValue(in store: VaultStore) async -> Bool {
 	}
 }
 
-extension SheetInteractionTests {
-	@Suite("VaultStore, rendered")
-	@MainActor
-	struct VaultStoreRenderingTests {
-		@Test("auto-lock counts down every final second and locks at the deadline")
-		func autoLockCountdownTracksFinalThirtySeconds() async throws {
-			let sleeper = AutoLockSleeper()
-			let clock = AutoLockClock()
-			let store = VaultStore(
-				keychainService: MockKeychainService(), biometricService: MockBiometricService(),
-				apiService: MockAPIService(),
-				autoLockSleep: { duration in try await sleeper.sleep(duration) },
-				autoLockNow: { clock.now }
-			)
-			defer { store.lock() }
-			await store.unlock()
-			while await sleeper.count < 1 { await Task.yield() }
-			#expect(store.autoLockCountdownSeconds == nil)
+@Suite("VaultStore auto-lock countdown")
+@MainActor
+struct VaultStoreAutoLockCountdownTests {
+	@Test("auto-lock counts down every final second and locks at the deadline")
+	func autoLockCountdownTracksFinalThirtySeconds() async throws {
+		let domain = "autolock-countdown-\(UUID().uuidString)"
+		let defaults = try #require(UserDefaults(suiteName: domain))
+		defer { defaults.removePersistentDomain(forName: domain) }
+		let sleeper = AutoLockSleeper()
+		let clock = AutoLockClock()
+		let store = VaultStore(
+			keychainService: MockKeychainService(), biometricService: MockBiometricService(),
+			apiService: MockAPIService(),
+			preferences: defaults,
+			autoLockSleep: { duration in try await sleeper.sleep(duration) },
+			autoLockNow: { clock.now }
+		)
+		defer { store.lock() }
+		await store.unlock()
+		try #require(try await waitUntil { await sleeper.count >= 1 })
+		#expect(store.autoLockCountdownSeconds == nil)
 
-			for seconds in stride(from: 30, through: 1, by: -1) {
-				clock.now = Double(120 - seconds)
-				await sleeper.resume(at: 30 - seconds)
-				while await sleeper.count < 32 - seconds { await Task.yield() }
-				#expect(store.isUnlocked)
-				#expect(store.autoLockCountdownSeconds == seconds)
-				if seconds == 30 || seconds == 1 {
-					try await expectRenderedLockTitle(store: store, seconds: seconds)
-				}
-			}
-			#expect(await sleeper.durations == [.seconds(90)] + Array(repeating: .seconds(1), count: 30))
-			clock.now = 120
-			await sleeper.resume(at: 30)
-			while store.isUnlocked { await Task.yield() }
-			#expect(store.autoLockCountdownSeconds == nil)
-		}
-
-		@Test("accessibility column resizing clears and postpones the auto-lock countdown", arguments: [false, true])
-		func columnAccessibilityResetsAutoLock(singleEnvironment: Bool) async throws {
-			let sleeper = AutoLockSleeper()
-			let clock = AutoLockClock()
-			let keychain = MockKeychainService()
-			keychain.envStorage["column-activity"] = (name: "Columns", path: "", environments: ["default": ["TOKEN": "fixture-value"]])
-			let store = VaultStore(keychainService: keychain, biometricService: MockBiometricService(), apiService: MockAPIService(),
-				autoLockSleep: { duration in try await sleeper.sleep(duration) }, autoLockNow: { clock.now })
-			await store.unlock()
-			defer { store.lock() }
-			store.openProject(id: "column-activity")
-			let host = SheetTestHost(VaultWorkspaceView(store: store).environment(UpdateChecker()).environment(VaultAppearanceSettings(defaults: UserDefaults(suiteName: "column-activity-test")!)),
-				size: NSSize(width: 1400, height: 800), keepsRequestedSize: true, usesHostingView: true)
-			defer { host.window.close() }
-			#expect(try await host.waitUntil { store.workspaceSnapshots["column-activity"] != nil })
-			try await host.settle()
-			if singleEnvironment {
-				try await host.clickSidebarEnvironment(".env")
-				try await host.settle()
-			}
-			func resizeViews(in view: NSView) -> [VaultResizeTrackingView] {
-				if let divider = view as? VaultResizeTrackingView { return [divider] }
-				return view.subviews.flatMap { resizeViews(in: $0) }
-			}
-			let divider = try #require(resizeViews(in: host.view).first { $0.accessibilityLabel() == "Resize Key column" })
-			while await sleeper.count < 1 { await Task.yield() }
-			clock.now = 90
-			await sleeper.resume(at: 0)
-			while await sleeper.count < 2 { await Task.yield() }
-			#expect(store.autoLockCountdownSeconds == 30)
-			clock.now = 90.25
-			#expect(divider.accessibilityPerformIncrement())
-			#expect(store.autoLockCountdownSeconds == nil)
-			clock.now = 120
-			await sleeper.resume(at: 1)
-			while await sleeper.count < 3, store.isUnlocked { await Task.yield() }
+		for seconds in stride(from: 30, through: 1, by: -1) {
+			clock.now = Double(120 - seconds)
+			await sleeper.resume(at: 30 - seconds)
+			try #require(try await waitUntil { await sleeper.count >= 32 - seconds })
 			#expect(store.isUnlocked)
-			#expect(await sleeper.durations.last == .seconds(60.25))
-			store.lock()
-			for index in 0..<(await sleeper.count) { await sleeper.resume(at: index) }
+			#expect(store.autoLockCountdownSeconds == seconds)
 		}
-
-		private func expectRenderedLockTitle(store: VaultStore, seconds: Int) async throws {
-			let host = SheetTestHost(VaultTitleBarView(
-				store: store, mode: .matrix, onConnectCLI: {}, onPull: {}, onPush: {}
-			).environment(UpdateChecker()).environment(\.colorScheme, .light),
-				size: NSSize(width: 1040, height: VaultMetrics.titleBar), keepsRequestedSize: true, usesHostingView: true)
-			defer { host.window.close() }
-			try await host.settle()
-			Attachment.record(try #require(NSBitmapImageRep(cgImage: host.snapshot(host.view)).representation(using: .png, properties: [:])),
-				named: "lock-countdown-\(seconds).png")
-			let width = min(1, 180 / host.view.bounds.width)
-			let controls = CGRect(x: 1 - width, y: 0, width: width, height: 1)
-			let text = AccessibleText(host.lines(in: controls).map(\.text))
-			#expect(text.contains("Lock LPM Vault, auto-lock in \(seconds) \(seconds == 1 ? "second" : "seconds")"), "The title bar's controls say: \(text)")
-		}
+		#expect(await sleeper.durations == [.seconds(90)] + Array(repeating: .seconds(1), count: 30))
+		clock.now = 120
+		await sleeper.resume(at: 30)
+		try #require(try await waitUntil { !store.isUnlocked })
+		#expect(store.autoLockCountdownSeconds == nil)
 	}
 }

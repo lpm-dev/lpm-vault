@@ -51,6 +51,7 @@ jobs:
       - name: Restore timestamps of unchanged Swift inputs
         run: python3 LPMVault/Scripts/ci-cache-key.py swift --restore-source-times
       - name: Build Swift tests
+        id: build
         run: swift build --build-tests --package-path LPMVault --disable-index-store --disable-automatic-resolution -Xswiftc -warnings-as-errors
       - name: Record Swift build input timestamps
         run: python3 LPMVault/Scripts/ci-cache-key.py swift --record-source-times
@@ -66,6 +67,9 @@ jobs:
         run: |
           bash LPMVault/Scripts/swift-test-watchdog.sh --package-path LPMVault/AgentPackage --disable-index-store -Xswiftc -warnings-as-errors
           bash LPMVault/Scripts/swift-test-watchdog.sh --package-path LPMVault/RelayPackage --disable-index-store -Xswiftc -warnings-as-errors
+      - name: Swift tests on a one-thread cooperative pool
+        if: "!cancelled() && steps.build.outcome == 'success' && inputs.cooperative"
+        run: bash LPMVault/Scripts/Tests/cooperative-executor-tests.sh
       - name: Preserve failed test diagnostics
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
@@ -76,9 +80,6 @@ jobs:
             ${{ runner.temp }}/ui-snapshots/*
           if-no-files-found: ignore
           retention-days: 7
-      - name: Swift tests on a one-thread cooperative pool
-        if: inputs.cooperative
-        run: bash LPMVault/Scripts/Tests/cooperative-executor-tests.sh
       - name: Save Swift dependencies and intermediates
       # The merge queue's branch is gone once its run ends, so a cache saved
       # from it could never be restored.

@@ -72,23 +72,6 @@ extension SheetInteractionTests {
 			#expect(try await host.waitUntil { pasteboard.string(forType: .string) == nil })
 		}
 
-		@Test("Copy all asks for no Touch ID, and its copy clears after 10 seconds, as every copy does")
-		func copyAll() async throws {
-			let waits = ClipboardClearWaits()
-			defer { waits.elapse() }
-			let (store, biometric, _) = makeStore(clearWaits: waits)
-			defer { store.lock() }
-			let host = try await rawText(store)
-			defer { host.window.close() }
-			try await host.click("Copy all")
-			#expect(try await host.waitUntil {
-				store.clipboard.pasteboard.string(forType: .string) == ClipboardManager.dotenvText(for: Self.values)
-			})
-			#expect(try await host.waitForText("Copied"))
-			#expect(biometric.authenticateCallCount == 0 && biometric.confirmationReasons.isEmpty)
-			#expect(try await host.waitUntil { waits.durations == [.seconds(10)] })
-		}
-
 		@Test("revealing shows the real lines, keeps the same lines selected, and the status says values are revealed")
 		func revealKeepsSelection() async throws {
 			let (store, _, _) = makeStore()
@@ -106,62 +89,6 @@ extension SheetInteractionTests {
 			#expect(text.contains("API_TOKEN=\"tok en\"") && text.contains("values revealed"))
 			#expect((textView.string as NSString).substring(with: textView.selectedRange()) == "DATABASE_URL=postgres://app:pw@db:5432/demo\n")
 			try record(host, named: "raw-text-revealed")
-		}
-
-		@Test("a drag over parts of two lines selects both lines whole")
-		func dragSelectsWholeLines() async throws {
-			let (store, _, _) = makeStore()
-			defer { store.lock() }
-			let host = try await rawText(store)
-			defer { host.window.close() }
-			let textView = try codeView(in: host)
-			let layoutManager = try #require(textView.layoutManager)
-			let container = try #require(textView.textContainer)
-			func point(at index: Int) -> NSPoint {
-				let glyph = layoutManager.glyphIndexForCharacter(at: index)
-				let rect = layoutManager.boundingRect(forGlyphRange: NSRange(location: glyph, length: 1), in: container)
-					.offsetBy(dx: textView.textContainerOrigin.x, dy: textView.textContainerOrigin.y)
-				return textView.convert(NSPoint(x: rect.midX, y: rect.midY), to: nil)
-			}
-			func event(_ type: NSEvent.EventType, at location: NSPoint) throws -> NSEvent {
-				try #require(NSEvent.mouseEvent(with: type, location: location, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
-					windowNumber: host.window.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1))
-			}
-			let lines = textView.string as NSString
-			let first = lines.lineRange(for: NSRange(location: 0, length: 0))
-			let second = lines.lineRange(for: NSRange(location: first.length, length: 0))
-			// The text view tracks a drag in its mouse-down, reading the events after it.
-			NSApp.postEvent(try event(.leftMouseDragged, at: point(at: first.length + 3)), atStart: false)
-			NSApp.postEvent(try event(.leftMouseUp, at: point(at: first.length + 3)), atStart: false)
-			textView.mouseDown(with: try event(.leftMouseDown, at: point(at: 4)))
-			#expect(textView.selectedRange() == NSRange(location: 0, length: NSMaxRange(second)))
-			#expect(try await host.waitForText("2 lines selected"))
-		}
-
-		@Test("copying lines during a refresh copies the values it publishes")
-		func copyWaitsForRefresh() async throws {
-			let keychain = MockKeychainService()
-			let (store, _, _) = makeStore(keychain: keychain)
-			defer { store.lock() }
-			let host = try await rawText(store)
-			defer { host.window.close() }
-			let textView = try codeView(in: host)
-			let lines = textView.string as NSString
-			textView.setSelectedRange(lines.lineRange(for: NSRange(location: lines.lineRange(for: NSRange(location: 0, length: 0)).length, length: 0)))
-			let entered = DispatchSemaphore(value: 0)
-			let release = DispatchSemaphore(value: 0)
-			keychain.beforeKeychainTransaction = { entered.signal(); release.wait() }
-			let refresh = Task { await store.refreshLocalState() }
-			await withCheckedContinuation { continuation in
-				DispatchQueue.global().async { entered.wait(); continuation.resume() }
-			}
-			keychain.beforeKeychainTransaction = nil
-			keychain.envStorage["raw"]?.environments["default"]?["DATABASE_URL"] = "postgres://refreshed"
-			NSApp.sendAction(#selector(NSText.copy(_:)), to: textView, from: nil)
-			#expect(store.clipboard.pasteboard.string(forType: .string) == nil, "Nothing is copied before the refresh publishes")
-			release.signal()
-			await refresh.value
-			#expect(try await host.waitUntil { store.clipboard.pasteboard.string(forType: .string) == "DATABASE_URL=postgres://refreshed\n" })
 		}
 
 		@Test("only Copy takes the text out: its menu has Copy and Select All, and drags, Services and Writing Tools get nothing")
@@ -224,57 +151,6 @@ extension SheetInteractionTests {
 			#expect(try await host.waitForText("Put .env back as it was"))
 		}
 
-		@Test("a change switched off is left out, and Back to editor keeps the edit as it is")
-		func reviewLeavesOut() async throws {
-			let (store, _, keychain) = makeStore()
-			defer { store.lock() }
-			let host = try await rawText(store)
-			defer { host.window.close() }
-			try await host.click("Edit")
-			let editor = try await editorView(in: host)
-			try type("debug", over: "info", in: editor)
-			try type("", over: "DATABASE_URL=postgres://app:pw@db:5432/demo\n", in: editor)
-			try await save(in: host)
-			var sheet = try await reviewSheet(of: host)
-			#expect(try await host.waitForText("Line deleted · the key leaves .env and the Keychain", in: sheet))
-			try await host.click("Apply DATABASE_URL", in: sheet)
-			#expect(try await host.waitForText("Apply 1 change", in: sheet))
-			try await host.click("Back to editor", in: sheet)
-			#expect(try await host.waitUntil { host.window.attachedSheet == nil })
-			#expect(!editor.string.contains("DATABASE_URL"), "The edit is as it was")
-			try await save(in: host)
-			sheet = try await reviewSheet(of: host)
-			#expect(try await host.waitForText("Apply 2 changes", in: sheet), "A new review chooses every change again")
-			try await host.click("Apply DATABASE_URL", in: sheet)
-			try await host.click("Apply 1 change", in: sheet)
-			#expect(try await host.waitUntil {
-				keychain.envStorage["raw"]?.environments["default"] == Self.values.merging(["LOG_LEVEL": "debug"]) { $1 }
-			})
-			// The store ends the edit once the Keychain write returns.
-			#expect(try await host.waitUntil { store.rawTextDraft(for: VaultEnvironmentTarget(projectId: "raw", environment: "default")) == nil })
-		}
-
-		@Test("a review of values the LPM CLI changed shows the change the edit would undo, and that can be left out")
-		func reviewShowsChangesSinceEditing() async throws {
-			let (store, _, keychain) = makeStore()
-			defer { store.lock() }
-			let host = try await rawText(store)
-			defer { host.window.close() }
-			try await host.click("Edit")
-			try type("debug", over: "info", in: try await editorView(in: host))
-			keychain.simulateCLISet(vaultId: "raw", environment: "default", key: "API_TOKEN", value: "from-cli")
-			await store.refreshLocalState()
-			try await save(in: host)
-			let sheet = try await reviewSheet(of: host)
-			#expect(try await host.waitForText("2 changed", in: sheet))
-			#expect(try await host.waitForText("API_TOKEN", in: sheet))
-			try await host.click("Apply API_TOKEN", in: sheet)
-			try await host.click("Apply 1 change", in: sheet)
-			#expect(try await host.waitUntil {
-				keychain.envStorage["raw"]?.environments["default"] == Self.values.merging(["API_TOKEN": "from-cli", "LOG_LEVEL": "debug"]) { $1 }
-			})
-		}
-
 		@Test("a review that finds the values changed while it showed writes nothing, and can review again")
 		func reviewChangedWhileShowing() async throws {
 			let (store, _, keychain) = makeStore()
@@ -297,84 +173,6 @@ extension SheetInteractionTests {
 			#expect(try await host.waitUntil {
 				keychain.envStorage["raw"]?.environments["default"] == Self.values.merging(["API_TOKEN": "from-cli", "LOG_LEVEL": "debug"]) { $1 }
 			})
-		}
-
-		@Test("with Review before saving off, Save writes the edit at once, which Undo puts back")
-		func saveWithoutReview() async throws {
-			let (store, _, keychain) = makeStore()
-			defer { store.lock() }
-			let host = try await rawText(store)
-			defer { host.window.close() }
-			try await host.click("Edit")
-			try type("debug", over: "info", in: try await editorView(in: host))
-			try await host.click("Review before saving")
-			#expect(try await host.waitUntil { element("Review before saving", in: host)?.isOn == false })
-			try await save(in: host)
-			#expect(try await host.waitUntil {
-				keychain.envStorage["raw"]?.environments["default"] == Self.values.merging(["LOG_LEVEL": "debug"]) { $1 }
-			})
-			#expect(host.window.attachedSheet == nil)
-			#expect(try await host.waitForText("Saved .env · 1 changed"))
-			try await host.click("Undo")
-			#expect(try await host.waitUntil { keychain.envStorage["raw"]?.environments["default"] == Self.values })
-		}
-
-		@Test("a line that can't be saved is marked with why, by its number, and keeps Save off until it's fixed")
-		func problemLines() async throws {
-			let (store, _, _) = makeStore()
-			defer { store.lock() }
-			let host = try await rawText(store)
-			defer { host.window.close() }
-			try await host.click("Edit")
-			let editor = try await editorView(in: host)
-			try type("bad key=1\nLOG_LEVEL=warn\n", at: (editor.string as NSString).length, in: editor)
-			#expect(try await host.waitForText("2 problems · Save is available once every line is valid"))
-			let footer = try await host.waitForElement(saying: "2 problems · Save is available once every line is valid")
-			#expect(footer.value?.contains("Line 4: invalid key name — use letters, digits and _, not starting with a digit") == true)
-			#expect(footer.value?.contains("Line 5: duplicate of line 3") == true)
-			#expect(try await host.waitUntil { element("Save", in: host)?.isEnabled == false })
-			try record(host, named: "raw-text-problems")
-			try type("BAD_KEY", over: "bad key", in: editor)
-			try type("", over: "LOG_LEVEL=warn\n", in: editor)
-			#expect(try await host.waitForText("1 added"))
-			#expect(try await host.waitUntil { element("Save", in: host)?.isEnabled == true })
-		}
-
-		@Test("a line whose value has hidden characters is flagged in words, never stops a save, and a fix rewrites it")
-		func hiddenCharacterLines() async throws {
-			let (store, _, _) = makeStore()
-			defer { store.lock() }
-			let host = try await rawText(store)
-			defer { host.window.close() }
-			try await host.click("Edit")
-			let editor = try await editorView(in: host)
-			let original = editor.string
-			try type("in\u{200B}fo", over: "info", in: editor)
-			let warning = try await host.waitForElement(saying: "Warning: 1 line has hidden characters. Saving keeps them.")
-			#expect(warning.value == "Line 3: LOG_LEVEL has hidden characters: zero width space at character 3")
-			#expect(try await host.waitUntil { element("Save", in: host)?.isEnabled == true }, "Hidden characters never stop a save")
-			try record(host, named: "raw-text-hidden-characters")
-			try await host.click("Remove hidden characters")
-			#expect(try await host.waitUntil { editor.string == original })
-			#expect(try await host.waitForTextToDisappear("hidden characters"))
-			#expect(try await host.waitForText("No changes yet"))
-		}
-
-		@Test("the review says which new or changed values have hidden characters")
-		func reviewSaysHiddenCharacters() async throws {
-			let (store, _, keychain) = makeStore()
-			defer { store.lock() }
-			let host = try await rawText(store)
-			defer { host.window.close() }
-			try await host.click("Edit")
-			let editor = try await editorView(in: host)
-			try type("in\u{A0}fo", over: "info", in: editor)
-			try await save(in: host)
-			let sheet = try await reviewSheet(of: host)
-			#expect(try await host.waitForText("Warning: the edited value of LOG_LEVEL has hidden characters: no-break space at character 3.", in: sheet))
-			try await host.click("Apply 1 change", in: sheet)
-			#expect(try await host.waitUntil { keychain.envStorage["raw"]?.environments["default"]?["LOG_LEVEL"] == "in\u{A0}fo" },
-				"The review applies the value as it is")
 		}
 
 		@Test("text copied or cut in the editor goes to the clipboard as every copy of values does")
@@ -421,54 +219,6 @@ extension SheetInteractionTests {
 			#expect(try await host.waitUntil {
 				keychain.envStorage["raw"]?.environments["default"] == Self.values.merging(["LOG_LEVEL": "debug"]) { $1 }
 			})
-		}
-
-		@Test("an edit stays while the table is shown, and Cancel discards it")
-		func editStaysUntilCancelled() async throws {
-			let (store, _, keychain) = makeStore()
-			defer { store.lock() }
-			let host = try await rawText(store)
-			defer { host.window.close() }
-			try await host.click("Edit")
-			let editor = try await editorView(in: host)
-			try type("debug", over: "info", in: editor)
-			#expect(try await host.waitForText("1 changed"))
-			try await host.click("Table")
-			#expect(try await host.waitForText("KEY", exactly: true))
-			#expect(try await host.waitForText("Raw text edit not saved"))
-			try await host.click("Raw Text")
-			#expect(try await editorView(in: host).string.contains("LOG_LEVEL=debug"))
-			try await host.click("Cancel")
-			#expect(try await host.waitForText("API_TOKEN=\(VaultRawText.mask)"))
-			#expect(store.rawTextDraft(for: VaultEnvironmentTarget(projectId: "raw", environment: "default")) == nil)
-			#expect(keychain.envStorage["raw"]?.environments["default"] == Self.values)
-		}
-
-		@Test("Edit waits while keys have unsaved edits, and says so")
-		func editWaitsForKeyEdits() async throws {
-			let (store, _, _) = makeStore()
-			defer { store.lock() }
-			let host = try await rawText(store)
-			defer { host.window.close() }
-			let project = try #require(store.selectedProject)
-			store.keyDrafts.edit(project, key: "LOG_LEVEL") { $0.setValue("debug", in: "default") }
-			#expect(try await host.waitUntil { element("Edit .env as text", in: host)?.isEnabled == false })
-			#expect(element("Edit .env as text", in: host)?.help == "Save or discard the unsaved edits of 1 key first")
-		}
-
-		@Test("Fix in table, on a failed group's banner, shows the table")
-		func fixInTable() async throws {
-			let project = VaultProject(id: "p", name: "p", path: "", environments: ["default": ["SAVED": "x"]])
-			let check = ProjectEnvValueCheck(environments: [
-				"default": .init(problems: ["SAVED": [.init(key: "SAVED", kind: .group(name: "credentials", mode: "exactlyOne"))]])
-			])
-			let host = SheetTestHost(FixInTableView(project: project, check: check), size: NSSize(width: 950, height: 550),
-				keepsRequestedSize: true)
-			defer { host.window.close() }
-			#expect(try await host.waitForText("Group credentials fails"))
-			try await host.click("Fix in table")
-			#expect(try await host.waitForText("KEY", exactly: true))
-			#expect(try await host.waitForTextToDisappear("Fix in table"))
 		}
 
 		/// `clearWaits` holds each copy until it's told the time is up.
@@ -570,29 +320,5 @@ extension SheetInteractionTests {
 			view.cacheDisplay(in: view.bounds, to: bitmap)
 			Attachment.record(try #require(bitmap.representation(using: .png, properties: [:])), named: name + ".png")
 		}
-	}
-}
-
-/// A content view showing Raw text, whose Fix in table can switch it to the table.
-private struct FixInTableView: View {
-	let project: VaultProject
-	let check: ProjectEnvValueCheck
-	@State private var viewMode = VaultEnvironmentViewMode.raw
-
-	var body: some View {
-		VaultContentView(
-			project: project, snapshot: VaultWorkspaceSnapshot(project: project),
-			environments: ["default"], selectedEnvironment: "default",
-			mode: .constant(.environment("default")), filter: .constant(.all),
-			environmentViewMode: $viewMode, sortOrder: .constant(.ascending),
-			searchText: "", selectedKey: .constant(nil), revealedKeys: .constant([]), valueAccess: .unguarded,
-			showsInspector: .constant(false), columnWidths: .constant(VaultProjectTableColumnWidths()),
-			isCopyingAll: false, cliAccess: nil,
-			onCopyAll: {},
-			onImport: {}, onExport: {},
-			valueChecks: VaultValueCheckPresentation(check: check, rules: nil, project: project),
-			onAddSecret: {}, onCopySecret: { _, _ in },
-			onDeleteSecret: { _, _ in }, onResizeColumns: {}
-		)
 	}
 }

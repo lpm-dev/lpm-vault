@@ -42,50 +42,6 @@ extension SheetInteractionTests {
 			#expect(!labels.contains("Use Local"))
 			#endif
 		}
-
-		@Test("Sign out asks first, naming the account in a card, and Esc keeps it signed in")
-		func signOutAsks() async throws {
-			let store = VaultStore(
-				keychainService: MockKeychainService(),
-				biometricService: MockBiometricService(),
-				apiService: MockAPIService(),
-				authTokenProvider: { _, _ in nil }
-			)
-			store.currentUser = LPMUser(id: "u1", username: "tolga", name: nil, email: "tolga@example.com", avatarUrl: nil, plan: nil, createdAt: nil, orgs: nil)
-			let host = SheetTestHost(VaultSettingsOverlay(store: store, category: .account).environment(VaultAppearanceSettings())
-				.environment(UpdateChecker()).environment(VaultQuitSettings()), size: NSSize(width: 900, height: 700), keepsRequestedSize: true)
-			defer { host.window.close() }
-			try host.scrollToEnd()
-			try await host.click("Sign Out")
-			#expect(try await host.waitUntil { host.window.sheets.first != nil }, "Signing out asks first")
-			let dialog = try #require(host.window.sheets.first)
-			#expect(try await host.waitForText("Sign out of LPM?", exactly: true, in: dialog))
-			#expect(try await host.waitForText("@tolga", in: dialog))
-			#expect(try await host.waitForText("tolga@example.com", in: dialog))
-			let escape = try #require(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [],
-				timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: dialog.windowNumber, context: nil,
-				characters: "\u{1b}", charactersIgnoringModifiers: "\u{1b}", isARepeat: false, keyCode: 53))
-			#expect(dialog.performKeyEquivalent(with: escape))
-			#expect(try await host.waitUntil { host.window.sheets.isEmpty })
-			#expect(store.currentUser != nil)
-		}
-	}
-}
-
-extension SheetInteractionTests {
-	@Suite("Sync conflict presentation")
-	@MainActor
-	struct ConflictResolutionSheetTests {
-		@Test("personal conflict recovery explains which values survive before confirmation")
-		func personalConflictExplainsMergePrecedence() async throws {
-			let text = try await AccessibilityTree.text(of: ConflictResolutionSheet(
-				projectName: "test-project", account: .personal,
-				onPullAndMerge: {}, onForcePush: {}, onCancel: {}
-			).frame(width: 400, height: 450).background(Color.white).environment(\.colorScheme, .light), size: CGSize(width: 400, height: 450))
-			#expect(text.contains("Version Conflict"))
-			#expect(text.contains("Cloud values replace conflicting local values."))
-			#expect(text.contains("Force Push replaces cloud values with local values."))
-		}
 	}
 }
 

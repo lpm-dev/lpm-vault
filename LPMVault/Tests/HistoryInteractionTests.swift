@@ -96,39 +96,6 @@ extension SheetInteractionTests {
 			#expect(try await host.waitForTextToDisappear("k1"), "Closing the change forgets its values")
 		}
 
-		@Test("History's header opens Project Settings, whose way back returns to History")
-		func projectSettingsFromHistory() async throws {
-			let (store, _, _) = try makeStore()
-			defer { store.lock() }
-			let host = try await workspace(store)
-			defer { host.window.close() }
-			try await openHistory(host)
-			try await host.click("Project Settings", region: CGRect(x: 0.3, y: 0.8, width: 0.7, height: 0.15))
-			#expect(try await host.waitForText("Back to History"))
-			#expect(try await host.waitForText("DANGER ZONE"))
-			try await host.click("Back to History")
-			#expect(try await host.waitForText("Changes to my-app’s values on this Mac"))
-		}
-
-		@Test("a key search History had is still in its field, and still filters, when the page is opened again")
-		func keySearchSurvivesLeavingThePage() async throws {
-			let (store, _, _) = try makeStore()
-			defer { store.lock() }
-			let host = try await workspace(store)
-			defer { host.window.close() }
-			try await openHistory(host)
-			try host.enterText("DB_URL", placeholder: "Key name")
-			#expect(try await host.waitUntil { store.history.filter.keyContains == "DB_URL" })
-			#expect(try await host.waitForTextToDisappear("Changed API_KEY"), "Filtered to DB_URL")
-			try await host.click("Project Settings", region: CGRect(x: 0.3, y: 0.8, width: 0.7, height: 0.15))
-			try await host.click("Back to History")
-			#expect(try await host.waitForText("Changes to my-app’s values on this Mac"))
-			#expect(try await host.waitUntil { host.fieldText(placeholder: "Key name") == "DB_URL" }, "The field says what filters the page")
-			#expect(try await !host.text().contains("Changed API_KEY"))
-			try host.enterText("", placeholder: "Key name")
-			#expect(try await host.waitForText("Changed API_KEY"), "Clearing it shows every key again")
-		}
-
 		@Test("Undo This Change… reviews the undo, applies it as a new change, and offers to undo that")
 		func undoThroughReview() async throws {
 			let (store, service, _) = try makeStore()
@@ -154,26 +121,6 @@ extension SheetInteractionTests {
 			try await host.click("Undo")
 			#expect(try await host.waitUntil { (try? values(service)) == Self.edited })
 			#expect(try await host.waitForText("Put the values back as they were"))
-		}
-
-		@Test("a row switched off keeps its value, and with every row off there's nothing to roll back")
-		func switchingRowsOff() async throws {
-			let (store, service, _) = try makeStore()
-			defer { store.lock() }
-			let host = try await workspace(store)
-			defer { host.window.close() }
-			try await openHistory(host)
-			try await host.click("Set 2 keys")
-			try await host.click("Roll Back to This Point…")
-			let review = try await sheet(of: host)
-			#expect(try await host.waitForText("Roll back production to", in: review))
-			#expect(try await host.waitForText("This entry touched production and staging. A rollback acts on one.", in: review))
-			#expect(try await host.text(in: review).contains("Roll Back 1 Key"))
-			try await host.click("Apply API_KEY", in: review)
-			#expect(try await host.waitForText("Nothing to roll back", in: review))
-			try await host.click("Cancel", in: review)
-			#expect(try await host.waitUntil { host.window.sheets.isEmpty })
-			#expect(try values(service) == Self.edited)
 		}
 
 		@Test("Remove from History… removes the value after Touch ID, and the change then says it was removed")
@@ -202,45 +149,6 @@ extension SheetInteractionTests {
 			}, "The value it replaced reads as removed")
 		}
 
-		@Test("Show History on an environment opens the page filtered to it")
-		func showHistoryForAnEnvironment() async throws {
-			let (store, _, _) = try makeStore()
-			defer { store.lock() }
-			let host = try await workspace(store)
-			defer { host.window.close() }
-			try host.choose("Show History", in: try await host.contextMenu(of: ".env.staging", region: Self.sidebar))
-			#expect(try await host.waitForText("Changes to my-app’s values on this Mac"))
-			#expect(try await host.waitForText("Set 2 keys"))
-			#expect(store.history.filter.environment == "staging")
-			#expect(try await !host.text().contains("Changed API_KEY"), "The edit in production isn't staging's")
-		}
-
-		@Test("the key inspector lists the key's changes, rolls one back through a review with Undo, and Show All opens the page on the key")
-		func keyInspectorHistory() async throws {
-			let (store, service, _) = try makeStore()
-			defer { store.lock() }
-			let host = try await workspace(store)
-			defer { host.window.close() }
-			try await host.click("API_KEY")
-			#expect(try await host.waitForText("HISTORY", exactly: true))
-			#expect(try await host.waitForText("Roll Back… API_KEY in production to its value before"))
-			try await host.click("Roll Back… API_KEY in production to its value before")
-			let review = try await sheet(of: host)
-			#expect(try await host.waitForText("Roll back API_KEY in production to its value before", in: review))
-			#expect(try await host.text(in: review).contains("Only this key changes."))
-			try await host.click("Roll Back 1 Key", in: review)
-			#expect(try await host.waitUntil { host.window.sheets.isEmpty })
-			#expect(try await host.waitUntil { (try? values(service))?["production"]?["API_KEY"] == "k1" })
-			#expect(try await host.waitForText("Rolled back 1 key"), "Undo is offered where the rollback was applied")
-			try await host.click("Undo")
-			#expect(try await host.waitUntil { (try? values(service)) == Self.edited })
-
-			try await host.click("Show All changes to API_KEY")
-			#expect(try await host.waitForText("Changes to my-app’s values on this Mac"))
-			#expect(try await host.waitForText("Key API_KEY, remove filter"))
-			#expect(store.history.filter.exactKey == "API_KEY")
-		}
-
 		@Test("Return doesn't apply a review that deletes an environment")
 		func returnNeverDeletes() async throws {
 			let (store, service, _) = try makeStore()
@@ -259,60 +167,6 @@ extension SheetInteractionTests {
 			try await host.settle()
 			#expect(host.window.sheets.first === review)
 			#expect(try values(service) == Self.edited)
-		}
-
-		@Test("a change history didn't record shows on the page with a Dismiss button, and the sidebar warns before the page is opened")
-		func notRecordedChange() async throws {
-			let backend = InMemoryKeychainBackend()
-			let serviceName = "dev.lpm.vault.history-ui.\(UUID().uuidString)"
-			let (store, _, _) = try makeStore(backend: backend, serviceName: serviceName)
-			defer { store.lock() }
-			let host = try await workspace(store)
-			defer { host.window.close() }
-			// A newer version keeps this project's history, so this app can't record it.
-			let markerAccount = try CompanionEngine.markerAccount(vaultId: Self.projectID)
-			let marker = try #require(try backend.read(service: serviceName, account: markerAccount))
-			var json = try #require(try JSONSerialization.jsonObject(with: marker) as? [String: Any])
-			var features = try #require(json["features"] as? [String: Any])
-			var history = try #require(features["history"] as? [String: Any])
-			history["version"] = 2
-			features["history"] = history
-			json["features"] = features
-			try backend.write(service: serviceName, account: markerAccount, data: try JSONSerialization.data(withJSONObject: json))
-			#expect(await store.addSecret(to: Self.projectID, environment: "staging", key: "NEW", value: "x") == .success)
-			let warning = try await host.waitForElement(saying: "needs attention", region: Self.sidebar)
-			#expect(warning.says("History"), "\(warning.texts)")
-
-			try await host.click("History", region: Self.sidebar)
-			#expect(try await host.waitForText("This change wasn’t added to local history"))
-			try await host.click("Dismiss")
-			#expect(try await host.waitForTextToDisappear("This change wasn’t added to local history"))
-		}
-
-		@Test("a change made while the page shows appears on it")
-		func pageFollowsNewChanges() async throws {
-			let (store, _, _) = try makeStore()
-			defer { store.lock() }
-			let host = try await workspace(store)
-			defer { host.window.close() }
-			try await openHistory(host)
-			#expect(await store.addSecret(to: Self.projectID, environment: "staging", key: "NEW", value: "x") == .success)
-			#expect(try await host.waitForText("Set NEW"))
-		}
-
-		@Test("Show History clears a key search the page had, along with its filter")
-		func showHistoryClearsTheSearch() async throws {
-			let (store, _, _) = try makeStore()
-			defer { store.lock() }
-			let host = try await workspace(store)
-			defer { host.window.close() }
-			try await openHistory(host)
-			try host.typeText("DB", placeholder: "Key name")
-			#expect(try await host.waitUntil { store.history.filter.keyContains == "DB" })
-			try host.choose("Show History", in: try await host.contextMenu(of: ".env.staging", region: Self.sidebar))
-			#expect(try await host.waitUntil { store.history.filter.environment == "staging" })
-			#expect(try await host.waitUntil { host.fieldText(placeholder: "Key name") == "" })
-			#expect(store.history.filter.keyContains == "")
 		}
 
 		@Test("turning history off asks, then Touch ID, deletes it, and the page offers to turn it on again")

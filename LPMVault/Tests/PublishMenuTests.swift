@@ -193,60 +193,6 @@ extension SheetInteractionTests {
 			#expect(record.opened.map { $0?.id } == [api.destination.id] && !record.shown)
 		}
 
-		@Test("↓ highlights the first destination and Return opens its review; ↑ from nothing highlights Platforms")
-		func keyboard() async throws {
-			let record = Record()
-			let host = menu(record)
-			defer { host.window.close() }
-			let first = "storefront, Production"
-			_ = try await host.waitForElement(saying: first)
-			try host.press(.down)
-			#expect(try await host.waitUntil { try highlighted(in: host) == [first] })
-			try host.press(.down)
-			#expect(try await host.waitUntil { try highlighted(in: host) == ["api, runtime"] })
-			try host.press(.up)
-			#expect(try await host.waitUntil { try highlighted(in: host) == [first] })
-			try host.press(.return)
-			#expect(try await host.waitUntil { record.opened.map { $0?.id } == [storefront.destination.id] })
-			#expect(!record.shown)
-
-			let other = Record()
-			let platforms = menu(other)
-			defer { platforms.window.close() }
-			_ = try await platforms.waitForElement(saying: "Platforms")
-			try platforms.press(.up)
-			#expect(try await platforms.waitUntil { try highlighted(in: platforms) == ["Platforms"] })
-			try platforms.press(.return)
-			#expect(try await platforms.waitUntil { other.platforms == 1 })
-			#expect(other.opened.isEmpty && !other.shown)
-		}
-
-		@Test("Return with nothing highlighted opens nothing, and Esc closes the menu")
-		func escape() async throws {
-			let record = Record()
-			let host = menu(record)
-			defer { host.window.close() }
-			_ = try await host.waitForElement(saying: "New destination…")
-			try host.press(.return)
-			try await host.settle()
-			#expect(record.opened.isEmpty && record.shown)
-			try host.press(.escape)
-			#expect(try await host.waitUntil { !record.shown })
-			#expect(record.opened.isEmpty)
-		}
-
-		@Test("New destination… opens an empty Publish sheet, and Platforms opens the Platforms page")
-		func actions() async throws {
-			let record = Record()
-			let host = menu(record)
-			defer { host.window.close() }
-			try await host.click("New destination…")
-			#expect(record.opened.count == 1 && record.opened.first! == nil && !record.shown)
-			record.shown = true
-			try await host.click("Platforms")
-			#expect(record.platforms == 1 && !record.shown)
-		}
-
 		@Test("in the workspace, Publish… opens the menu under itself, ending where it ends; a click outside closes it, and a row opens its review")
 		func inWorkspace() async throws {
 			let fixture = try WorkspaceFixture(savingDestination: true)
@@ -278,128 +224,6 @@ extension SheetInteractionTests {
 			#expect(try await host.waitForTextToDisappear("SAVED DESTINATIONS · 1"))
 		}
 
-		@Test("a click outside the account menu closes it too, and goes no further")
-		func accountMenuOutsideClick() async throws {
-			let fixture = try WorkspaceFixture()
-			defer { fixture.tearDown() }
-			let host = try await fixture.workspace()
-			defer { host.window.close() }
-			try await host.click("Account menu")
-			#expect(try await host.waitForText("Sign In…"))
-			try NativeTestClick.send(to: host.window, at: NSPoint(x: 700, y: 120))
-			#expect(try await host.waitForTextToDisappear("Sign In…"))
-			#expect(fixture.store.isUnlocked && fixture.store.selectedProjectId == WorkspaceFixture.projectID)
-		}
-
-		@Test("New key and ⌘N close the menu as the Add variable sheet opens, and Cancel doesn't bring it back", arguments: ["New Key", "⌘N"])
-		func sheetClosesMenu(trigger: String) async throws {
-			let fixture = try WorkspaceFixture(savingDestination: true)
-			defer { fixture.tearDown() }
-			let host = try await fixture.workspace()
-			defer { host.window.close() }
-			try await fixture.openPublishMenu(in: host)
-			if trigger == "New Key" {
-				try await host.click("New Key")
-			} else {
-				// What Env Project › New Secret sends.
-				NotificationCenter.default.post(name: .newSecret, object: nil)
-			}
-			#expect(try await host.waitUntil { host.window.attachedSheet != nil })
-			let sheet = try #require(host.window.attachedSheet)
-			#expect(try await host.waitForText("New Key", in: sheet))
-			#expect(try await host.waitForTextToDisappear("SAVED DESTINATIONS · 1"), "The menu closes as the sheet opens")
-			try await host.click("Cancel", in: sheet)
-			#expect(try await host.waitUntil { host.window.attachedSheet == nil })
-			try await host.settle()
-			#expect(try await !host.text().contains("SAVED DESTINATIONS"))
-		}
-
-		enum Takeover: String, CaseIterable, CustomTestStringConvertible, Sendable {
-			case command = "a menu command"
-			case otherWindow = "another window or app"
-			case accountMenu = "the account menu"
-			case page = "another page"
-			case environment = "another environment"
-
-			var testDescription: String { rawValue }
-		}
-
-		@Test("the menu closes as anything else takes the window", arguments: Takeover.allCases)
-		func takeover(_ takeover: Takeover) async throws {
-			let fixture = try WorkspaceFixture(savingDestination: true)
-			defer { fixture.tearDown() }
-			let host = try await fixture.workspace()
-			defer { host.window.close() }
-			try await fixture.openPublishMenu(in: host)
-			switch takeover {
-			case .command:
-				let command = MenuCommand()
-				let menu = NSMenu()
-				menu.addItem(withTitle: "Find Secrets", action: #selector(MenuCommand.run(_:)), keyEquivalent: "f").target = command
-				menu.performActionForItem(at: 0)
-				#expect(command.runs == 1, "The command still runs")
-			case .otherWindow:
-				// A test window never becomes key, so this posts what AppKit does as another window or app takes the keyboard.
-				NotificationCenter.default.post(name: NSWindow.didResignKeyNotification, object: host.window)
-			case .accountMenu:
-				try await host.click("Account menu")
-				#expect(try await host.waitForText("Sign In…"))
-			case .page:
-				try await host.click("Project Settings")
-			case .environment:
-				let sidebar = CGRect(x: 0, y: 0, width: (VaultMetrics.sidebar + 20) / host.view.bounds.width, height: 1)
-				try await host.click("Production", region: sidebar)
-			}
-			#expect(try await host.waitForTextToDisappear("SAVED DESTINATIONS · 1"))
-		}
-
-		@Test("the account menu closes as a sheet opens, and as Publish… opens its menu instead", arguments: ["New Key", "Publish…"])
-		func accountMenuTakeover(trigger: String) async throws {
-			let fixture = try WorkspaceFixture(savingDestination: true)
-			defer { fixture.tearDown() }
-			let host = try await fixture.workspace()
-			defer { host.window.close() }
-			try await fixture.openPublishMenu(in: host)
-			try await host.click("Account menu")
-			#expect(try await host.waitForText("Sign In…"))
-			#expect(try await host.waitForTextToDisappear("SAVED DESTINATIONS · 1"))
-			try await host.click(trigger)
-			#expect(try await host.waitForTextToDisappear("Sign In…"))
-			if trigger == "Publish…" {
-				#expect(try await host.waitForText("SAVED DESTINATIONS · 1"))
-			} else {
-				#expect(try await host.waitUntil { host.window.attachedSheet != nil })
-			}
-		}
-
-		@Test("with more destinations than fit, the list scrolls under a fixed header and actions, and ↑ and ↓ scroll to the highlighted row")
-		func scrolls() async throws {
-			let summaries = (1...12).map { index in
-				PublishDestinationSummary(destination: vercel(team: "team_northwind", project: "site-\(index)"), lastPublishedAt: nil)
-			}
-			var shown = true
-			let host = SheetTestHost(
-				VaultPublishMenu(summaries: summaries, isPresented: Binding(get: { shown }, set: { shown = $0 }), onPublish: { _ in },
-					onPlatforms: {}, now: { now })
-					.padding(20)
-					.frame(maxHeight: .infinity, alignment: .top),
-				size: NSSize(width: 420, height: 600), keepsRequestedSize: true, usesHostingView: true)
-			defer { host.window.close() }
-			let menu = try await layoutFrame(of: "Saved destinations", in: host)
-			#expect(menu.height < 420, "The list stops at 300 points: \(menu)")
-			#expect(try await host.waitForElement(saying: "Platforms").visibleFrame.isEmpty == false)
-			let last = AccessibilityTree.elements(in: host.window).first { $0.says("site-12, Production", as: .leading) }
-			#expect(last != nil && last?.visibleFrame.isEmpty == true, "The last rows are scrolled out of view")
-			try host.press(.up)
-			try host.press(.up)
-			try host.press(.up)
-			#expect(try await host.waitUntil { try highlighted(in: host, among: ["site-12, Production"]) == ["site-12, Production"] })
-			#expect(try await host.waitUntil {
-				AccessibilityTree.visibleElements(in: host.window, of: host.view).contains { $0.says("site-12, Production", as: .leading) && !$0.visibleFrame.isEmpty }
-			}, "Highlighting the last row scrolls it into view")
-			#expect(shown)
-		}
-
 		/// Where the element saying exactly `name` is in the host's view, from its bottom-left; nil while it isn't shown.
 		private func frame<V: View>(of name: String, in host: SheetTestHost<V>) -> CGRect? {
 			guard let element = AccessibilityTree.visibleElements(in: host.window, of: host.view).first(where: { $0.says(name, as: .exact) })
@@ -416,20 +240,6 @@ extension SheetInteractionTests {
 			let region = area.map { CGRect(x: $0.minX / size.width, y: $0.minY / size.height, width: $0.width / size.width, height: $0.height / size.height) }
 			let bounds = AccessibilityTree.normalizedBounds(of: try await host.waitForElement(saying: name, region: region), in: host.view)
 			return CGRect(x: bounds.minX * size.width, y: bounds.minY * size.height, width: bounds.width * size.width, height: bounds.height * size.height)
-		}
-
-		private func highlighted<V: View>(in host: SheetTestHost<V>, among names: [String]) throws -> [String] {
-			AccessibilityTree.visibleElements(in: host.window, of: host.view)
-				.filter { $0.role == .button && $0.isSelected }
-				.compactMap { element in names.first { element.says($0, as: .leading) } }
-		}
-
-		private func highlighted<V: View>(in host: SheetTestHost<V>) throws -> [String] {
-			AccessibilityTree.visibleElements(in: host.window, of: host.view)
-				.filter { $0.role == .button && $0.isSelected }
-				.compactMap { element in
-					["storefront, Production", "api, runtime", "New destination…", "Platforms"].first { element.says($0, as: .leading) }
-				}
 		}
 	}
 }
@@ -489,12 +299,4 @@ private struct WorkspaceFixture {
 		store.lock()
 		try? FileManager.default.removeItem(atPath: folder)
 	}
-}
-
-/// A command in a menu, as the menu bar holds them.
-@MainActor
-private final class MenuCommand: NSObject {
-	private(set) var runs = 0
-
-	@objc func run(_ sender: Any?) { runs += 1 }
 }

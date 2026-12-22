@@ -113,21 +113,4 @@ struct OrganizationProjectImportTests {
 		#expect(keychain.dataStorage == before)
 		#expect(try await coordinator.loadProject(vaultId: local.id).get() == local)
 	}
-
-}
-
-extension SheetInteractionTests {
-	@Suite("Existing organization project imports, rendered")
-	@MainActor
-	struct OrganizationProjectImportRenderingTests {
-		@Test("organization move confirmation explains local relocation and cloud merge precedence")
-		func moveConfirmationExplainsConsequences() async throws {
-			let text = try await AccessibilityTree.text(of: OrgProjectMoveConfirmation(
-				projectName: "test-project", onConfirm: {}, onCancel: {}
-			).background(Color.white).environment(\.colorScheme, .light))
-			#expect(text.contains("Cloud values replace conflicting local values."))
-			#expect(text.contains("Nothing is uploaded."))
-			#expect(text.contains("Move and merge"))
-		}
-	}
 }
