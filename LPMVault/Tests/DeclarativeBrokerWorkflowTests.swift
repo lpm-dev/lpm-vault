@@ -571,7 +571,7 @@ extension SheetInteractionTests {
 
 			try openaiHost.enterText("sk-proj-synthetic-openai-12345", placeholder: "Paste OpenAI API key or token")
 			try await openaiHost.settle()
-			try await openaiHost.click("Save & allow")
+			try await openaiHost.clickOnceEnabled("Save & allow")
 
 			let openaiCreated = try await openaiHost.waitUntil {
 				store.binding(for: "OPENAI_API_KEY", in: "dev", projectId: project.id) != nil
@@ -622,7 +622,7 @@ extension SheetInteractionTests {
 			"""
 			try driftedJson.write(to: folder.appendingPathComponent("lpm.json"), atomically: true, encoding: .utf8)
 
-			try await resendHost.click("Save & allow")
+			try await resendHost.clickOnceEnabled("Save & allow")
 			try await resendHost.settle()
 			let driftedText = try await resendHost.text()
 			#expect(driftedText.contains("changed while this panel was open"))
@@ -694,7 +694,7 @@ extension SheetInteractionTests {
 			#expect(try await host.waitUntil { helperService.status == .enabled })
 
 			// Save succeeds using the retained draft without retyping!
-			try await host.click("Save & allow")
+			try await host.clickOnceEnabled("Save & allow")
 			#expect(try await host.waitUntil {
 				store.binding(for: "OPENAI_API_KEY", in: "dev", projectId: project.id) != nil
 			})
@@ -844,7 +844,7 @@ extension SheetInteractionTests {
 			try await cfHost.settle()
 			try cfHost.enterText("cf_canary_secret_v2_beta", placeholder: "Paste replacement token")
 			try await cfHost.settle()
-			try await cfHost.click("Save")
+			try await cfHost.clickOnceEnabled("Save")
 			#expect(try await cfHost.waitForText("Token replaced."))
 
 			let revealedAfter = await store.revealBrokeredCredential(vaultId: project.id, bindingId: cfBinding.id)
@@ -883,7 +883,7 @@ extension SheetInteractionTests {
 			try await pgHost.settle()
 			try pgHost.enterText("postgresql://other_role:new_pw@db-b.example:5432/other_db", placeholder: "Paste replacement PostgreSQL URL")
 			try await pgHost.settle()
-			try await pgHost.click("Save")
+			try await pgHost.clickOnceEnabled("Save")
 			try await pgHost.settle()
 
 			#expect(openedSheetTarget?.existingBindingId == pgBinding.id)

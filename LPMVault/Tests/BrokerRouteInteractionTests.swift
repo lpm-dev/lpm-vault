@@ -115,8 +115,7 @@ extension SheetInteractionTests {
 			#expect(try await host.waitForElement(saying: "Save & allow").isEnabledNow == false, "Nothing to save before a key is pasted")
 
 			try host.enterText("sk-proj-route-saved-12345", placeholder: "Paste OpenAI API key or token")
-			#expect(try await host.waitUntil { AccessibilityTree.elements(in: host.view).first { $0.says("Save & allow") }?.isEnabledNow == true })
-			try await host.click("Save & allow")
+			try await host.clickOnceEnabled("Save & allow")
 			#expect(try await host.waitUntil { made.store.binding(for: "OPENAI_API_KEY", in: "dev", projectId: made.project.id) != nil })
 			#expect(try await host.waitForText("Route, .env.dev, Open"))
 			#expect(try await host.waitForText("Token stored"))
@@ -142,7 +141,7 @@ extension SheetInteractionTests {
 			}
 			#expect(made.store.environmentsWithPendingScopeChanges(of: made.project) == ["live"])
 
-			try await host.click("Approve change")
+			try await host.clickOnceEnabled("Approve change")
 			#expect(try await host.waitUntil { approvedPath(made.store) == "/client/v4/zones/\(BrokerRouteFixture.zoneB)/dns_records" })
 			#expect(made.store.environmentsWithPendingScopeChanges(of: made.project).isEmpty)
 			let secret = await made.store.revealBrokeredCredential(vaultId: made.project.id, bindingId: BrokerRouteFixture.cloudflareBindingID)

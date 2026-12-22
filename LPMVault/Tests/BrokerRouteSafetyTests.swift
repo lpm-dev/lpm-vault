@@ -321,7 +321,7 @@ extension SheetInteractionTests {
 				try await host.click("Replace connection URL…")
 				try host.enterText(url, placeholder: "Paste replacement PostgreSQL URL")
 				try await host.settle()
-				try await host.click("Save")
+				try await host.clickOnceEnabled("Save")
 				#expect(try await host.waitUntil { opened != nil }, "Replacement \(index) opens the review")
 				#expect(opened?.prefilledReplacementSecret == url)
 				try await host.click("Cancel")

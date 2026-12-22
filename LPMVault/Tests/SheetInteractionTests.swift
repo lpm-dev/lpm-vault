@@ -321,6 +321,18 @@ final class SheetTestHost<V: View> {
 		try await clickLater(label, in: targetWindow, region: region, caseInsensitive: caseInsensitive)()
 	}
 
+	/// Clicks `label` once it can be pressed, for a button that a step before
+	/// enables: `click` does nothing on a disabled one, as a person's wouldn't.
+	func clickOnceEnabled(_ label: String, in targetWindow: NSWindow? = nil) async throws {
+		let window = targetWindow ?? self.window
+		let target = try #require(window.contentView)
+		let isEnabled = try await waitUntil {
+			Self.element(saying: label, in: window, of: target, region: nil, options: [])?.isEnabledNow == true
+		}
+		try #require(isEnabled, "\(label) never became enabled")
+		try await click(label, in: targetWindow)
+	}
+
 	/// Finds the element as `click` does and returns the click, for a test
 	/// whose next step can take the element away.
 	func clickLater(_ label: String, in targetWindow: NSWindow? = nil, region: CGRect? = nil, caseInsensitive: Bool = false)

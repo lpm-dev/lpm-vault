@@ -285,7 +285,7 @@ extension SheetInteractionTests {
 			#expect(try await host.waitForText("Save & allow"))
 			let before = made.agent.listStateCalls
 			try host.enterText("sk-proj-route-sessions-1", placeholder: "Paste OpenAI API key or token")
-			try await host.click("Save & allow")
+			try await host.clickOnceEnabled("Save & allow")
 			#expect(try await host.waitForText("Route, .env.dev, Open"))
 			#expect(try await host.waitUntil { made.agent.listStateCalls > before })
 		}
