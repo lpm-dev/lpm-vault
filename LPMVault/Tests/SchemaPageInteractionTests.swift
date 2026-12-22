@@ -8,11 +8,6 @@ extension SheetInteractionTests {
 	@Suite("Schema page", .serialized)
 	@MainActor
 	struct SchemaPageInteractionTests {
-		private final class BadgeWidths {
-			var rule: CGFloat = 0
-			var source: CGFloat = 0
-		}
-
 		static let sample = #"""
 			{"envSchema":{
 				"extends":["schemas/base.json"],

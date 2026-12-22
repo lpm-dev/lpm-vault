@@ -224,16 +224,6 @@ extension SheetInteractionTests {
 			#expect(try await host.waitForTextToDisappear("SAVED DESTINATIONS · 1"))
 		}
 
-		enum Takeover: String, CaseIterable, CustomTestStringConvertible, Sendable {
-			case command = "a menu command"
-			case otherWindow = "another window or app"
-			case accountMenu = "the account menu"
-			case page = "another page"
-			case environment = "another environment"
-
-			var testDescription: String { rawValue }
-		}
-
 		/// Where the element saying exactly `name` is in the host's view, from its bottom-left; nil while it isn't shown.
 		private func frame<V: View>(of name: String, in host: SheetTestHost<V>) -> CGRect? {
 			guard let element = AccessibilityTree.visibleElements(in: host.window, of: host.view).first(where: { $0.says(name, as: .exact) })
@@ -250,20 +240,6 @@ extension SheetInteractionTests {
 			let region = area.map { CGRect(x: $0.minX / size.width, y: $0.minY / size.height, width: $0.width / size.width, height: $0.height / size.height) }
 			let bounds = AccessibilityTree.normalizedBounds(of: try await host.waitForElement(saying: name, region: region), in: host.view)
 			return CGRect(x: bounds.minX * size.width, y: bounds.minY * size.height, width: bounds.width * size.width, height: bounds.height * size.height)
-		}
-
-		private func highlighted<V: View>(in host: SheetTestHost<V>, among names: [String]) throws -> [String] {
-			AccessibilityTree.visibleElements(in: host.window, of: host.view)
-				.filter { $0.role == .button && $0.isSelected }
-				.compactMap { element in names.first { element.says($0, as: .leading) } }
-		}
-
-		private func highlighted<V: View>(in host: SheetTestHost<V>) throws -> [String] {
-			AccessibilityTree.visibleElements(in: host.window, of: host.view)
-				.filter { $0.role == .button && $0.isSelected }
-				.compactMap { element in
-					["storefront, Production", "api, runtime", "New destination…", "Platforms"].first { element.says($0, as: .leading) }
-				}
 		}
 	}
 }
@@ -323,12 +299,4 @@ private struct WorkspaceFixture {
 		store.lock()
 		try? FileManager.default.removeItem(atPath: folder)
 	}
-}
-
-/// A command in a menu, as the menu bar holds them.
-@MainActor
-private final class MenuCommand: NSObject {
-	private(set) var runs = 0
-
-	@objc func run(_ sender: Any?) { runs += 1 }
 }

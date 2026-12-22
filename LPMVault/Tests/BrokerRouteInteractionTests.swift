@@ -101,6 +101,37 @@ extension SheetInteractionTests {
 			#expect(try await host.waitForText("Token stored"))
 		}
 
+		@Test("the review compares the scopes, prefills the zone, and approving moves the binding to the new zone alone")
+		func reviewApproves() async throws {
+			let made = try await BrokerRouteFixture.make()
+			defer { made.cleanUp() }
+			let host = SheetTestHost(review(made), size: NSSize(width: 640, height: 640))
+			defer { host.window.close() }
+
+			#expect(try await host.waitForText("Approve scope change"))
+			let text = try await host.text()
+			for expected in [
+				"lpm.json now asks for a different Cloudflare zone because CLOUDFLARE_ZONE_ID changed in .env.live. Nothing changes until you approve.",
+				"Environment: Live (.env.live)", "Destination: api.cloudflare.com",
+				"Zone, changed: approved now \(BrokerRouteFixture.zoneA); proposed \(BrokerRouteFixture.zoneB)",
+				"Prefilled from public CLOUDFLARE_ZONE_ID in .env.live.", "Stays the same: stored token, stand-in", "cf_lpm***",
+				"Reads DNS records for the status page",
+			] {
+				#expect(text.contains(expected), "The review says \(expected)")
+			}
+			#expect(made.store.environmentsWithPendingScopeChanges(of: made.project) == ["live"])
+
+			try await host.clickOnceEnabled("Approve change")
+			#expect(try await host.waitUntil { approvedPath(made.store) == "/client/v4/zones/\(BrokerRouteFixture.zoneB)/dns_records" })
+			#expect(made.store.environmentsWithPendingScopeChanges(of: made.project).isEmpty)
+			let secret = await made.store.revealBrokeredCredential(vaultId: made.project.id, bindingId: BrokerRouteFixture.cloudflareBindingID)
+			guard case .success(let bytes) = secret else {
+				Issue.record("Expected the credential to stay readable: \(secret)")
+				return
+			}
+			#expect(bytes.withUnsafeBytes { String(decoding: $0, as: UTF8.self) } == "cf_route_secret_v1", "Approving a scope keeps the credential")
+		}
+
 		@Test("approving refuses a scope lpm.json changed after the review showed it")
 		func reviewRefusesDrift() async throws {
 			let made = try await BrokerRouteFixture.make()

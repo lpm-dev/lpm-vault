@@ -7016,30 +7016,34 @@ private func saveLocalValue(in store: VaultStore) async -> Bool {
 struct VaultStoreAutoLockCountdownTests {
 	@Test("auto-lock counts down every final second and locks at the deadline")
 	func autoLockCountdownTracksFinalThirtySeconds() async throws {
+		let domain = "autolock-countdown-\(UUID().uuidString)"
+		let defaults = try #require(UserDefaults(suiteName: domain))
+		defer { defaults.removePersistentDomain(forName: domain) }
 		let sleeper = AutoLockSleeper()
 		let clock = AutoLockClock()
 		let store = VaultStore(
 			keychainService: MockKeychainService(), biometricService: MockBiometricService(),
 			apiService: MockAPIService(),
+			preferences: defaults,
 			autoLockSleep: { duration in try await sleeper.sleep(duration) },
 			autoLockNow: { clock.now }
 		)
 		defer { store.lock() }
 		await store.unlock()
-		while await sleeper.count < 1 { await Task.yield() }
+		try #require(try await waitUntil { await sleeper.count >= 1 })
 		#expect(store.autoLockCountdownSeconds == nil)
 
 		for seconds in stride(from: 30, through: 1, by: -1) {
 			clock.now = Double(120 - seconds)
 			await sleeper.resume(at: 30 - seconds)
-			while await sleeper.count < 32 - seconds { await Task.yield() }
+			try #require(try await waitUntil { await sleeper.count >= 32 - seconds })
 			#expect(store.isUnlocked)
 			#expect(store.autoLockCountdownSeconds == seconds)
 		}
 		#expect(await sleeper.durations == [.seconds(90)] + Array(repeating: .seconds(1), count: 30))
 		clock.now = 120
 		await sleeper.resume(at: 30)
-		while store.isUnlocked { await Task.yield() }
+		try #require(try await waitUntil { !store.isUnlocked })
 		#expect(store.autoLockCountdownSeconds == nil)
 	}
 }

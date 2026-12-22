@@ -8,17 +8,28 @@ import Testing
 @Suite("Vault load recovery")
 @MainActor
 struct VaultLoadRecoveryStoreTests {
+	private func makeStore(
+		_ keychain: MockKeychainService,
+		biometric: MockBiometricService = MockBiometricService()
+	) throws -> (VaultStore, UserDefaults, String) {
+		let domain = "vault-load-recovery-\(UUID().uuidString)"
+		let defaults = try #require(UserDefaults(suiteName: domain))
+		let store = VaultStore(keychainService: keychain, biometricService: biometric, apiService: MockAPIService(), preferences: defaults)
+		return (store, defaults, domain)
+	}
+
 	@Test("project load failures do not become obsolete general alerts after navigation")
-	func projectFailureOwnsItsPresentation() async {
+	func projectFailureOwnsItsPresentation() async throws {
 		let keychain = MockKeychainService()
 		keychain.failProjectReads = true
 		keychain.failureError = .unexpectedStatus(-12345)
 		keychain.envStorage["project"] = (name: "Dummy", path: "", environments: ["default": [:]])
-		let store = VaultStore(keychainService: keychain, biometricService: MockBiometricService(), apiService: MockAPIService())
+		let (store, defaults, domain) = try makeStore(keychain)
+		defer { defaults.removePersistentDomain(forName: domain) }
 		store.projects = [VaultProject(metadata: VaultProject(id: "project", name: "Dummy", path: "", environments: ["default": [:]]).metadata)]
 		store.isUnlocked = true
 		store.openProject(id: "project")
-		while store.isLoadingSelectedProject { await Task.yield() }
+		try #require(try await waitUntil { !store.isLoadingSelectedProject })
 		#expect(store.selectedProjectLoadFailure == .unavailable)
 		#expect(store.error == nil)
 		store.selectedProjectId = nil
@@ -28,31 +39,33 @@ struct VaultLoadRecoveryStoreTests {
 	}
 
 	@Test("retry preserves an independent operation error")
-	func retryPreservesIndependentError() async {
+	func retryPreservesIndependentError() async throws {
 		let keychain = MockKeychainService()
 		keychain.failProjectReads = true
 		keychain.envStorage["project"] = (name: "Dummy", path: "", environments: ["default": [:]])
-		let store = VaultStore(keychainService: keychain, biometricService: MockBiometricService(), apiService: MockAPIService())
+		let (store, defaults, domain) = try makeStore(keychain)
+		defer { defaults.removePersistentDomain(forName: domain) }
 		store.projects = [VaultProject(metadata: VaultProject(id: "project", name: "Dummy", path: "", environments: ["default": [:]]).metadata)]
 		store.isUnlocked = true
 		store.openProject(id: "project")
-		while store.isLoadingSelectedProject { await Task.yield() }
+		try #require(try await waitUntil { !store.isLoadingSelectedProject })
 		store.error = "Could not clear the shared LPM session."
 		keychain.failProjectReads = false
 		store.retrySelectedProjectLoad()
 		#expect(store.error == "Could not clear the shared LPM session.")
-		while store.isLoadingSelectedProject { await Task.yield() }
+		try #require(try await waitUntil { !store.isLoadingSelectedProject })
 		#expect(store.selectedProjectLoadFailure == nil)
 		#expect(store.error == "Could not clear the shared LPM session.")
 		store.lock()
 	}
 
 	@Test("authentication cancellation clears a previous failure without reporting another")
-	func cancellationIsQuiet() async {
+	func cancellationIsQuiet() async throws {
 		let biometric = MockBiometricService()
 		biometric.shouldSucceed = false
 		biometric.failureOutcome = .failed
-		let store = VaultStore(keychainService: MockKeychainService(), biometricService: biometric, apiService: MockAPIService())
+		let (store, defaults, domain) = try makeStore(MockKeychainService(), biometric: biometric)
+		defer { defaults.removePersistentDomain(forName: domain) }
 		await store.unlock()
 		#expect(store.unlockFailure == .authentication)
 		biometric.failureOutcome = .cancelled
@@ -86,6 +99,25 @@ extension SheetInteractionTests {
 	@Suite("Vault load recovery, rendered", .serialized)
 	@MainActor
 	struct VaultLoadRecoveryTests {
+		@Test("failed protected-state loading explains recovery on the locked screen")
+		func unlockFailureIsVisible() async throws {
+			let keychain = MockKeychainService()
+			keychain.failProjectReads = true
+			keychain.failureError = .keychainLocked
+			let store = VaultStore(keychainService: keychain, biometricService: MockBiometricService(), apiService: MockAPIService())
+			await store.unlock()
+			#expect(!store.isUnlocked)
+			let text = try await AccessibilityTree.text(
+				of: ContentView(store: store).environment(\.colorScheme, .light),
+				size: CGSize(width: 1040, height: 640))
+			#expect(text.contains("macOS did not allow Keychain access"))
+			#expect(text.contains("Support"))
+			keychain.failProjectReads = false
+			await store.unlock()
+			#expect(store.isUnlocked)
+			#expect(store.unlockFailure == nil)
+		}
+
 		@Test("failed project loading offers retry instead of an empty vault")
 		func projectFailureIsVisible() async throws {
 			let keychain = MockKeychainService()
@@ -97,7 +129,7 @@ extension SheetInteractionTests {
 			store.projects = [VaultProject(metadata: project.metadata)]
 			store.isUnlocked = true
 			store.openProject(id: "project")
-			while store.isLoadingSelectedProject { await Task.yield() }
+			try #require(try await waitUntil { !store.isLoadingSelectedProject })
 			let text = try await AccessibilityTree.text(
 				of: ContentView(store: store).environment(UpdateChecker()).environment(\.colorScheme, .light),
 				size: CGSize(width: 1040, height: 640))
@@ -106,7 +138,7 @@ extension SheetInteractionTests {
 			#expect(!text.contains("dummy-secret"))
 			keychain.failProjectReads = false
 			store.retrySelectedProjectLoad()
-			while store.isLoadingSelectedProject { await Task.yield() }
+			try #require(try await waitUntil { !store.isLoadingSelectedProject })
 			#expect(store.selectedProjectLoadFailure == nil)
 			#expect(store.selectedProject?.secrets(for: "default")["TOKEN"] == "dummy-secret")
 			store.lock()

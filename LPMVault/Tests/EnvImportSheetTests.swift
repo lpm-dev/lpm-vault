@@ -77,20 +77,6 @@ extension SheetInteractionTests {
 			fixture.store.lock()
 			#expect(try await host.waitUntil { host.window.attachedSheet == nil })
 		}
-
-	}
-}
-
-/// Answers Choose File… and Change with `files`, one at a time, as a person
-/// picks them in the open panel.
-@MainActor
-private final class ChosenFiles {
-	private var files: [URL]
-
-	init(_ files: [URL]) { self.files = files }
-
-	var chooser: VaultEnvFileChooser {
-		VaultEnvFileChooser { [self] in files.isEmpty ? nil : files.removeFirst() }
 	}
 }
 

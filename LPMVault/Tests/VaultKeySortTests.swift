@@ -70,6 +70,26 @@ struct VaultKeySortTests {
 		#expect(keys(of: listing, in: project, snapshot: snapshot, sortOrder: .descending) == ["KEY_10", "KEY_2"])
 	}
 
+	@Test("unfiltered Z to A views show the snapshot's keys without copying them", arguments: [false, true])
+	func descendingReusesSnapshotBuffers(singleEnvironment: Bool) {
+		let project = singleEnvironment
+			? VaultProject(id: "single", name: "Single", path: "", environments: ["default": ["B": "2", "A": "1"]])
+			: self.project
+		let snapshot = VaultWorkspaceSnapshot(project: project)
+		let matrix = derivation(.matrix, in: project, snapshot: snapshot)
+		let environment = derivation(.environment("default"), in: project, snapshot: snapshot)
+		let descendingKeys = snapshot.keys(.descending)
+		let descendingEnvironmentKeys = snapshot.sortedKeys(for: "default", .descending)
+
+		#expect(matrix.filteredKeys == descendingKeys)
+		#expect(baseAddress(of: matrix.filteredKeys) == baseAddress(of: descendingKeys))
+		#expect(baseAddress(of: environment.environmentKeys) == baseAddress(of: descendingEnvironmentKeys))
+		if singleEnvironment {
+			#expect(descendingKeys == ["B", "A"])
+			#expect(baseAddress(of: descendingKeys) == baseAddress(of: descendingEnvironmentKeys))
+		}
+	}
+
 	@Test("clicking the header reverses the order each time")
 	func reversed() {
 		#expect(VaultKeySortOrder.ascending.reversed == .descending)
@@ -88,5 +108,22 @@ struct VaultKeySortTests {
 			revealedKeys: []
 		)
 		return listing.mode == .matrix ? derivation.filteredKeys : derivation.environmentKeys
+	}
+
+	private func derivation(_ mode: VaultWorkspaceMode, in project: VaultProject, snapshot: VaultWorkspaceSnapshot) -> VaultContentDerivation {
+		VaultContentDerivation(
+			project: project,
+			snapshot: snapshot,
+			selectedEnvironment: "default",
+			mode: mode,
+			filter: .all,
+			searchText: "",
+			sortOrder: .descending,
+			revealedKeys: []
+		)
+	}
+
+	private func baseAddress(of keys: [String]) -> UnsafePointer<String>? {
+		keys.withUnsafeBufferPointer(\.baseAddress)
 	}
 }

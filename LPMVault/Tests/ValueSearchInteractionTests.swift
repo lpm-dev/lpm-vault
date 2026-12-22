@@ -153,6 +153,31 @@ extension SheetInteractionTests {
 			#expect(try await host.waitForText("Value search · 1 place in 1 project, stopped after 1 of 4"))
 		}
 
+		@Test("text the sidebar finds no names for can be searched as a value, and moves out of the plain field")
+		func sidebarOffersValueSearch() async throws {
+			let fixture = try await ValueSearchWorkspace([
+				(id: "alpha", name: "Alpha", environments: ["default": ["API_TOKEN": Self.shared]]),
+			])
+			defer { fixture.tearDown() }
+			let host = try await fixture.host()
+			defer { host.window.close() }
+
+			let search = try #require(sidebarSearchField(of: host))
+			host.window.makeFirstResponder(search)
+			let editor = try #require(search.currentEditor() as? NSTextView)
+			editor.insertText(Self.shared, replacementRange: NSRange(location: 0, length: editor.string.utf16.count))
+			search.delegate?.controlTextDidChange?(Notification(name: NSControl.textDidChangeNotification, object: search))
+			#expect(try await host.waitForText("No matching projects or keys"))
+			let undo = try #require(editor.undoManager)
+			#expect(undo.canUndo, "Typing in the plain field can be undone")
+			try await host.click("Find it as a value")
+			let sheet = try await fixture.sheet(of: host)
+			#expect(try await host.waitForText("1 place in 1 project in Personal vault.", in: sheet))
+			#expect(try await host.waitForText("Alpha, .env, API_TOKEN, exact match", in: sheet))
+			#expect(try await host.waitUntil { search.stringValue.isEmpty }, "The sidebar's plain field no longer holds it")
+			#expect(!undo.canUndo, "Undo can't bring it back into the plain field")
+		}
+
 		@Test("locking closes the sheet and forgets the term and the results")
 		func lockForgets() async throws {
 			let fixture = try await ValueSearchWorkspace([
@@ -229,12 +254,6 @@ private struct ValueSearchWorkspace {
 	}
 }
 
-/// Whether the More button of `environment`'s value offers the action `action` now.
-@MainActor
-private func offers<V: View>(_ host: SheetTestHost<V>, _ action: String, for environment: String) -> Bool {
-	AccessibilityTree.elements(in: host.window).first { $0.says("More for the \(environment) value") }?.actionNames.contains(action) == true
-}
-
 /// The sidebar's search field: the one editable field over the sidebar.
 @MainActor
 private func sidebarSearchField<V: View>(of host: SheetTestHost<V>) -> NSTextField? {
@@ -291,16 +310,4 @@ private func type(_ text: String, into field: NSSecureTextField, of window: NSWi
 @MainActor
 private func submit(_ field: NSSecureTextField, editor: NSTextView) {
 	_ = field.delegate?.control?(field, textView: editor, doCommandBy: #selector(NSResponder.insertNewline(_:)))
-}
-
-/// The context menu of the table row saying `label`.
-@MainActor
-private func contextMenu<V: View>(ofRowSaying label: String, in host: SheetTestHost<V>) async throws -> NSMenu {
-	let row = try await host.waitForElement(saying: label)
-	let point = AccessibilityTree.center(of: row, in: host.window)
-	let event = try #require(NSEvent.mouseEvent(with: .rightMouseDown, location: point, modifierFlags: [],
-		timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: host.window.windowNumber, context: nil,
-		eventNumber: 0, clickCount: 1, pressure: 1))
-	let target = try #require(host.view.hitTest(host.view.superview?.convert(point, from: nil) ?? point))
-	return try #require(target.menu(for: event) ?? host.view.menu(for: event), "\(label) has a context menu")
 }

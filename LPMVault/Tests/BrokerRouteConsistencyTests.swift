@@ -157,21 +157,6 @@ extension SheetInteractionTests {
 			)
 		}
 
-		private func workspace(_ made: BrokerRouteFixture.Made, width: CGFloat) throws -> SheetTestHost<some View> {
-			let defaults = try #require(UserDefaults(suiteName: "dev.lpm.vault.route-consistency.\(UUID().uuidString)"))
-			return SheetTestHost(
-				VaultWorkspaceView(store: made.store)
-					.environment(UpdateChecker())
-					.environment(VaultAppearanceSettings(defaults: defaults))
-					.environment(VaultQuitSettings(defaults: defaults)),
-				size: NSSize(width: width, height: 700), keepsRequestedSize: true, usesHostingView: true)
-		}
-
-		private func inspectorDivider(in view: NSView) -> VaultResizeTrackingView? {
-			if let divider = view as? VaultResizeTrackingView, divider.accessibilityLabel() == "Resize inspector" { return divider }
-			return view.subviews.lazy.compactMap { inspectorDivider(in: $0) }.first
-		}
-
 		private func review(_ made: BrokerRouteFixture.Made) -> some View {
 			BrokerScopeReviewSheet(store: made.store, project: made.project, target: BrokerConversionTarget(
 				projectId: made.project.id, environment: "live", key: "CLOUDFLARE_API_TOKEN",
@@ -212,6 +197,46 @@ extension SheetInteractionTests {
 			defer { host.window.close() }
 			#expect(try await host.waitForText("VALUE", exactly: true))
 			#expect(try await !host.text().contains("lpm.json asks to send this key through LPM"))
+		}
+
+		@Test("All Keys asks the Agent for sessions once for a key going through LPM in two environments")
+		func oneAgentRefreshPerKey() async throws {
+			let made = try await BrokerRouteFixture.make()
+			defer { made.cleanUp() }
+			var devBinding = BrokerRouteFixture.cloudflareBinding(zone: BrokerRouteFixture.zoneA)
+			devBinding.id = "bind-cf-dev"
+			devBinding.environment = "dev"
+			guard case .success = await made.store.convertToBrokered(VaultBrokerConversionRequest(
+				vaultId: made.project.id, projectLabel: made.project.name, bindings: [devBinding],
+				secrets: [.init(bindingId: devBinding.id, secret: SecretBytes(utf8: "cf_dev"))], home: made.store.lpmHome))
+			else { Issue.record("Converting the dev binding failed"); return }
+			let before = made.agent.listStateCalls
+			let host = SheetTestHost(inspector(made, mode: .matrix, key: "CLOUDFLARE_API_TOKEN"), size: NSSize(width: 340, height: 1200))
+			defer { host.window.close() }
+			#expect(try await host.waitForText("Route, .env.dev, Open"))
+			#expect(try await host.waitForText("Route, .env.live, Open"))
+			#expect(try await host.waitUntil { made.agent.listStateCalls > before })
+			try await quietPeriod()
+			#expect(made.agent.listStateCalls == before + 1)
+		}
+
+		@Test("typing a key reads lpm.json no more than before it")
+		func typingReadsNothing() async throws {
+			let made = try await BrokerRouteFixture.make()
+			defer { made.cleanUp() }
+			let host = SheetTestHost(inspector(made, mode: .environment("dev"), key: "OPENAI_API_KEY"), size: NSSize(width: 340, height: 900))
+			defer { host.window.close() }
+			#expect(try await host.waitForText("Save & allow"))
+			// Typed as a person types: the field keeps focus, and each character changes only what it holds.
+			try host.typeText("s", placeholder: "Paste OpenAI API key or token")
+			try await host.settle()
+			let folder = made.store.projectFolder(for: made.project)
+			let before = BrokerRequests.folderReads(of: folder)
+			for prefix in ["sk", "sk-", "sk-p", "sk-pr"] {
+				try host.keepTyping(prefix)
+				try await host.settle()
+			}
+			#expect(BrokerRequests.folderReads(of: folder) == before, "Typing in the key's field re-reads lpm.json")
 		}
 
 		@Test("Cancel throws away a pasted key")

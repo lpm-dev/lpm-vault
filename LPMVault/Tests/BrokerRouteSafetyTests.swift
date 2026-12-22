@@ -157,6 +157,54 @@ extension SheetInteractionTests {
 			)
 		}
 
+		@Test("a prepared route lists every host lpm.json would send the key to")
+		func preparedRouteListsEveryHost() async throws {
+			let made = try await BrokerRouteFixture.make(lpmJSON: """
+				{"brokerRequests":{"version":1,"environments":{"dev":{"PARTNER_KEY":{"custom":{
+					"hosts":["api.example.com","backup.example.com","third-party.example.org"],"placement":{"kind":"bearer"}}}}}}}
+				""")
+			defer { made.cleanUp() }
+			let host = SheetTestHost(inspector(made, environment: "dev", key: "PARTNER_KEY"), size: NSSize(width: 300, height: 900))
+			defer { host.window.close() }
+			#expect(try await host.waitForText("Save & allow"))
+			let text = try await host.text()
+			for destination in ["api.example.com", "backup.example.com", "third-party.example.org"] {
+				#expect(text.contains(destination), "The route names \(destination) before it's approved")
+			}
+			#expect(text.contains("Authorization: Bearer"), "The route says where the key goes in each request")
+		}
+
+		@Test("enabling LPM for a stored value shows the zone, placement and database it would allow")
+		func offerShowsWholeScope() async throws {
+			let made = try await BrokerRouteFixture.make(
+				lpmJSON: """
+					{"brokerRequests":{"version":1,"environments":{"dev":{
+						"CLOUDFLARE_API_TOKEN":{"presetId":"cloudflare","action":"read-dns-records"},
+						"DATABASE_URL":{"presetId":"postgresql","action":"connect-read-only"}}}}}
+					""",
+				extraValues: ["dev": [
+					"CLOUDFLARE_API_TOKEN": "cf-plain-token", "CLOUDFLARE_ZONE_ID": BrokerRouteFixture.zoneA,
+					"DATABASE_URL": "postgresql://reader:plain-pw@db-x.example:6543/orders",
+				]])
+			defer { made.cleanUp() }
+			_ = await made.store.setKeysPublic(["CLOUDFLARE_ZONE_ID"], in: "dev", for: made.project)
+
+			let cloudflare = SheetTestHost(inspector(made, environment: "dev", key: "CLOUDFLARE_API_TOKEN"), size: NSSize(width: 300, height: 900))
+			defer { cloudflare.window.close() }
+			#expect(try await cloudflare.waitForText("lpm.json asks to send this key through LPM"))
+			let cloudflareText = try await cloudflare.text()
+			#expect(cloudflareText.contains("Zone \(BrokerRouteFixture.zoneA)"))
+			#expect(cloudflareText.contains("Authorization: Bearer"))
+
+			let database = SheetTestHost(inspector(made, environment: "dev", key: "DATABASE_URL"), size: NSSize(width: 300, height: 900))
+			defer { database.window.close() }
+			#expect(try await database.waitForText("lpm.json asks to send this key through LPM"))
+			let databaseText = try await database.text()
+			#expect(databaseText.contains("db-x.example:6543"))
+			#expect(databaseText.contains("Database orders · role reader"))
+			#expect(!databaseText.contains("plain-pw"))
+		}
+
 		@Test("revealing a stored credential asks for approval as any reveal does, and reads nothing when declined")
 		func revealAsksForApproval() async throws {
 			let made = try await BrokerRouteFixture.make()
@@ -283,5 +331,19 @@ extension SheetInteractionTests {
 			#expect(bytes.withUnsafeBytes { String(decoding: $0, as: UTF8.self) } == "pg_route_password")
 		}
 
+		@Test("a prepared database URL naming its own CA certificate is set up in the sheet, not saved without it")
+		func preparedCustomCertificateNeedsTheSheet() async throws {
+			let made = try await BrokerRouteFixture.make(lpmJSON: """
+				{"brokerRequests":{"version":1,"environments":{"dev":{"DATABASE_URL":{"presetId":"postgresql","action":"connect-read-only"}}}}}
+				""")
+			defer { made.cleanUp() }
+			let host = SheetTestHost(inspector(made, environment: "dev", key: "DATABASE_URL"), size: NSSize(width: 300, height: 900))
+			defer { host.window.close() }
+			#expect(try await host.waitForText("Save & allow"))
+			try host.enterText("postgresql://reader:pw@db-c.example:5432/app?sslrootcert=/tmp/ca.pem",
+				placeholder: "Paste read-only PostgreSQL URL (postgresql://…)")
+			#expect(try await host.waitForText("sslrootcert"))
+			#expect(try await host.waitForElement(saying: "Save & allow").isEnabledNow == false)
+		}
 	}
 }

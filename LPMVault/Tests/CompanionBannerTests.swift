@@ -44,12 +44,6 @@ extension SheetInteractionTests {
 				size: NSSize(width: 1100, height: 700), keepsRequestedSize: true)
 		}
 
-		private func element(_ label: String, in window: NSWindow) -> AccessibilityTree.Element? {
-			guard let content = window.contentView else { return nil }
-			content.layoutSubtreeIfNeeded()
-			return AccessibilityTree.visibleElements(in: window, of: content).first { $0.isInteractive && $0.says(label, as: .leading) }
-		}
-
 		private func question<V: View>(_ host: SheetTestHost<V>) async throws -> NSWindow {
 			#expect(try await host.waitUntil { host.window.sheets.first != nil }, "Repair asks first")
 			return try #require(host.window.sheets.first)
@@ -127,6 +121,24 @@ extension SheetInteractionTests {
 			}
 			store.openProject(id: "project")
 			return Fixture(store: store, keychain: keychain, defaults: defaults, folder: folder)
+		}
+
+		@Test("a repair question for one project goes when another project opens, and never repairs it")
+		func repairQuestionStaysWithItsProject() async throws {
+			let invalid = #"{"schemaVersion":1}"#
+			let fixture = try await twoProjects(["project": invalid, "other": invalid])
+			defer { fixture.tearDown() }
+			let host = workspace(fixture)
+			defer { host.window.close() }
+			try await host.settle()
+			#expect(try await host.waitForText("This project’s newer data is damaged"))
+			try await host.click("Repair…")
+			_ = try await question(host)
+
+			fixture.store.openProject(id: "other")
+
+			#expect(try await host.waitUntil { host.window.sheets.isEmpty }, "the question about Project goes")
+			#expect(fixture.keychain.companionRepairs.isEmpty)
 		}
 
 		@Test("a project this version can only read offers no edits")

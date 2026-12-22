@@ -6,94 +6,132 @@ import Testing
 
 @testable import LPMVault
 
+@MainActor
+private struct ValueReviewFixture {
+	let store: VaultStore
+	let project: VaultProject
+	let biometric: MockBiometricService
+	let clock: LockedTime
+	let timer: ManualTimer
+	let folder: URL
+	let defaults: UserDefaults
+	let domain: String
+
+	func tearDown() async {
+		store.lock()
+		await timer.finish()
+		store.clipboard.pasteboard.releaseGlobally()
+		defaults.removePersistentDomain(forName: domain)
+		try? FileManager.default.removeItem(at: folder)
+	}
+
+	static func make(history: Bool = false, approval: VaultValueApproval = .afterFiveMinutes) async throws -> ValueReviewFixture {
+		let folder = FileManager.default.temporaryDirectory.appendingPathComponent("value-review-tests-\(UUID().uuidString)")
+		try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+		let domain = "value-review-tests-\(UUID().uuidString)"
+		var keepResources = false
+		defer {
+			if !keepResources {
+				UserDefaults(suiteName: domain)?.removePersistentDomain(forName: domain)
+				try? FileManager.default.removeItem(at: folder)
+			}
+		}
+		let defaults = try #require(UserDefaults(suiteName: domain))
+		let settings = VaultSettings(defaults: defaults)
+		settings.lockAfter = .thirtyMinutes
+		settings.valueApproval = approval
+		settings.rehide = .thirtySeconds
+		settings.clipboardClear = .thirtySeconds
+		let service = KeychainService(
+			testingService: "dev.lpm.vault.value-review-tests.\(UUID().uuidString)", backend: InMemoryKeychainBackend())
+		let sourceDate = Date(timeIntervalSince1970: 1_793_800_000)
+		guard case .success = service.createEnvironments(
+			vaultId: "value-review-tests", projectName: "Demo review", projectPath: "",
+			environments: ["default": ["TOKEN": "DEMO-HISTORY-OLD"]],
+			source: VaultHistorySource(.set, at: sourceDate))
+		else { throw KeychainError.encodingFailed }
+		if history {
+			guard case .success = service.applyVaultTransaction(
+				project: .update(
+					vaultId: "value-review-tests", environments: ["default": ["TOKEN": "DEMO-HISTORY-NEW"]],
+					source: VaultHistorySource(.editKey, at: sourceDate.addingTimeInterval(60))), data: [])
+			else { throw KeychainError.encodingFailed }
+		}
+		let project = try #require(try service.getProjectResult(vaultId: "value-review-tests").get())
+		let biometric = MockBiometricService()
+		let clock = LockedTime(0)
+		let timer = ManualTimer(clock: clock)
+		let importer = MockEnvFileImportService()
+		await importer.setImmediateResult(.success(ImportedEnvFile(secrets: ["TOKEN": "DEMO-IMPORT-NEW"])))
+		let store = VaultStore(
+			keychainService: service, biometricService: biometric, apiService: MockAPIService(),
+			envFileImportService: importer, preferences: defaults, authTokenProvider: { _, _ in nil },
+			autoLockSleep: { try await timer.sleep($0) }, autoLockNow: { clock.value }, settings: settings,
+			projectIconsDirectory: folder.appendingPathComponent("icons"),
+			clipboard: ClipboardManager(pasteboard: .withUniqueName(), sleep: { try await timer.sleep($0) }))
+		store.projects = [project]
+		store.isUnlocked = true
+		store.openProject(id: project.id)
+		store.valueAccess.noteUnlocked()
+		keepResources = true
+		return ValueReviewFixture(store: store, project: project, biometric: biometric, clock: clock, timer: timer,
+			folder: folder, defaults: defaults, domain: domain)
+	}
+
+	static func with(history: Bool = false, _ operation: (ValueReviewFixture) async throws -> Void) async throws {
+		let value = try await make(history: history)
+		do {
+			try await operation(value)
+			await value.tearDown()
+		} catch {
+			await value.tearDown()
+			throw error
+		}
+	}
+}
+
+@Suite("Ordinary value access controls")
+@MainActor
+struct OrdinaryValueAccessControlTests {
+	@Test("the ordinary value gate rejects expired approval when authentication is denied")
+	func ordinaryRevealDenialControl() async throws {
+		try await ValueReviewFixture.with { fixture in
+			fixture.clock.value = 301
+			fixture.biometric.shouldSucceed = false
+			var exposed = false
+			fixture.store.valueAccess.reveal { exposed = true }
+			try #require(try await waitUntil { fixture.biometric.confirmationReasons.count == 1 })
+			try await quietPeriod()
+			#expect(!exposed)
+			#expect(fixture.store.valueAccess.needsApproval)
+		}
+	}
+
+	@Test("the ordinary value gate starts and completes the same controlled remasking timer")
+	func ordinaryRehideControl() async throws {
+		try await ValueReviewFixture.with { fixture in
+			var exposed = false
+			fixture.store.valueAccess.reveal { exposed = true }
+			try #require(try await waitUntil { await fixture.timer.requests.contains(.seconds(30)) })
+			#expect(exposed)
+			#expect(await fixture.timer.requests.filter { $0 == .seconds(30) }.count == 1)
+			let generation = fixture.store.valueAccess.hideGeneration
+			fixture.clock.value = 31
+			await fixture.timer.advance()
+			try #require(try await waitUntil { fixture.store.valueAccess.hideGeneration == generation + 1 })
+		}
+	}
+}
+
 extension SheetInteractionTests {
 	@Suite("Value review access", .serialized)
 	@MainActor
 	struct ValueReviewAccessTests {
-		@MainActor private struct Fixture {
-			let store: VaultStore
-			let project: VaultProject
-			let biometric: MockBiometricService
-			let clock: LockedTime
-			let timer: ManualTimer
-			let folder: URL
-			let defaults: UserDefaults
-			let domain: String
-
-			func tearDown() async {
-				store.lock()
-				await timer.finish()
-				store.clipboard.pasteboard.releaseGlobally()
-				defaults.removePersistentDomain(forName: domain)
-				try? FileManager.default.removeItem(at: folder)
-			}
+		private func withFixture(history: Bool = false, _ operation: (ValueReviewFixture) async throws -> Void) async throws {
+			try await ValueReviewFixture.with(history: history, operation)
 		}
 
-		private func fixture(history: Bool = false, approval: VaultValueApproval = .afterFiveMinutes) async throws -> Fixture {
-			let folder = FileManager.default.temporaryDirectory.appendingPathComponent("value-review-tests-\(UUID().uuidString)")
-			try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-			let domain = "value-review-tests-\(UUID().uuidString)"
-			var keepResources = false
-			defer {
-				if !keepResources {
-					UserDefaults(suiteName: domain)?.removePersistentDomain(forName: domain)
-					try? FileManager.default.removeItem(at: folder)
-				}
-			}
-			let defaults = try #require(UserDefaults(suiteName: domain))
-			let settings = VaultSettings(defaults: defaults)
-			settings.lockAfter = .thirtyMinutes
-			settings.valueApproval = approval
-			settings.rehide = .thirtySeconds
-			settings.clipboardClear = .thirtySeconds
-			let service = KeychainService(
-				testingService: "dev.lpm.vault.value-review-tests.\(UUID().uuidString)", backend: InMemoryKeychainBackend())
-			let sourceDate = Date(timeIntervalSince1970: 1_793_800_000)
-			guard case .success = service.createEnvironments(
-				vaultId: "value-review-tests", projectName: "Demo review", projectPath: "",
-				environments: ["default": ["TOKEN": "DEMO-HISTORY-OLD"]],
-				source: VaultHistorySource(.set, at: sourceDate))
-			else { throw KeychainError.encodingFailed }
-			if history {
-				guard case .success = service.applyVaultTransaction(
-					project: .update(
-						vaultId: "value-review-tests", environments: ["default": ["TOKEN": "DEMO-HISTORY-NEW"]],
-						source: VaultHistorySource(.editKey, at: sourceDate.addingTimeInterval(60))), data: [])
-				else { throw KeychainError.encodingFailed }
-			}
-			let project = try #require(try service.getProjectResult(vaultId: "value-review-tests").get())
-			let biometric = MockBiometricService()
-			let clock = LockedTime(0)
-			let timer = ManualTimer(clock: clock)
-			let importer = MockEnvFileImportService()
-			await importer.setImmediateResult(.success(ImportedEnvFile(secrets: ["TOKEN": "DEMO-IMPORT-NEW"])))
-			let store = VaultStore(
-				keychainService: service, biometricService: biometric, apiService: MockAPIService(),
-				envFileImportService: importer, preferences: defaults, authTokenProvider: { _, _ in nil },
-				autoLockSleep: { try await timer.sleep($0) }, autoLockNow: { clock.value }, settings: settings,
-				projectIconsDirectory: folder.appendingPathComponent("icons"),
-				clipboard: ClipboardManager(pasteboard: .withUniqueName(), sleep: { try await timer.sleep($0) }))
-			store.projects = [project]
-			store.isUnlocked = true
-			store.openProject(id: project.id)
-			store.valueAccess.noteUnlocked()
-			keepResources = true
-			return Fixture(store: store, project: project, biometric: biometric, clock: clock, timer: timer,
-				folder: folder, defaults: defaults, domain: domain)
-		}
-
-		private func withFixture(history: Bool = false, _ operation: (Fixture) async throws -> Void) async throws {
-			let value = try await fixture(history: history)
-			do {
-				try await operation(value)
-				await value.tearDown()
-			} catch {
-				await value.tearDown()
-				throw error
-			}
-		}
-
-		private func importHost(_ fixture: Fixture, presentation: ValueReviewPresentation = ValueReviewPresentation()) async throws -> SheetTestHost<AnyView> {
+		private func importHost(_ fixture: ValueReviewFixture, presentation: ValueReviewPresentation = ValueReviewPresentation()) async throws -> SheetTestHost<AnyView> {
 			let source = EnvImportInput.text("TOKEN=DEMO-IMPORT-NEW")
 			let imported = try await fixture.store.loadEnvImport(source, for: fixture.project.id).get()
 			let review = try await fixture.store.prepareEnvImport(
@@ -106,7 +144,7 @@ extension SheetInteractionTests {
 			return host
 		}
 
-		private func historyHost(_ fixture: Fixture, presentation: ValueReviewPresentation = ValueReviewPresentation()) async throws -> SheetTestHost<AnyView> {
+		private func historyHost(_ fixture: ValueReviewFixture, presentation: ValueReviewPresentation = ValueReviewPresentation()) async throws -> SheetTestHost<AnyView> {
 			await fixture.store.history.open(fixture.project.id)
 			let entry = try #require(fixture.store.history.entries.first { $0.action == "editKey" })
 			fixture.store.history.select(entry.id)
@@ -168,6 +206,53 @@ extension SheetInteractionTests {
 			}
 		}
 
+		@Test("import comparison starts the configured remasking lifecycle")
+		func importReviewRemasks() async throws {
+			try await withFixture { fixture in
+				let host = try await importHost(fixture)
+				defer { host.window.close() }
+				try await host.click("Reveal values")
+				try #require(try await host.waitForText("Vault value for TOKEN revealed visually"))
+				let scheduled = try await waitUntil { await fixture.timer.requests.contains(.seconds(30)) }
+				try #require(scheduled)
+				let sleeps = await fixture.timer.requests
+				fixture.clock.value = 31
+				await fixture.timer.advance()
+				let hidden = try await host.waitForText("Vault value for TOKEN hidden")
+				#expect(hidden)
+				let text = try await host.text()
+				#expect(sleeps.filter { $0 == .seconds(30) }.count == 1)
+				#expect(text.contains("Vault value for TOKEN hidden"))
+			}
+		}
+
+		@Test("history removal starts the configured remasking lifecycle")
+		func historyRemovalRemasks() async throws {
+			try await withFixture(history: true) { fixture in
+				let host = try await historyHost(fixture)
+				defer { host.window.close() }
+				try await host.click("Reveal the value")
+				try #require(try await host.waitUntil {
+					AccessibilityTree.visibleElements(in: host.window, of: host.view).contains {
+						$0.says("The value of TOKEN to remove") && $0.value == "DEMO-HISTORY-OLD"
+					}
+				})
+				let scheduled = try await waitUntil { await fixture.timer.requests.contains(.seconds(30)) }
+				try #require(scheduled)
+				let sleeps = await fixture.timer.requests
+				fixture.clock.value = 31
+				await fixture.timer.advance()
+				let hidden = try await host.waitUntil {
+					AccessibilityTree.visibleElements(in: host.window, of: host.view).contains {
+						$0.says("The value of TOKEN to remove") && $0.value == "hidden"
+					}
+				}
+				#expect(hidden)
+				let field = try await host.waitForElement(saying: "The value of TOKEN to remove")
+				#expect(sleeps.filter { $0 == .seconds(30) }.count == 1)
+				#expect(field.value == "hidden")
+			}
+		}
 
 		@Test("the import editor refuses native selection export and Services for both text types")
 		func importInputRefusesNativeExport() async throws {
@@ -199,13 +284,12 @@ extension SheetInteractionTests {
 			}
 		}
 
-
 		private func hosted<V: View>(_ content: V, presentation: ValueReviewPresentation, size: NSSize) -> SheetTestHost<AnyView> {
 			SheetTestHost(AnyView(ValueReviewHost(content: AnyView(content), presentation: presentation)),
 				size: size, keepsRequestedSize: true, usesHostingView: true)
 		}
 
-		private func inputHost(_ fixture: Fixture, presentation: ValueReviewPresentation = ValueReviewPresentation(),
+		private func inputHost(_ fixture: ValueReviewFixture, presentation: ValueReviewPresentation = ValueReviewPresentation(),
 			text: String = "TOKEN=ab🔑e\u{301}xyz"
 		) async throws -> (SheetTestHost<AnyView>, EnvImportPasteEditor.PasteTextView) {
 			let host = hosted(EnvImportSheet(store: fixture.store, projectID: fixture.project.id, environment: "default"),
@@ -227,7 +311,7 @@ extension SheetInteractionTests {
 			return (host, input)
 		}
 
-		private func withApproval(_ fixture: Fixture, _ operation: (ValueReviewApproval) async throws -> Void) async throws {
+		private func withApproval(_ fixture: ValueReviewFixture, _ operation: (ValueReviewApproval) async throws -> Void) async throws {
 			let approval = ValueReviewApproval()
 			fixture.biometric.authenticateHandlers = [{ await approval.wait() }]
 			do {
@@ -244,6 +328,32 @@ extension SheetInteractionTests {
 			return history
 				? elements.contains { $0.says("The value of TOKEN to remove") && $0.value == "hidden" }
 				: elements.contains { $0.says("Vault value for TOKEN hidden") }
+		}
+
+		@Test("renewed approval reveals a review and starts timed hiding", arguments: [false, true])
+		func renewedApprovalSucceeds(history: Bool) async throws {
+			try await withFixture(history: history) { fixture in
+				let host = try await (history ? historyHost(fixture) : importHost(fixture))
+				defer { host.window.close() }
+				fixture.clock.value = 301
+				try await withApproval(fixture) { approval in
+					try await host.click(history ? "Reveal the value" : "Reveal values")
+					try #require(try await waitUntil { fixture.biometric.confirmationReasons.count == 1 })
+					#expect(isMasked(host, history: history))
+					await approval.answer(true)
+					try #require(try await host.waitUntil { !isMasked(host, history: history) })
+					if history {
+						#expect(try await host.waitForElement(saying: "The value of TOKEN to remove").value == "DEMO-HISTORY-OLD")
+					} else {
+						#expect(try await host.waitForText("Vault value for TOKEN revealed visually"))
+					}
+					try #require(try await waitUntil { await fixture.timer.requests.contains(.seconds(30)) })
+					fixture.clock.value = 332
+					await fixture.timer.advance()
+					#expect(try await host.waitUntil { isMasked(host, history: history) })
+					#expect(!fixture.store.valueAccess.needsApproval)
+				}
+			}
 		}
 
 		@Test("a withdrawn review cannot reveal after delayed approval",
@@ -331,32 +441,81 @@ extension SheetInteractionTests {
 			}
 		}
 
-		@Test("the ordinary value gate rejects expired approval when authentication is denied")
-		func ordinaryRevealDenialControl() async throws {
+		@Test("import Cut removes only its copied selection and Undo restores it")
+		func importCutAndUndo() async throws {
 			try await withFixture { fixture in
-				fixture.clock.value = 301
-				fixture.biometric.shouldSucceed = false
-				var exposed = false
-				fixture.store.valueAccess.reveal { exposed = true }
-				try #require(try await waitUntil { fixture.biometric.confirmationReasons.count == 1 })
-				try await quietPeriod()
-				#expect(!exposed)
-				#expect(fixture.store.valueAccess.needsApproval)
+				let (host, input) = try await inputHost(fixture)
+				defer { host.window.close() }
+				let before = input.string
+				let range = (before as NSString).range(of: "🔑")
+				input.setSelectedRange(range)
+				input.breakUndoCoalescing()
+				let dispatched = NSApp.sendAction(#selector(NSText.cut(_:)), to: input, from: nil)
+				#expect(dispatched)
+				#expect(fixture.store.clipboard.pasteboard.string(forType: .string) == "🔑")
+				#expect(ExactText(input.string) == ExactText((before as NSString).replacingCharacters(in: range, with: "")))
+				try #require(input.undoManager?.canUndo == true)
+				input.undoManager?.undo()
+				#expect(ExactText(input.string) == ExactText(before))
 			}
 		}
 
-		@Test("the ordinary value gate starts and completes the same controlled remasking timer")
-		func ordinaryRehideControl() async throws {
+		@Test("pending import Copy and Cut refuse withdrawn editor state",
+			arguments: [false, true], ["deny", "lock", "dismiss", "selection", "edit", "clear", "mode", "privacy"])
+		func delayedImportCopyIsInvalidated(cutting: Bool, transition: String) async throws {
 			try await withFixture { fixture in
-				var exposed = false
-				fixture.store.valueAccess.reveal { exposed = true }
-				try #require(try await waitUntil { await fixture.timer.requests.contains(.seconds(30)) })
-				#expect(exposed)
-				#expect(await fixture.timer.requests.filter { $0 == .seconds(30) }.count == 1)
-				let generation = fixture.store.valueAccess.hideGeneration
-				fixture.clock.value = 31
-				await fixture.timer.advance()
-				try #require(try await waitUntil { fixture.store.valueAccess.hideGeneration == generation + 1 })
+				let presentation = ValueReviewPresentation()
+				let (host, input) = try await inputHost(fixture, presentation: presentation)
+				defer { host.window.close() }
+				fixture.clock.value = 301
+				input.setSelectedRange((input.string as NSString).range(of: "🔑"))
+				try await withApproval(fixture) { approval in
+					if cutting { input.cut(nil) } else { input.copy(nil) }
+					try #require(try await waitUntil { fixture.biometric.confirmationReasons.count == 1 })
+					switch transition {
+					case "lock": fixture.store.lock()
+					case "dismiss":
+						presentation.visible = false
+						try #require(try await host.waitForText("Review dismissed"))
+					case "selection": input.setSelectedRange(NSRange(location: 0, length: 5))
+					case "edit": input.insertText("changed", replacementRange: input.selectedRange())
+					case "clear": try await host.click("Clear")
+					case "mode":
+						try await host.click("From file")
+						try #require(try await host.waitForText("Drop an .env file here"))
+					case "privacy":
+						presentation.obscured = true
+						try #require(try await host.waitForText("Values covered"))
+					default: break
+					}
+					let afterTransition = input.string
+					await approval.answer(transition != "deny")
+					try await quietPeriod()
+					#expect(fixture.store.clipboard.pasteboard.string(forType: .string) == nil)
+					#expect(ExactText(input.string) == ExactText(afterTransition))
+				}
+			}
+		}
+
+		@Test("renewed import approval copies or cuts only after approval", arguments: [false, true])
+		func renewedImportCopySucceeds(cutting: Bool) async throws {
+			try await withFixture { fixture in
+				let (host, input) = try await inputHost(fixture)
+				defer { host.window.close() }
+				let before = input.string
+				let range = (before as NSString).range(of: "🔑")
+				input.setSelectedRange(range)
+				fixture.clock.value = 301
+				try await withApproval(fixture) { approval in
+					if cutting { input.cut(nil) } else { input.copy(nil) }
+					try #require(try await waitUntil { fixture.biometric.confirmationReasons.count == 1 })
+					#expect(fixture.store.clipboard.pasteboard.string(forType: .string) == nil)
+					#expect(ExactText(input.string) == ExactText(before))
+					await approval.answer(true)
+					try #require(try await waitUntil { fixture.store.clipboard.pasteboard.string(forType: .string) == "🔑" })
+					let expected = cutting ? (before as NSString).replacingCharacters(in: range, with: "") : before
+					#expect(ExactText(input.string) == ExactText(expected))
+				}
 			}
 		}
 	}

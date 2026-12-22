@@ -151,6 +151,54 @@ extension SheetInteractionTests {
 			#expect(try await host.waitForText("Put .env back as it was"))
 		}
 
+		@Test("a review that finds the values changed while it showed writes nothing, and can review again")
+		func reviewChangedWhileShowing() async throws {
+			let (store, _, keychain) = makeStore()
+			defer { store.lock() }
+			let host = try await rawText(store)
+			defer { host.window.close() }
+			try await host.click("Edit")
+			try type("debug", over: "info", in: try await editorView(in: host))
+			try await save(in: host)
+			let sheet = try await reviewSheet(of: host)
+			#expect(try await host.waitForText("Apply 1 change", in: sheet))
+			keychain.simulateCLISet(vaultId: "raw", environment: "default", key: "API_TOKEN", value: "from-cli")
+			try await host.click("Apply 1 change", in: sheet)
+			#expect(try await host.waitForText(".env changed meanwhile, as by the LPM CLI, so nothing was saved.", in: sheet))
+			#expect(keychain.envStorage["raw"]?.environments["default"]?["LOG_LEVEL"] == "info")
+			try await host.click("Review again", in: sheet)
+			#expect(try await host.waitForText("Apply 2 changes", in: sheet), "The token the CLI changed is now a change the edit makes")
+			try await host.click("Apply API_TOKEN", in: sheet)
+			try await host.click("Apply 1 change", in: sheet)
+			#expect(try await host.waitUntil {
+				keychain.envStorage["raw"]?.environments["default"] == Self.values.merging(["API_TOKEN": "from-cli", "LOG_LEVEL": "debug"]) { $1 }
+			})
+		}
+
+		@Test("text copied or cut in the editor goes to the clipboard as every copy of values does")
+		func editorCopiesLikeEveryCopy() async throws {
+			let waits = ClipboardClearWaits()
+			defer { waits.elapse() }
+			let (store, _, _) = makeStore(clearWaits: waits)
+			defer { store.lock() }
+			let host = try await rawText(store)
+			defer { host.window.close() }
+			try await host.click("Edit")
+			let editor = try await editorView(in: host)
+			let lines = editor.string as NSString
+			editor.setSelectedRange(lines.range(of: "LOG_LEVEL=info"))
+			NSApp.sendAction(#selector(NSText.copy(_:)), to: editor, from: nil)
+			let pasteboard = store.clipboard.pasteboard
+			#expect(pasteboard.string(forType: .string) == "LOG_LEVEL=info")
+			#expect(pasteboard.types?.contains(ClipboardManager.concealedType) == true)
+			#expect(try await host.waitUntil { waits.durations == [.seconds(10)] })
+			editor.setSelectedRange((editor.string as NSString).range(of: "API_TOKEN=\"tok en\"\n"))
+			NSApp.sendAction(#selector(NSText.cut(_:)), to: editor, from: nil)
+			#expect(pasteboard.string(forType: .string) == "API_TOKEN=\"tok en\"\n")
+			#expect(!editor.string.contains("API_TOKEN"))
+			#expect(try await host.waitForText("1 removed"))
+		}
+
 		@Test("a save without review that finds the environment changed meanwhile writes nothing, says so, and saves once compared")
 		func changedMeanwhile() async throws {
 			let (store, _, keychain) = makeStore()
@@ -272,29 +320,5 @@ extension SheetInteractionTests {
 			view.cacheDisplay(in: view.bounds, to: bitmap)
 			Attachment.record(try #require(bitmap.representation(using: .png, properties: [:])), named: name + ".png")
 		}
-	}
-}
-
-/// A content view showing Raw text, whose Fix in table can switch it to the table.
-private struct FixInTableView: View {
-	let project: VaultProject
-	let check: ProjectEnvValueCheck
-	@State private var viewMode = VaultEnvironmentViewMode.raw
-
-	var body: some View {
-		VaultContentView(
-			project: project, snapshot: VaultWorkspaceSnapshot(project: project),
-			environments: ["default"], selectedEnvironment: "default",
-			mode: .constant(.environment("default")), filter: .constant(.all),
-			environmentViewMode: $viewMode, sortOrder: .constant(.ascending),
-			searchText: "", selectedKey: .constant(nil), revealedKeys: .constant([]), valueAccess: .unguarded,
-			showsInspector: .constant(false), columnWidths: .constant(VaultProjectTableColumnWidths()),
-			isCopyingAll: false, cliAccess: nil,
-			onCopyAll: {},
-			onImport: {}, onExport: {},
-			valueChecks: VaultValueCheckPresentation(check: check, rules: nil, project: project),
-			onAddSecret: {}, onCopySecret: { _, _ in },
-			onDeleteSecret: { _, _ in }, onResizeColumns: {}
-		)
 	}
 }

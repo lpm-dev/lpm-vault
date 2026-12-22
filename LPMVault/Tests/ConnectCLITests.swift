@@ -467,10 +467,6 @@ extension SheetInteractionTests {
 			#expect(button.help == "Connect my-api-server to the LPM CLI")
 			#expect(try await !host.text().contains("vault 7f3a1e2c"))
 		}
-
-		private func renderedText<V: View>(of view: V, size: NSSize, named name: String) async throws -> AccessibleText {
-			try await AccessibilityTree.text(of: view.environment(\.colorScheme, .light), size: size, attaching: name)
-		}
 	}
 }
 
@@ -582,9 +578,6 @@ struct ProjectCLITaskExampleTests {
 }
 
 extension SheetInteractionTests {
-}
-
-extension SheetInteractionTests {
 	@Test("a project folder without lpm.json shows commands without an unverified-configuration warning")
 	@MainActor
 	func folderWithoutConfigurationIsVerified() async throws {
@@ -605,10 +598,4 @@ extension SheetInteractionTests {
 		#expect(text.contains("env=staging"))
 		#expect(!text.contains("hasn’t been verified"))
 	}
-}
-
-extension SheetInteractionTests {
-}
-
-extension SheetInteractionTests {
 }

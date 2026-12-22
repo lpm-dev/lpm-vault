@@ -9,6 +9,24 @@ private let round4OrganizationID = "00000000-0000-4000-8000-000000000001"
 extension VaultStoreTests {
 	@Suite("Round 4 audit regressions")
 	struct Round4AuditRegressionTests {
+	@Test("single-environment snapshots reuse one sorted-key buffer")
+	func singleEnvironmentSnapshotReusesSortedKeyBuffer() {
+		let project = VaultProject(
+			id: "project",
+			name: "Project",
+			path: "",
+			environments: ["default": ["B": "2", "A": "1"]]
+		)
+		let snapshot = VaultWorkspaceSnapshot(project: project)
+		let environmentKeys = snapshot.sortedKeys(for: "default")
+
+		let allKeysBase = snapshot.allSecretKeys.withUnsafeBufferPointer(\.baseAddress)
+		let environmentKeysBase = environmentKeys.withUnsafeBufferPointer(\.baseAddress)
+
+		#expect(snapshot.allSecretKeys == ["A", "B"])
+		#expect(allKeysBase == environmentKeysBase)
+	}
+
 	@Test("snapshot derives per-environment missing counts from cached key totals")
 	func snapshotMissingKeyCountsAreExact() {
 		let snapshot = VaultWorkspaceSnapshot(project: VaultProject(
@@ -26,6 +44,46 @@ extension VaultStoreTests {
 		#expect(snapshot.missingKeyCount(for: "empty") == 3)
 		#expect(snapshot.missingKeyCount(for: "partial") == 2)
 		#expect(snapshot.missingKeyCount(for: "absent") == 3)
+	}
+
+	@Test("unfiltered content derivation reuses snapshot key buffers")
+	func unfilteredContentDerivationReusesSnapshotKeyBuffers() {
+		let project = VaultProject(
+			id: "project",
+			name: "Project",
+			path: "",
+			environments: ["default": ["B": "2", "A": "1"]]
+		)
+		let snapshot = VaultWorkspaceSnapshot(project: project)
+		let matrix = VaultContentDerivation(
+			project: project,
+			snapshot: snapshot,
+			selectedEnvironment: "default",
+			mode: .matrix,
+			filter: .all,
+			searchText: "",
+			sortOrder: .ascending,
+			revealedKeys: []
+		)
+		let environment = VaultContentDerivation(
+			project: project,
+			snapshot: snapshot,
+			selectedEnvironment: "default",
+			mode: .environment("default"),
+			filter: .all,
+			searchText: "",
+			sortOrder: .ascending,
+			revealedKeys: []
+		)
+
+		let allKeysBase = snapshot.allSecretKeys.withUnsafeBufferPointer(\.baseAddress)
+		let matrixKeysBase = matrix.filteredKeys.withUnsafeBufferPointer(\.baseAddress)
+		let snapshotEnvironmentKeys = snapshot.sortedKeys(for: "default")
+		let snapshotEnvironmentBase = snapshotEnvironmentKeys.withUnsafeBufferPointer(\.baseAddress)
+		let environmentKeysBase = environment.environmentKeys.withUnsafeBufferPointer(\.baseAddress)
+
+		#expect(allKeysBase == matrixKeysBase)
+		#expect(snapshotEnvironmentBase == environmentKeysBase)
 	}
 
 	@Test("incremental snapshots rebuild every project whose cached origin is stale")

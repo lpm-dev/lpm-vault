@@ -383,11 +383,6 @@ extension SheetInteractionTests {
 			return (store, project)
 		}
 
-		/// Clicks the × that removes `member` in the panel.
-		private func removeMember(_ member: String, from host: SheetTestHost<some View>, region: CGRect? = nil) async throws {
-			try await host.click("Remove \(member) from the group", region: region)
-		}
-
 		private func workspace(overridesOTP: Bool = false) async throws -> (VaultStore, SheetTestHost<some View>, String) {
 			let sample = overridesOTP ? Self.sample.replacingOccurrences(of: #""vars":{"#, with: #""overrides":{"OTP":{"format":"url"}},"vars":{"#) : Self.sample
 			let (store, project) = try await store(sample: sample)
@@ -399,26 +394,6 @@ extension SheetInteractionTests {
 			#expect(try await host.waitUntil { store.keyDescriptions[project.id]?.schema?.overview != nil })
 			try await host.click("Schema")
 			#expect(try await host.waitForText("enforced by LPM CLI"))
-			return (store, host, project.path)
-		}
-
-		/// lpm.json with `count` declared keys, all members of the group `many`, the last of them ZEBRA_TOKEN.
-		static func largeGroup(count: Int) -> String {
-			let keys = (0..<count - 1).map { String(format: "KEY_%04d", $0) } + ["ZEBRA_TOKEN"]
-			let vars = keys.map { #""\#($0)":{}"# }.joined(separator: ",")
-			let members = keys.map { #""\#($0)""# }.joined(separator: ",")
-			return #"{"envSchema":{"vars":{\#(vars)},"groups":{"many":{"mode":"allOrNone","vars":[\#(members)]}}}}"#
-		}
-
-		/// The group's panel on its own, as the Schema page shows it beside the table; a new group's for an empty name.
-		private func groupPanel(sample: String, group: String, files: [String: String] = [:]) async throws -> (VaultStore, SheetTestHost<some View>, String) {
-			let (store, project) = try await store(sample: sample, files: files)
-			// The workspace reads lpm.json as it appears; the panel alone doesn't.
-			store.reloadKeyDescriptions()
-			let selection: VaultSchemaSelection = group.isEmpty ? .newGroup : .group(group)
-			let host = SheetTestHost(VaultSchemaPanel(store: store, project: project, environments: ["default"], selection: selection, session: UUID(),
-				onSelect: { _ in }, onFollow: { _ in }, onReview: {}), size: NSSize(width: 320, height: 760), keepsRequestedSize: true, usesHostingView: true)
-			#expect(try await host.waitUntil { store.keyDescriptions[project.id]?.schema?.overview != nil })
 			return (store, host, project.path)
 		}
 	}

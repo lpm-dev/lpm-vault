@@ -125,6 +125,25 @@ extension SheetInteractionTests {
 			return nil
 		}
 
+		@Test("an edit to characters Swift calls equal to the last edit is checked against the rules again")
+		func canonicallyEqualEditIsRechecked() async throws {
+			let folder = FileManager.default.temporaryDirectory.appending(path: "inspector-recheck-\(UUID().uuidString)").path
+			try FileManager.default.createDirectory(atPath: folder, withIntermediateDirectories: true)
+			defer { try? FileManager.default.removeItem(atPath: folder) }
+			try #"{"envSchema":{"vars":{"TOKEN":{"minLength":2}}}}"#.write(toFile: folder + "/lpm.json", atomically: true, encoding: .utf8)
+			let (store, _) = makeStore(["default": ["TOKEN": "ok"]], path: folder)
+			defer { store.lock() }
+			store.reloadKeyDescriptions()
+			let host = SheetTestHost(KeyInspectorFixture(store: store), size: NSSize(width: 300, height: 640))
+			defer { host.window.close() }
+			#expect(try await host.waitUntil { store.valueChecks["inspector"] != nil })
+			try host.enterValue("\u{E9}")
+			#expect(try await host.waitForText("Too short"))
+			try host.enterValue("e\u{301}")
+			#expect(try await host.waitForTextToDisappear("Too short"), "two scalars meet the rule")
+			#expect(store.isUnlocked && store.selectedProject != nil, "the inspector is still shown, so the rule is what passed")
+		}
+
 		@Test("a deferred Save action cannot save a later account's draft")
 		func deferredSaveSessionLifetime() async throws {
 			let (store, keychain) = makeStore(["default": ["TOKEN": "dev"]])
@@ -145,10 +164,6 @@ extension SheetInteractionTests {
 			#expect(keychain.applyVaultTransactionCallCount == 0)
 		}
 
-		private static let generate = "Generate a value for .env"
-		private static let more = "More for the .env value"
-		private static let closeGenerator = "Close the value generator for .env"
-
 		private func makeStore(_ environments: [String: [String: String]], path: String = "") -> (VaultStore, MockKeychainService) {
 			let keychain = MockKeychainService()
 			keychain.envStorage["inspector"] = (name: "Inspector", path: path, environments: environments)
@@ -164,16 +179,6 @@ extension SheetInteractionTests {
 			keychain.envStorage["inspector"]?.environments[environment]?[key]
 		}
 	}
-}
-
-@MainActor
-private final class CloseCounter {
-	var count = 0
-}
-
-@MainActor
-private final class CopiedFormats {
-	var formats: [VaultCopyFormat] = []
 }
 
 private struct KeyInspectorFixture: View {

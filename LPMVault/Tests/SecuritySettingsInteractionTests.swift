@@ -225,17 +225,6 @@ final class LockedCLIStatus: @unchecked Sendable {
 	}
 }
 
-/// A date a test moves, read from a closure that can't say which actor it runs on.
-final class LockedDate: @unchecked Sendable {
-	private let lock = NSLock()
-	private var stored: Date
-	init(_ date: Date) { stored = date }
-	var value: Date {
-		get { lock.withLock { stored } }
-		set { lock.withLock { stored = newValue } }
-	}
-}
-
 /// A count a test reads, kept by a closure that can't say which actor it runs on.
 final class LockedCount: @unchecked Sendable {
 	private let lock = NSLock()

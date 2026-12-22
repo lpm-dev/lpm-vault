@@ -1267,21 +1267,6 @@ extension SheetInteractionTests {
 			#expect(try await store.platformConnectionStore.record(for: expired.id).map(\.accessToken).get() == "vca_new")
 		}
 
-		/// Where the control saying `name` is laid out, in the page's points from its bottom-left. Its
-		/// frame, not its ink: a bordered button's drawn ink is its border or only its title by turns.
-		private func layoutFrame<V: View>(of name: String, in host: SheetTestHost<V>) async throws -> CGRect {
-			let bounds = AccessibilityTree.normalizedBounds(of: try await host.waitForElement(saying: name), in: host.view)
-			let size = host.view.bounds.size
-			return CGRect(x: bounds.minX * size.width, y: bounds.minY * size.height, width: bounds.width * size.width, height: bounds.height * size.height)
-		}
-
-		/// Waits until the page, with nothing connected, shows its empty list. That list is taller than the
-		/// "Loading…" line before it and moves the tiles down, and the page draws it only after the store
-		/// finishes loading, so tiles measured once loading ends can still be where they were.
-		private func waitForEmptyList<V: View>(in host: SheetTestHost<V>) async throws -> Bool {
-			try await host.waitForText("No platforms connected", exactly: true)
-		}
-
 		@Test("a connected team shows with its slug, and Disconnect asks first, then forgets it on this Mac")
 		func disconnects() async throws {
 			_ = try await PlatformConnectionStore(service: keychain).save(
@@ -1302,9 +1287,31 @@ extension SheetInteractionTests {
 			#expect(try await host.waitForText("No platforms connected"))
 		}
 
+		@Test("Disconnect asks a short question, names the account in a card, and Return doesn't disconnect")
+		func disconnectQuestion() async throws {
+			_ = try await PlatformConnectionStore(service: keychain).save(
+				VercelGrant(accessToken: "vca_1", installationID: "icfg_1", teamID: "team_northwind", userID: "u_1")!,
+				account: VercelAccount(name: "Northwind", slug: "northwind"), at: Date()).get()
+			let (store, host) = try await page()
+			defer { host.window.close(); store.lock() }
+			try await host.click("Disconnect Northwind")
+			#expect(try await host.waitUntil { host.window.sheets.first != nil }, "Disconnecting asks first")
+			let dialog = try #require(host.window.sheets.first)
+			#expect(try await host.waitForText("Disconnect this Vercel account?", exactly: true, in: dialog))
+			#expect(try await host.waitForText("Northwind", in: dialog))
+			#expect(try await host.waitForText("Vercel · northwind", in: dialog))
+			let returnKey = try #require(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [],
+				timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: dialog.windowNumber, context: nil,
+				characters: "\r", charactersIgnoringModifiers: "\r", isARepeat: false, keyCode: 36))
+			_ = dialog.performKeyEquivalent(with: returnKey)
+			try await host.settle()
+			#expect(keychain.platformConnectionStorage.count == 1 && host.window.sheets.first === dialog, "Return never disconnects")
+			try await host.click("Cancel", in: dialog)
+			#expect(try await host.waitUntil { host.window.sheets.isEmpty })
+			#expect(keychain.platformConnectionStorage.count == 1)
+		}
 	}
 }
-
 
 /// The URLs a test's view opened, in order.
 final class OpenedURLs: @unchecked Sendable {
@@ -1322,15 +1329,6 @@ extension SheetInteractionTests {
 		private let keychain = MockKeychainService()
 		private let opened = OpenedURLs()
 		private let revoker = ScriptedRevoker()
-
-		private func page(
-			environment: AppEnvironment = .development,
-			connectCloudflare: @escaping PlatformConnections.ConnectCloudflare = { _, _ in .failure(.cancelled) }
-		) -> (VaultStore, SheetTestHost<PlatformsView>) {
-			let store = makeStore(environment: environment, connectCloudflare: connectCloudflare)
-			let host = SheetTestHost(PlatformsView(store: store), size: NSSize(width: 760, height: 1_000), keepsRequestedSize: true, usesHostingView: true)
-			return (store, host)
-		}
 
 		private func makeStore(
 			environment: AppEnvironment = .development,
@@ -1361,16 +1359,6 @@ extension SheetInteractionTests {
 			return try await CloudflareLoginFixture.save(
 				CloudflareLoginFixture.account(subject: subject, label: label, accounts: accounts), in: PlatformConnectionStore(service: keychain),
 				refresh: refresh)
-		}
-
-		private func renameEnabled(in prompt: NSWindow) -> Bool {
-			guard let content = prompt.contentView else { return false }
-			return AccessibilityTree.visibleElements(in: prompt, of: content).first { $0.role == .button && $0.says("Rename") }?.isEnabledNow == true
-		}
-
-		private func says(_ text: String, in window: NSWindow) -> Bool {
-			guard let content = window.contentView else { return false }
-			return AccessibilityTree.text(in: content, root: window).contains(text)
 		}
 
 		@Test("a question about a login just approved hides behind the privacy curtain unanswered, comes back with it, and Connect Anyway goes on")

@@ -411,34 +411,6 @@ extension SheetInteractionTests {
 			#expect(store.schemaDraft(for: "schema-review")?.declaration(of: .key("PORT")).json?["default"] == .string("8080"))
 		}
 
-		private func openReview(_ store: VaultStore, _ host: SheetTestHost<some View>) async throws -> NSWindow {
-			try await host.click("RETRY_COUNT")
-			#expect(try await host.waitForText("STORED VALUES", exactly: true))
-			try host.enterText("5", placeholder: "max")
-			#expect(try await host.waitUntil { store.schemaDraftReview(for: "schema-review", environments: ["default"])?.values == .checked })
-			try await host.click("Review & Save")
-			#expect(try await host.waitUntil { host.window.sheets.first != nil })
-			let sheet = try #require(host.window.sheets.first)
-			#expect(try await host.waitForText("Newly failing", in: sheet))
-			return sheet
-		}
-
-		private func scrollToEnd(_ sheet: NSWindow) throws {
-			func scrollView(in view: NSView) -> NSScrollView? {
-				if let scroll = view as? NSScrollView { return scroll }
-				return view.subviews.lazy.compactMap(scrollView(in:)).first
-			}
-			let scroll = try #require(sheet.contentView.flatMap(scrollView(in:)))
-			let document = try #require(scroll.documentView)
-			document.scroll(NSPoint(x: 0, y: document.isFlipped ? document.bounds.maxY : 0))
-		}
-
-		private func pressReturn(in sheet: NSWindow) throws -> Bool {
-			let event = try #require(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
-				windowNumber: sheet.windowNumber, context: nil, characters: "\r", charactersIgnoringModifiers: "\r", isARepeat: false, keyCode: 36))
-			return sheet.performKeyEquivalent(with: event)
-		}
-
 		private func workspace(_ sample: String = Self.sample) async throws -> (VaultStore, SheetTestHost<some View>, String) {
 			let folder = FileManager.default.temporaryDirectory.appending(path: "schema-review-\(UUID().uuidString)").path
 			try FileManager.default.createDirectory(atPath: folder, withIntermediateDirectories: true)

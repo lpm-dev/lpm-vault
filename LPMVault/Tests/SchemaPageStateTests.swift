@@ -219,16 +219,6 @@ extension SheetInteractionTests {
 			#expect(host.window.sheets.isEmpty, "No review opens after the removal prompt")
 		}
 
-		private func panelShows(_ text: String, in host: SheetTestHost<some View>) async throws -> Bool {
-			let deadline = ContinuousClock.now.advanced(by: testWaitLimit)
-			while ContinuousClock.now < deadline {
-				let lines = host.lines(in: Self.panel)
-				if AccessibleText(lines.map(\.text)).contains(text) { return true }
-				try await Task.sleep(for: .milliseconds(20))
-			}
-			return false
-		}
-
 		/// Closes a sheet with Esc, as its close button's shortcut.
 		private func closeSheet(_ sheet: NSWindow) throws {
 			let event = try #require(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
@@ -244,33 +234,6 @@ extension SheetInteractionTests {
 			let bar = CGRect(x: left, y: 0, width: right - left, height: 30 / host.view.bounds.height)
 			let lines = host.lines(in: bar)
 			return AccessibleText(lines.map(\.text))
-		}
-
-		private func waitForStatusBar(in host: SheetTestHost<some View>, _ condition: (AccessibleText) -> Bool) async throws -> Bool {
-			let deadline = ContinuousClock.now.advanced(by: testWaitLimit)
-			while ContinuousClock.now < deadline {
-				if try await condition(statusBarText(in: host)) { return true }
-				try await Task.sleep(for: .milliseconds(20))
-			}
-			try host.attachSnapshot(named: "status-bar")
-			print("The status bar read: \(try await statusBarText(in: host))")
-			return false
-		}
-
-		/// What the table's key column reads, left of the panel.
-		private func tableText(in host: SheetTestHost<some View>) async throws -> AccessibleText {
-			let column = CGRect(x: 0.2, y: 0, width: 0.2, height: 1)
-			let lines = host.lines(in: column)
-			return AccessibleText(lines.map(\.text))
-		}
-
-		private func waitForTable(in host: SheetTestHost<some View>, _ condition: (AccessibleText) -> Bool) async throws -> Bool {
-			let deadline = ContinuousClock.now.advanced(by: testWaitLimit)
-			while ContinuousClock.now < deadline {
-				if try await condition(tableText(in: host)) { return true }
-				try await Task.sleep(for: .milliseconds(20))
-			}
-			return false
 		}
 
 		private func workspace(_ lpmJSON: String = Self.sample, sortOrder: VaultKeySortOrder = .ascending, schemaPage: Bool = true,

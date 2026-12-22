@@ -1,7 +1,49 @@
-import Foundation
+import AppKit
 import Testing
+import SwiftUI
 
 @testable import LPMVault
+
+extension SheetInteractionTests {
+	@Suite("Account settings presentation")
+	@MainActor
+	struct SettingsPagePresentationTests {
+		@Test("signed out, Account & Sync offers signing in above the server, local server selection only in debug builds, and the menu the app's other settings")
+		func signedOutSettingsOfferLocalServerSelection() async throws {
+			let store = VaultStore(
+				keychainService: MockKeychainService(),
+				biometricService: MockBiometricService(),
+				apiService: MockAPIService(),
+				authTokenProvider: { _, _ in nil }
+			)
+			store.appEnvironment = .production
+			let host = SheetTestHost(VaultSettingsOverlay(store: store, category: .account).environment(VaultAppearanceSettings())
+				.environment(UpdateChecker()).environment(VaultQuitSettings()).environment(\.colorScheme, .light),
+				size: NSSize(width: 900, height: 1000), keepsRequestedSize: true)
+			defer { host.window.close() }
+			try await host.settle()
+			let labels = try await host.text()
+			#expect(labels.contains("Not logged in"))
+			for category in ["General", "Appearance", "Updates"] {
+				#expect(AccessibilityTree.elements(in: host.window).contains { $0.role == .button && $0.says(category) }, "\(category) is in the menu")
+			}
+			#expect(!labels.contains("Open Settings"))
+			// The content, beside the menu, whose rows would otherwise join its lines.
+			let contentStart = (VaultSettingsOverlay.panelFrame(in: CGSize(width: 900, height: 1000)).minX + VaultSettingsOverlay.menuWidth + 2) / 900
+			let lines = AccessibilityTree.lines(in: host.view, region: CGRect(x: contentStart, y: 0, width: 1 - contentStart, height: 1))
+			let explanation = try #require(lines.first { $0.text.contains("Sign in to sync personal") })
+			let signIn = try #require(lines.first { $0.text.contains("Sign In with Browser") })
+			let server = try #require(lines.first { $0.text.caseInsensitiveCompare("Registry Server") == .orderedSame }, "Lines: \(lines.map(\.text))")
+			#expect(explanation.bounds.minY > signIn.bounds.maxY)
+			#expect(signIn.bounds.minY > server.bounds.maxY)
+			#if DEBUG
+			#expect(labels.contains("Use Local"))
+			#else
+			#expect(!labels.contains("Use Local"))
+			#endif
+		}
+	}
+}
 
 @Suite("VaultProject Model")
 struct VaultProjectTests {

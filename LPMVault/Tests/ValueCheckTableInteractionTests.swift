@@ -1,5 +1,4 @@
 import AppKit
-import Observation
 import SwiftUI
 import Testing
 
@@ -9,46 +8,6 @@ extension SheetInteractionTests {
 	@Suite("Value checks in the tables", .serialized)
 	@MainActor
 	struct ValueCheckTableInteractionTests {
-		@Observable
-		final class CheckState {
-			let project: VaultProject
-			var check: ProjectEnvValueCheck?
-			var filter = VaultWorkspaceFilter.invalid
-			var addedKey: String?
-			var selectedKey: String?
-			var showsInspector = false
-
-			init(project: VaultProject, check: ProjectEnvValueCheck) {
-				self.project = project
-				self.check = check
-			}
-		}
-
-		struct CheckContent: View {
-			@Bindable var state: CheckState
-			var mode: VaultWorkspaceMode = .matrix
-
-			var body: some View {
-				VaultContentView(
-					project: state.project,
-					snapshot: VaultWorkspaceSnapshot(project: state.project),
-					environments: ["default", "production"], selectedEnvironment: "production",
-					mode: .constant(mode),
-					filter: $state.filter, environmentViewMode: .constant(.table),
-					sortOrder: .constant(.ascending), searchText: "",
-					selectedKey: $state.selectedKey, revealedKeys: .constant([]), valueAccess: .unguarded,
-					showsInspector: $state.showsInspector,
-					columnWidths: .constant(VaultProjectTableColumnWidths()),
-					isCopyingAll: false,
-					cliAccess: nil,
-					onCopyAll: {}, onImport: {}, onExport: {},
-					valueChecks: VaultValueCheckPresentation(
-						check: state.check, rules: nil, project: state.project),
-					onAddSecret: {}, onAddKey: { state.addedKey = $0 }, onCopySecret: { _, _ in },
-					onDeleteSecret: { _, _ in }, onResizeColumns: {})
-			}
-		}
-
 		@Test("the tables mark failing values, show required and default values, and the Invalid view lists only failing keys")
 		func tablesShowChecks() async throws {
 			let folder = FileManager.default.temporaryDirectory.appending(path: "value-check-tables-\(UUID().uuidString)").path

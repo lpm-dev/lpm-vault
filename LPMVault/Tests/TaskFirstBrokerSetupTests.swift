@@ -5,38 +5,6 @@ import Testing
 
 @testable import LPMVault
 
-private final class StubAgentController: AgentServiceControlling, @unchecked Sendable {
-	private let lock = NSLock()
-	private var currentStatus: AgentRegistrationStatus
-	private(set) var registerCalls = 0
-	private(set) var openLoginItemsCalls = 0
-	var statusAfterRegister: AgentRegistrationStatus
-
-	init(initial: AgentRegistrationStatus, afterRegister: AgentRegistrationStatus = .enabled) {
-		self.currentStatus = initial
-		self.statusAfterRegister = afterRegister
-	}
-
-	var status: AgentRegistrationStatus {
-		lock.withLock { currentStatus }
-	}
-
-	func register() throws {
-		lock.withLock {
-			registerCalls += 1
-			currentStatus = statusAfterRegister
-		}
-	}
-
-	func unregister() throws {
-		lock.withLock { currentStatus = .notRegistered }
-	}
-
-	func openLoginItemsSettings() {
-		lock.withLock { openLoginItemsCalls += 1 }
-	}
-}
-
 private final class EmptySpyAgentManager: AgentManaging, @unchecked Sendable {
 	func listState() throws(AgentManageError) -> AgentManageSnapshot {
 		AgentManageSnapshot(
@@ -413,6 +381,56 @@ extension SheetInteractionTests {
 			#expect(pg.database == "analytics")
 			#expect(pg.user == "analytics_ro")
 			#expect(pg.host == "db.example.com")
+		}
+
+		@Test("PostgreSQL superuser override resets when destination changes and review describes the override explicitly")
+		func postgresSuperuserOverrideResetsOnDestinationChangeAndUpdatesReviewLabel() async throws {
+			let project = VaultProject(
+				id: "proj-pg-superuser-reset",
+				name: "Superuser Reset App",
+				path: "",
+				environments: ["live": ["APP_NAME": "demo"]]
+			)
+			let (store, _) = try await makeIsolatedStore(project: project)
+
+			let host = SheetTestHost(
+				BrokerConversionSheet(
+					store: store,
+					project: project,
+					target: BrokerConversionTarget(projectId: project.id, environment: "live", key: "DATABASE_URL")
+				),
+				size: NSSize(width: 600, height: 920)
+			)
+			defer { host.window.close() }
+			try await host.settle()
+
+			try host.enterText("postgresql://postgres:secret@host-a.example:5432/db_a", placeholder: "Paste read-only PostgreSQL URL (postgresql://…)")
+			try await host.settle()
+			let textAfterA = try await host.text()
+			#expect(textAfterA.contains("Proceed with postgres anyway"), "Expected superuser toggle in: \(textAfterA)")
+
+			let overrideToggle = try await host.waitForElement(saying: "Proceed with postgres anyway")
+			overrideToggle.press()
+			try await host.settle()
+			let reviewAfterOverride = try await host.text()
+			#expect(reviewAfterOverride.contains("Connect with superuser role (override)"), "Expected override label in: \(reviewAfterOverride)")
+			#expect(!reviewAfterOverride.contains("Live · Connect with a read-only role"))
+
+			// Changing destination must clear the superuser override so Send Through LPM is blocked again.
+			try host.enterText("postgresql://postgres:secret@host-b.example:5432/db_b", placeholder: "Paste read-only PostgreSQL URL (postgresql://…)")
+			try await host.settle()
+			let textAfterB = try await host.text()
+			#expect(textAfterB.contains("Live · Connect with a read-only role"), "Expected read-only headline restored after destination change: \(textAfterB)")
+			#expect(!textAfterB.contains("Connect with superuser role (override)"))
+			let toggleAfterB = try await host.waitForElement(saying: "Proceed with postgres anyway")
+			#expect(toggleAfterB.isOn == false)
+
+			let content = try #require(host.window.contentView)
+			content.layoutSubtreeIfNeeded()
+			let submitButton = AccessibilityTree.elements(in: content).first {
+				$0.role == .button && $0.label == "Send Through LPM"
+			}
+			#expect(submitButton?.isEnabled == false)
 		}
 
 	}

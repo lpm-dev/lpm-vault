@@ -1843,13 +1843,7 @@ extension SheetInteractionTests {
 			#expect(biometric.confirmationReasons == ["Publish 2 secrets to northwind/storefront / Repository on GitHub"])
 			#expect(github.names(in: GitHubScope(repository: "northwind/storefront", environment: nil)).secrets == ["API_TOKEN", "SHARED_KEY"])
 		}
-
 	}
-}
-
-@MainActor
-private final class OpenedDestinations {
-	var values: [PublishDestination?] = []
 }
 
 /// Cloudflare's API through a Worker simulator, recording the token each request went with; a

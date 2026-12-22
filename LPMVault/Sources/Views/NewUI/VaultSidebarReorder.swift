@@ -243,7 +243,6 @@ struct VaultSidebarAutoscroll: View {
 		var velocity: CGFloat = 0 {
 			didSet { velocity == 0 ? stop() : start() }
 		}
-		var isScrolling: Bool { link != nil }
 		private var link: CADisplayLink?
 		private var lastFrame: CFTimeInterval?
 

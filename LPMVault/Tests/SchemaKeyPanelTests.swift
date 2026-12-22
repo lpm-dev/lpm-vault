@@ -231,6 +231,20 @@ extension SheetInteractionTests {
 				"The copy has only the fields the original sets")
 		}
 
+		@Test("renaming says when the new name makes a key public, and a secret key can't take a public prefix")
+		func renameExposure() async throws {
+			let (store, host, folder) = try await workspace()
+			defer { host.window.close(); store.lock(); try? FileManager.default.removeItem(atPath: folder) }
+			try await host.click("PORT")
+			#expect(try await host.waitForText("STORED VALUES", exactly: true))
+			try host.enterText("NEXT_PUBLIC_PORT", placeholder: "KEY_NAME")
+			#expect(try await host.waitForText("Becomes public"))
+			try await host.click("API_TOKEN")
+			#expect(try await host.waitUntil { host.fieldText(placeholder: "KEY_NAME") == "API_TOKEN" })
+			try host.enterText("NEXT_PUBLIC_TOKEN", placeholder: "KEY_NAME")
+			#expect(try await host.waitForText("Secret keys can’t start with NEXT_PUBLIC_"))
+		}
+
 		static let overridden = #"""
 			{"envSchema":{
 				"extends":["schemas/base.json"],

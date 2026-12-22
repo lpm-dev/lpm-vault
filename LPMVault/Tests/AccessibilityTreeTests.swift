@@ -31,6 +31,23 @@ extension SheetInteractionTests {
 			#expect(try await host.waitForTextToDisappear("Pressed 0"))
 		}
 
+		@Test("a switch says the text beside it and what VoiceOver reads for its state, and toggles and selections say theirs")
+		func readsNamesAndStates() async throws {
+			let host = SheetTestHost(StatesFixture(), size: NSSize(width: 360, height: 200), keepsRequestedSize: true)
+			defer { host.window.close() }
+			try await host.settle()
+			let elements = AccessibilityTree.visibleElements(in: host.window, of: host.view)
+			let approval = try #require(elements.first { $0.role == .checkBox && $0.says("Approval") })
+			#expect(approval.label == nil && approval.title == "Approval", "A switch is named by the text beside it")
+			#expect(approval.value == "Required")
+			#expect(approval.isOn == true)
+			let reveal = try #require(elements.first { $0.says("Reveal") })
+			#expect(reveal.role == .checkBox && reveal.isOn == false)
+			let chosen = try #require(elements.first { $0.says("Chosen") })
+			#expect(chosen.role == .button && chosen.isSelected && chosen.isOn == nil)
+			#expect(elements.first { $0.says("Other") }?.isSelected == false)
+		}
+
 		@Test("clicking a segmented control selects the segment under the point without waiting on a mouse-up")
 		func clicksTrackingControls() async throws {
 			let host = SheetTestHost(SegmentsFixture(), size: NSSize(width: 360, height: 120), keepsRequestedSize: true)
@@ -42,6 +59,46 @@ extension SheetInteractionTests {
 			#expect(try await host.waitForText("Showing Icons"))
 		}
 
+		@Test("a click finds the element saying the label, then one beginning with it, then one saying it as whole words")
+		func matchingTiers() async throws {
+			var clicked: [String] = []
+			let host = SheetTestHost(MatchingFixture { clicked.append($0) }, size: NSSize(width: 480, height: 260), keepsRequestedSize: true)
+			defer { host.window.close() }
+			try await host.settle()
+			try await host.click("PORT")
+			try await host.click("Exactly one of")
+			try await host.click("REGION")
+			try await host.click("Save")
+			#expect(try await host.waitUntil { clicked.count == 4 })
+			#expect(clicked == ["port row", "mode option", "region row", "save"],
+				"PORT isn't found in Import; a label beginning with the words beats one that only holds them")
+		}
+
+		@Test("a quit sent to the test process, which has finished launching to read the tree, doesn't end the run")
+		func refusesQuit() async throws {
+			let host = SheetTestHost(Text("Still here").frame(width: 200, height: 80), size: NSSize(width: 200, height: 80))
+			defer { host.window.close() }
+			try await host.settle()
+			let quit = NSAppleEventDescriptor(eventClass: AEEventClass(kCoreEventClass), eventID: AEEventID(kAEQuitApplication),
+				targetDescriptor: NSAppleEventDescriptor.currentProcess(), returnID: AEReturnID(kAutoGenerateReturnID),
+				transactionID: AETransactionID(kAnyTransactionID))
+			_ = try? quit.sendEvent(options: [.waitForReply], timeout: 2)
+			try await host.settle()
+			#expect(try await host.waitForText("Still here"))
+		}
+
+		@Test("stops of the main run loop, as frameworks send a test process, don't end the run")
+		func survivesRunLoopStop() async throws {
+			let host = SheetTestHost(Text("Still here").frame(width: 200, height: 80), size: NSSize(width: 200, height: 80))
+			defer { host.window.close() }
+			for _ in 0..<3 {
+				CFRunLoopStop(CFRunLoopGetMain())
+				// Each stop, apart, can land on the run loop started again after the one before.
+				try await letStartedWorkGetAhead()
+			}
+			#expect(try await host.waitForText("Still here"))
+		}
+
 		@Test("a sheet is read in its own window")
 		func readsSheets() async throws {
 			let host = SheetTestHost(SheetFixture(), size: NSSize(width: 520, height: 360))
@@ -50,6 +107,18 @@ extension SheetInteractionTests {
 			#expect(try await host.waitForText("Quit with unsaved changes?", in: sheet))
 			#expect(try await !host.text().contains("Quit with unsaved changes?"), "The window behind the sheet doesn't say the sheet's text")
 		}
+	}
+
+	@Test("native clicks ignore controls outside the visible window")
+	func clippedNativeButtonsAreNotClicked() async throws {
+		let visible = NativeClicks(), clipped = NativeClicks()
+		let fixture = ClippedButtonFixture(visibleAction: { visible.count += 1 }, clippedAction: { clipped.count += 1 })
+		let host = SheetTestHost(fixture.frame(width: 620, height: 240), size: NSSize(width: 620, height: 240), keepsRequestedSize: true)
+		defer { host.window.close() }
+		try await host.settle()
+		try await host.click("CLIPPED BUTTON")
+		#expect(visible.count == 1)
+		#expect(clipped.count == 0)
 	}
 
 	@Test("a native button is clicked as itself, enabled or not", arguments: [true, false])
@@ -109,25 +178,6 @@ private struct StatesFixture: View {
 	}
 }
 
-private struct RowsFixture: View {
-	let onCopy: (String) -> Void
-
-	var body: some View {
-		VStack {
-			HStack {
-				Text("API_KEY")
-				Button("Copy") { onCopy("left") }
-				Spacer()
-				Text("3 environments")
-				Button("Copy") { onCopy("right") }
-			}
-			.padding()
-			Spacer()
-		}
-		.frame(width: 480, height: 200)
-	}
-}
-
 private struct MatchingFixture: View {
 	let onClick: (String) -> Void
 
@@ -143,56 +193,6 @@ private struct MatchingFixture: View {
 		}
 		.padding()
 		.frame(width: 480, height: 260, alignment: .topLeading)
-	}
-}
-
-/// A scroll area 100 points tall showing all of its first 80-point row and
-/// a quarter of its second, over a button that catches a click below it.
-private struct ScrolledRowsFixture: View {
-	let onClick: (String) -> Void
-
-	var body: some View {
-		VStack(spacing: 0) {
-			ScrollView {
-				VStack(spacing: 0) {
-					ForEach(["Row one", "Row two", "Row three"], id: \.self) { row in
-						Button { onClick(row) } label: {
-							Text(row).frame(maxWidth: .infinity, minHeight: 80, alignment: .topLeading).contentShape(Rectangle())
-						}
-						.buttonStyle(.plain)
-					}
-				}
-			}
-			.frame(height: 100)
-			Button { onClick("below") } label: {
-				Text("Below").frame(maxWidth: .infinity, maxHeight: .infinity).contentShape(Rectangle())
-			}
-			.buttonStyle(.plain)
-		}
-		.frame(width: 320, height: 220)
-	}
-}
-
-/// A table's header cell: its text inset 20 points, on a fill, with
-/// hairlines along its top and bottom as macOS 15 reads into the cell.
-private struct HeaderCellFixture: View {
-	var body: some View {
-		VStack {
-			Button {} label: {
-				Text("Key")
-					.font(.system(size: 11, weight: .semibold))
-					.foregroundStyle(Color(white: 0.25))
-					.padding(.horizontal, 20)
-					.frame(width: 160, height: 34, alignment: .leading)
-					.background(Color(white: 0.98))
-					.overlay(alignment: .top) { Rectangle().fill(Color(white: 0.89)).frame(height: 1) }
-					.overlay(alignment: .bottom) { Rectangle().fill(Color(white: 0.89)).frame(height: 1) }
-			}
-			.buttonStyle(.plain)
-			.accessibilityLabel("Key")
-		}
-		.frame(width: 360, height: 120)
-		.background(Color.white)
 	}
 }
 

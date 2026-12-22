@@ -37,6 +37,57 @@ extension SheetInteractionTests {
 			#expect(try await host.waitForText("TOKEN, set in 1 of 1 environments, values shown"))
 		}
 
+		@Test("unsaved edits of a removed project stay recoverable, even after it returns", arguments: [false, true])
+		func removedProjectKeepsEdits(hiddenInSettings: Bool) async throws {
+			let keychain = MockKeychainService()
+			let (store, biometric) = makeStore(keychain: keychain)
+			defer { store.lock() }
+			let host = try await workspace(store)
+			defer { host.window.close() }
+			try selectRow(0, in: host)
+			try await host.settle()
+			try host.enterValue("unsaved-removed-project")
+			try await host.settle()
+			if hiddenInSettings { store.showSettings(); try await host.settle() }
+			let saved = keychain.envStorage.removeValue(forKey: "workspace")
+			await store.refreshLocalState()
+			try await host.settle()
+			keychain.envStorage["workspace"] = saved
+			await store.refreshLocalState()
+			store.openProject(id: "workspace")
+			#expect(try await host.waitForText("UNSAVED EDITS", exactly: true))
+			#expect(try await host.waitForText("deleted outside the editor"))
+			store.clipboard.pasteboard.clearContents()
+			store.clipboard.pasteboard.setString("unsaved-removed-project", forType: .string)
+			try await host.click("Copy value")
+			#expect(try await host.waitUntil { store.clipboard.pasteboard.string(forType: .string) == "unsaved-removed-project" })
+			#expect(biometric.authenticateCallCount == 0, "Copying asks nothing more than unlocking did")
+			#expect(try await host.waitForText("Copied"))
+			#expect(keychain.envStorage["workspace"]?.environments["default"]?["TOKEN"] == "fixture-value")
+			try await host.click("Discard")
+			try await host.settle()
+			#expect(try await !host.text().contains("UNSAVED EDITS"))
+			#expect(store.keyDrafts.drafts.isEmpty)
+		}
+
+		@Test("copy all during a refresh copies the values it publishes, without Touch ID")
+		func copyAllWaitsForRefresh() async throws {
+			let keychain = MockKeychainService()
+			let (store, biometric) = makeStore(keychain: keychain)
+			defer { store.lock() }
+			let host = try await workspace(store)
+			defer { host.window.close() }
+			let release = try await holdRefresh(of: store, keychain: keychain)
+			keychain.simulateCLISet(vaultId: "workspace", environment: "default", key: "TOKEN", value: "cli-updated")
+			try await host.click("Copy all")
+			#expect(try await host.waitForText("Copying all .env values"))
+			#expect(store.clipboard.pasteboard.string(forType: .string) == nil)
+			await release()
+			#expect(try await host.waitUntil { store.clipboard.pasteboard.string(forType: .string) == "TOKEN=\"cli-updated\"\n" })
+			#expect(try await host.waitForText("Copied"))
+			#expect(biometric.authenticateCallCount == 0)
+		}
+
 		@Test("a failed refresh pauses secret actions behind a retry banner")
 		func failedRefreshShowsRetryBanner() async throws {
 			let keychain = MockKeychainService()
@@ -112,7 +163,7 @@ extension SheetInteractionTests {
 		}
 
 		@Test("a copy all waiting for a refresh copies nothing once its environment isn't shown",
-			arguments: ["settings", "project", "lock"])
+			arguments: ["settings", "environment", "project", "lock"])
 		func copyAllEndsWithItsContext(transition: String) async throws {
 			let keychain = MockKeychainService()
 			let (store, _) = makeStore(environments: ["default": ["TOKEN": "fixture-value"], "production": ["TOKEN": "other-value"]],
@@ -125,6 +176,7 @@ extension SheetInteractionTests {
 			#expect(try await host.waitForText("Copying all .env values"))
 			switch transition {
 			case "settings": store.showSettings()
+			case "environment": store.selectEnvironment("production")
 			case "project": store.openProject(id: "other")
 			default: store.lock()
 			}
@@ -133,6 +185,11 @@ extension SheetInteractionTests {
 			try await host.settle()
 			#expect(store.clipboard.pasteboard.string(forType: .string) == nil)
 			#expect(try await !host.text().contains("Copied"))
+			if transition == "settings" {
+				store.openProject(id: "workspace")
+				try await host.settle()
+				#expect(try await !host.text().contains("Copied"))
+			}
 		}
 
 		@Test("Settings shows over the workspace, hides it from VoiceOver, and closing returns to the project")
@@ -192,16 +249,13 @@ extension SheetInteractionTests {
 
 		private func workspace(
 			_ store: VaultStore,
-			size: NSSize = NSSize(width: 1600, height: 800),
-			copyFeedback: ManualFeedbackTimer = ManualFeedbackTimer(),
 			defaults: UserDefaults? = nil
 		) async throws -> SheetTestHost<some View> {
 			await store.refreshCliAccess()
 			let defaults = try defaults ?? #require(UserDefaults(suiteName: "workspace-interaction"))
 			let host = SheetTestHost(VaultWorkspaceView(store: store).environment(UpdateChecker()).environment(VaultAppearanceSettings(defaults: defaults)).environment(VaultQuitSettings(defaults: defaults))
-				.environment(\.vaultCopyFeedbackTimer, copyFeedback.timer)
 				.defaultAppStorage(defaults),
-				size: size, keepsRequestedSize: true, usesHostingView: true)
+				size: NSSize(width: 1600, height: 800), keepsRequestedSize: true, usesHostingView: true)
 			#expect(try await host.waitUntil { store.workspaceSnapshots["workspace"] != nil })
 			try await host.settle()
 			return host

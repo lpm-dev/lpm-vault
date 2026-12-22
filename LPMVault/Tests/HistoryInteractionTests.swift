@@ -149,6 +149,26 @@ extension SheetInteractionTests {
 			}, "The value it replaced reads as removed")
 		}
 
+		@Test("Return doesn't apply a review that deletes an environment")
+		func returnNeverDeletes() async throws {
+			let (store, service, _) = try makeStore()
+			defer { store.lock() }
+			let host = try await workspace(store)
+			defer { host.window.close() }
+			try await openHistory(host)
+			try await host.click("Set 2 keys")
+			try await host.click("Undo This Change…")
+			let review = try await sheet(of: host)
+			#expect(try await host.waitForText("Also delete the empty environment", in: review))
+			let event = try #require(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [],
+				timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: review.windowNumber, context: nil,
+				characters: "\r", charactersIgnoringModifiers: "\r", isARepeat: false, keyCode: 36))
+			#expect(!review.performKeyEquivalent(with: event), "no button takes Return")
+			try await host.settle()
+			#expect(host.window.sheets.first === review)
+			#expect(try values(service) == Self.edited)
+		}
+
 		@Test("turning history off asks, then Touch ID, deletes it, and the page offers to turn it on again")
 		func turningHistoryOff() async throws {
 			let (store, service, biometric) = try makeStore()

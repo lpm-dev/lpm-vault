@@ -514,21 +514,6 @@ final class SheetTestHost<V: View> {
 		NSApplication.shared.sendEvent(event)
 	}
 
-	/// Starts editing the text field at `index` in reading order and presses Esc in it.
-	func escapeWhileEditing(fieldAt index: Int, secure: Bool) throws {
-		let field = try field(at: index, secure: secure)
-		window.makeFirstResponder(field)
-		try #require(field.currentEditor() != nil)
-		try sendEscape()
-	}
-
-	/// Presses Esc in the window, wherever focus is, through the application so
-	/// event monitors see it as they would a real key press.
-	func sendEscape() throws {
-		let event = try #require(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber, context: nil, characters: "\u{1b}", charactersIgnoringModifiers: "\u{1b}", isARepeat: false, keyCode: 53))
-		NSApplication.shared.sendEvent(event)
-	}
-
 	/// Whether the text field at `index` in reading order is being edited.
 	func isEditing(fieldAt index: Int, secure: Bool) throws -> Bool {
 		// SwiftUI keeps a field editor attached after editing ends, so check who has focus.
@@ -700,33 +685,6 @@ final class SheetTestHost<V: View> {
 		(window as? VaultPopoverPanel)?.isClosing == true
 	}
 
-	func generatorWindow() async throws -> NSWindow {
-		let deadline = ContinuousClock.now.advanced(by: testWaitLimit)
-		while true {
-			if let panel = try await visibleGeneratorWindow() {
-				try await settle()
-				return panel
-			}
-			guard ContinuousClock.now < deadline else { throw CocoaError(.coderValueNotFound) }
-			try await Task.sleep(for: .milliseconds(10))
-		}
-	}
-
-	func waitForGeneratorDismissal(_ panel: NSWindow) async throws -> Bool {
-		try await waitUntil { !panel.isVisible }
-	}
-
-	/// The generator's popover, told from a menu's by its heading, leaving out
-	/// popovers already closing.
-	func visibleGeneratorWindow() async throws -> NSWindow? {
-		let candidates = NSApp.windows.filter { $0 !== window && $0.isVisible && !($0.contentView?.bounds.isEmpty ?? true) && !Self.isClosing($0) }
-		for candidate in candidates where !window.sheets.contains(candidate) {
-			guard let content = candidate.contentView else { continue }
-			if AccessibilityTree.text(in: content, root: candidate).contains("Generate value", options: .caseInsensitive) { return candidate }
-		}
-		return nil
-	}
-
 	/// The editable text field showing `placeholder`.
 	func textField(placeholder: String) -> NSTextField? {
 		textFields(in: view).first { $0.shownPlaceholder == placeholder }
@@ -813,21 +771,6 @@ final class SheetTestHost<V: View> {
 		let point = AccessibilityTree.center(of: element, in: window)
 		try NativeTestClick.send(to: window, at: point)
 		return point
-	}
-
-	func rowIsHighlighted(inset: CGFloat, rowMidY: CGFloat) throws -> Bool {
-		let image = try snapshot(view)
-		let context = try #require(CGContext(data: nil, width: image.width, height: image.height,
-			bitsPerComponent: 8, bytesPerRow: image.width * 4, space: CGColorSpaceCreateDeviceRGB(),
-			bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
-		context.draw(image, in: CGRect(x: 0, y: 0, width: image.width, height: image.height))
-		let pixels = try #require(context.data).assumingMemoryBound(to: UInt8.self)
-		let scale = CGFloat(image.width) / view.bounds.width
-		let row = Int((view.bounds.height - rowMidY) * scale)
-		let inside = (row * image.width + Int(inset * scale)) * 4
-		let outside = (row * image.width + Int(3 * scale)) * 4
-		let difference = (0..<3).reduce(0) { $0 + abs(Int(pixels[inside + $1]) - Int(pixels[outside + $1])) }
-		return difference > 24
 	}
 
 	/// The bottom `height` points of `target`, in its own coordinates.
@@ -959,22 +902,6 @@ struct SheetInteractionTests {
 		#expect(!FileManager.default.fileExists(atPath: source.appendingPathComponent("lpm.json").path))
 	}
 
-	/// A checkout whose lpm.json links the project, apart from the folder the
-	/// project records, which the CLI would link on its own.
-	private func checkoutOfAProjectWithValues(defaults: UserDefaults) throws -> (store: VaultStore, keychain: MockKeychainService, checkout: URL, cleanup: () -> Void) {
-		let recorded = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-		let checkout = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-		for folder in [recorded, checkout] {
-			try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-		}
-		try Data(#"{"vault":"sheet-regression"}"#.utf8).write(to: checkout.appendingPathComponent("lpm.json"))
-		let (store, keychain) = makeStore(path: recorded.path, preferences: defaults)
-		ProjectCLILink.rememberFolder(checkout.path, vaultId: "sheet-regression", defaults: defaults)
-		return (store, keychain, checkout, {
-			for folder in [recorded, checkout] { try? FileManager.default.removeItem(at: folder) }
-		})
-	}
-
 	@Test("Cancel or Close discards a typed value at once, even one that's revealed, as the sheet closes", arguments: ["Cancel", "Close"])
 	func discardedValueClearsAtOnce(control: String) async throws {
 		let (store, keychain) = makeStore()
@@ -1002,29 +929,17 @@ struct SheetInteractionTests {
 		#expect(try await host.waitUntil { stored(keychain, "default", "TOKEN").map(ExactText.init) == ExactText(value) })
 	}
 
-	/// Moves focus off the sheet's text fields: through the generator popover, or by tabbing to a control.
-	private func focusControl(_ transition: String, in sheet: NSWindow, host: SheetTestHost<AddVariablePresentedFixture>) async throws {
-		if transition == "generator" {
-			try await host.click("Generate", in: sheet)
-			_ = try await host.generatorWindow()
-			try await host.click("New Key", in: sheet)
-		} else {
-			for _ in 0..<2 { try host.key("\t", code: 48, in: sheet); try await host.settle() }
-		}
+	@Test("a revealed value shows where its hidden characters are, and VoiceOver hears that it's shown, not the value")
+	func addVariableHiddenCharacterPreview() async throws {
+		let (store, _) = makeStore()
+		let host = SheetTestHost(AddVariableSheet(store: store, projectId: "sheet-regression", environment: "default", initialKey: "TOKEN", initialValueRevealed: true), size: NSSize(width: 560, height: 640))
+		defer { host.window.close() }
 		try await host.settle()
-	}
-}
-
-private struct AddVariablePresentedFixture: View {
-	let store: VaultStore
-	var key = "CONTROL"
-	@State private var shown = true
-
-	var body: some View {
-		Color.clear.frame(width: 800, height: 650)
-			.sheet(isPresented: $shown) {
-				AddVariableSheet(store: store, projectId: "sheet-regression", environment: "default", initialKey: key)
-			}
+		try host.enterText("ab\u{2066}cd", at: 1)
+		#expect(try await host.waitForText("Warning: the value has hidden characters: left-to-right isolate at character 3."))
+		#expect(try await host.waitForText("The value with its hidden characters shown, revealed visually"))
+		#expect(try await host.waitForElement(saying: "Remove hidden characters").isEnabled)
+		#expect(try await !host.text().contains("Trim the ends"), "Only the fixes that change the value are offered")
 	}
 }
 

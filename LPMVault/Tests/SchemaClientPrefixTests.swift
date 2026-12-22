@@ -470,6 +470,25 @@ extension SheetInteractionTests {
 			#expect(try await host.waitUntil { !popover.isVisible }, "The review takes over from the popover")
 		}
 
+		@Test("Return adds only the prefix whose change was shown, not text typed since")
+		func staleReturn() async throws {
+			let (store, host, folder) = try await workspace()
+			defer { host.window.close(); store.lock(); try? FileManager.default.removeItem(atPath: folder) }
+			try await host.click("Client Prefixes")
+			let popover = try await host.popoverWindow()
+			try host.typeText("ACME_PUBLIC_", placeholder: "e.g. PUBLIC_", in: popover)
+			#expect(try await host.waitForText("become public with", in: popover))
+			// No render between the new text and Return: the change shown is still ACME_PUBLIC_'s.
+			try host.typeText("ACME_PUBLIC_EXTRA", placeholder: "e.g. PUBLIC_", in: popover)
+			try host.pressWhileEditing("\r", code: 36, in: popover)
+			try await host.settle()
+			#expect(store.schemaDraft(for: "schema-prefixes") == nil, "A prefix without its underscore isn't added")
+			try host.typeText("ACME_PUBLIC_", placeholder: "e.g. PUBLIC_", in: popover)
+			#expect(try await host.waitForText("become public with", in: popover))
+			try host.pressWhileEditing("\r", code: 36, in: popover)
+			#expect(try await host.waitUntil { store.schemaDraft(for: "schema-prefixes").map(ProjectEnvSchemaClientPrefixes.own(in:)) == ["WIDGET_", "ACME_PUBLIC_"] })
+		}
+
 		@Test("a review that gives up an import's Secret leads with it, and Return doesn't save")
 		func reviewWarningNeedsAClick() async throws {
 			let (store, host, folder) = try await workspace(#"{"envSchema":{"extends":["base.json"]}}"#, base: #"{"vars":{"TOKEN":{"secret":true}}}"#)

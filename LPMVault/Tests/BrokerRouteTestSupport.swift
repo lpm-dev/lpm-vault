@@ -91,13 +91,6 @@ enum BrokerRouteFixture {
 		let biometric: MockBiometricService
 		let brokerBackend: GatedBrokerBackend
 
-		/// Reads the projects back as unlocking does, which a workspace needs before a sidebar click reloads its project.
-		@MainActor
-		func loadAsUnlocking() async {
-			#expect(await store.loadProjects())
-			await store.refreshCliAccess()
-		}
-
 		@MainActor
 		func cleanUp() {
 			store.lock()
@@ -300,18 +293,4 @@ final class GatedBrokerBackend: BrokerKeychainItemBackend, @unchecked Sendable {
 	func probe(account: String, openAccounts: [String]) -> KeychainProbeOutcome {
 		inner.probe(account: account, openAccounts: openAccounts)
 	}
-}
-
-/// A background helper whose status the test sets.
-final class SettableHelperController: AgentServiceControlling, @unchecked Sendable {
-	private let lock = NSLock()
-	private var current: AgentRegistrationStatus
-
-	init(_ status: AgentRegistrationStatus) { current = status }
-
-	var status: AgentRegistrationStatus { lock.withLock { current } }
-	func set(_ status: AgentRegistrationStatus) { lock.withLock { current = status } }
-	func register() throws { lock.withLock { current = .enabled } }
-	func unregister() throws { lock.withLock { current = .notRegistered } }
-	func openLoginItemsSettings() {}
 }

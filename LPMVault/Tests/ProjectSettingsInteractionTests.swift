@@ -95,23 +95,6 @@ extension SheetInteractionTests {
 			#expect(fixture.store.projectFolder(for: project) == own.path)
 		}
 
-		private func workspace(_ fixture: Fixture) async throws -> SheetTestHost<some View> {
-			let host = SheetTestHost(ContentView(store: fixture.store).environment(UpdateChecker())
-				.environment(VaultAppearanceSettings(defaults: fixture.preferences)),
-				size: NSSize(width: 1100, height: 720), keepsRequestedSize: true)
-			try await host.settle()
-			return host
-		}
-
-		/// The context menu of the sidebar row showing `name`.
-		private func rowMenu<V: View>(_ name: String, in host: SheetTestHost<V>) async throws -> NSMenu {
-			try await host.contextMenu(of: name, region: host.sidebarRegion)
-		}
-
-		private func editingName<V: View>(in host: SheetTestHost<V>) -> Bool {
-			((host.window.firstResponder as? NSText)?.delegate as? NSTextField)?.shownPlaceholder == "Project name"
-		}
-
 		@Test("Delete Locally on the page asks to delete its project")
 		func pageDeletes() async throws {
 			let fixture = try makeFixture(path: "")
@@ -127,20 +110,29 @@ extension SheetInteractionTests {
 			#expect(try await host.waitUntil { deletes == 1 })
 		}
 
-	}
-}
-
-
-/// The icon picker presented as a sheet, as Project Settings presents it.
-private struct VaultIconPickerPresenter: View {
-	let onUse: (ProjectIconChoice) -> Void
-	@State private var presented = true
-
-	var body: some View {
-		Color.clear
-			.frame(width: 700, height: 640)
-			.sheet(isPresented: $presented) {
-				VaultProjectIconPicker(projectName: "demo-api", initial: .automatic, onUse: onUse)
+		@Test("the CLI approval switch can't be changed while the policy can't be read, and can once it can")
+		func cliSwitchFollowsPolicy() async throws {
+			let fixture = try makeFixture(path: "")
+			defer { fixture.tearDown() }
+			let project = try #require(fixture.store.projects.first)
+			let host = SheetTestHost(VaultProjectSettingsView(store: fixture.store, project: project, onBack: {}, onDelete: {}),
+				size: NSSize(width: 820, height: 680), keepsRequestedSize: true)
+			defer { host.window.close() }
+			func cliSwitch() -> AccessibilityTree.Element? {
+				AccessibilityTree.visibleElements(in: host.window, of: host.view).first {
+					$0.role == .checkBox && ($0.label ?? $0.title) == "CLI approval"
+				}
 			}
+			#expect(try await host.waitUntil { cliSwitch() != nil })
+			#expect(fixture.store.projectCliAccess["demo"] == nil)
+			#expect(cliSwitch()?.isEnabledNow == false, "An unreadable policy can't be changed from here")
+			#expect(try await host.waitUntil { cliSwitch()?.value == "Unavailable" })
+			fixture.keychain.cliAccessPolicies["demo"] = .requireApproval
+			#expect(await fixture.store.loadProjects())
+			fixture.store.isUnlocked = true
+			#expect(try await host.waitUntil { cliSwitch()?.isEnabledNow == true })
+			#expect(cliSwitch()?.isOn == true)
+			#expect(try await host.waitUntil { cliSwitch()?.value == "Required" })
+		}
 	}
 }
