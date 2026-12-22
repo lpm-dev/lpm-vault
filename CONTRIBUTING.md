@@ -60,7 +60,7 @@ swift build --build-tests --package-path LPMVault -Xswiftc -warnings-as-errors &
 Every push to a pull request starts two or three jobs on macOS runners, which are often in short supply, so push a set of changes that has passed this run rather than one fix at a time.
 
 Pull request checks run every Swift test except the native UI suite, `SheetInteractionTests`.
-They run those tests a second time on a one-thread cooperative pool, so work that blocks a cooperative thread, or waits on a task that needs one, deadlocks there rather than only on a runner with few cores. After a build, run that check locally from the repository root; it takes a few seconds:
+Post-merge checks on `main` and release runs also run those tests a second time on a one-thread cooperative pool, so work that blocks a cooperative thread, or waits on a task that needs one, deadlocks there rather than only on a runner with few cores. After a build, run that check locally from the repository root; it takes a few seconds:
 
 ```sh
 bash LPMVault/Scripts/Tests/cooperative-executor-tests.sh
@@ -73,7 +73,7 @@ Label a pull request `ui-tests` when it changes what a sheet or view shows, or h
 The suite runs on one runner, in the order it runs locally. An on-demand run can take a `filter`, a regular expression for the identifiers of the tests to run, and runs only those. Use it to check one test on the runners' macOS without waiting for the whole suite:
 
 ```sh
-gh workflow run ui.yml --ref <branch> -f filter='VaultProjectOrderTests/dragAutoscrolls'
+gh workflow run ui.yml --ref <branch> -f filter='VaultProjectOrderTests/keyboardMoves'
 ```
 Native UI tests belong in `SheetInteractionTests` or a suite nested in it; a test that opens a test window or reads text elsewhere fails.
 
@@ -112,9 +112,9 @@ The checks rebuild the bundled env engine from its pinned source for a pull requ
 
 macOS runners are the scarce resource, so each stage runs only what the one before it didn't:
 
-- A pull request's checks compile the release bundle for arm64 only.
-- The merge queue runs the same checks on the pull request merged with `main`, before it lands. When `main` hasn't moved since the pull request's own run passed, the merge group holds the very tree that run checked, and the queue skips the macOS jobs; `LPMVault/Scripts/ci-passed-tree.py` finds that run, and only a run of a branch in this repository counts.
-- Every commit on `main` passed the queue as that same commit, so the [post-merge checks](.github/workflows/post-merge.yml) run only what the queue left out: the native UI suite and the universal bundle, with its x86_64 half. They are not required checks.
+- A pull request's checks compile the `arm64` release bundle (and release tooling tests) only when source files are added/removed or project, helper, release-conditional (`#if DEBUG` / `SWIFT_PACKAGE`), resource, plist, entitlement, script, or workflow inputs change; `LPMVault/Scripts/release-changes.py` decides.
+- The merge queue runs the same checks on the pull request merged with `main`, before it lands. When `main` hasn't moved since a pull request targeting `main` passed, the merge group holds the very tree that run checked, and the queue skips the macOS jobs; `LPMVault/Scripts/ci-passed-tree.py` finds that run, and only a run of a branch in this repository counts.
+- Every commit on `main` passed the queue as that same commit, so the [post-merge checks](.github/workflows/post-merge.yml) run what the queue left out: the native UI suite, the one-thread cooperative pool pass, and the universal (`arm64` and `x86_64`) bundle with release tooling tests. They are not required checks.
 - A release, and the nightly build, runs everything.
 
 GitHub gives up on a job that no hosted runner takes within about 15 minutes, and the run fails though nothing ran. The [runner retry workflow](.github/workflows/runner-retry.yml) runs such a run's failed jobs again, up to twice. It leaves alone a run in which a job ran and failed, so it never turns a failing test green, and it can't rerun a merge group, whose pull request has to be queued again.

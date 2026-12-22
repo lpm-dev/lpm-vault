@@ -18,8 +18,10 @@ def failures(results):
 
     Each must succeed. A macOS job may be skipped only because the plan job
     said so: all of them where a pull request's run passed this same tree,
-    and the engine rebuild where nothing changed the engine. A job skipped
-    for any other reason, such as a cancelled run, has verified nothing.
+    the engine rebuild where nothing changed the engine, and the release
+    bundle where nothing changed release inputs or configuration. A job
+    skipped for any other reason, such as a cancelled run, has verified
+    nothing.
     """
     decided = plan(results)
     accepted = {name: {'success'} for name in REQUIRED}

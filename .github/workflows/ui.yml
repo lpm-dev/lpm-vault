@@ -14,7 +14,7 @@ on:
   workflow_dispatch:
     inputs:
       filter:
-        description: Run only the UI tests whose identifier matches this regular expression, such as VaultProjectOrderTests/dragAutoscrolls. Empty runs them all.
+        description: Run only the UI tests whose identifier matches this regular expression, such as VaultProjectOrderTests/keyboardMoves. Empty runs them all.
         required: false
         default: ''
         type: string
