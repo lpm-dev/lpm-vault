@@ -87,6 +87,7 @@ struct BackupExporter: Sendable {
 	let publishing: PublishingStore
 	let imagesDirectory: URL
 	let keyStore: BackupKeyStore
+	var codec: BackupEngine.Codec = .live
 
 	/// The sealed file and what it holds.
 	func seal(
@@ -188,7 +189,8 @@ struct BackupExporter: Sendable {
 			keys: keys)
 		guard let encoded = payload.encoded() else { throw .engine(.tooLarge) }
 
-		let sealed = await BlockingWork.run { BackupEngine.seal(payload: encoded.bytes, passphrase: passphrase) }
+		let codec = self.codec
+		let sealed = await BlockingWork.run { codec.seal(encoded.bytes, passphrase) }
 		switch sealed {
 		case .success(let file):
 			let summary = Summary(

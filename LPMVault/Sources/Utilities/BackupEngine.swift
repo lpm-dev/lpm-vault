@@ -12,6 +12,16 @@ enum BackupEngine {
 	/// The longest passphrase the engine takes, in UTF-8 bytes as typed.
 	static let maximumPassphraseBytes = 4 * 1024
 
+	struct Codec: Sendable {
+		let seal: @Sendable (SecretBytes, String) -> Result<Data, Failure>
+		let openSplit: @Sendable (Data, String) -> Result<(payload: SecretBytes, keys: BackupKeys), Failure>
+
+		static let live = Codec(
+			seal: { BackupEngine.seal(payload: $0, passphrase: $1) },
+			openSplit: { BackupEngine.openSplit($0, passphrase: $1) }
+		)
+	}
+
 	/// zxcvbn's estimate of a passphrase, as the engine reads it.
 	struct Strength: Equatable, Sendable {
 		/// The guesses needed, as a power of ten.

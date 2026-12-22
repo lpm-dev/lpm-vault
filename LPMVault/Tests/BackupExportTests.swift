@@ -26,7 +26,7 @@ struct BackupExportTests {
 		}
 	}
 
-	private func fixture() throws -> Fixture {
+	private func fixture(codec: BackupEngine.Codec = TestBackupCodec.fast) throws -> Fixture {
 		let folder = FileManager.default.temporaryDirectory.appending(path: "lpm-backup-export-\(UUID().uuidString)", directoryHint: .isDirectory)
 		try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
 		let defaults = try #require(UserDefaults(suiteName: folder.lastPathComponent))
@@ -43,7 +43,8 @@ struct BackupExportTests {
 			apiService: MockAPIService(),
 			preferences: defaults,
 			projectIconsDirectory: folder.appending(path: "icons", directoryHint: .isDirectory),
-			backupKeys: .inMemory(keys, home: try testLPMHome(in: folder)))
+			backupKeys: .inMemory(keys, home: try testLPMHome(in: folder)),
+			backupCodec: codec)
 		store.projects = [VaultProject(id: "vault-a", name: "api", path: "/tmp/api", environments: environments)]
 		store.isUnlocked = true
 		return Fixture(store: store, keychain: keychain, keys: keys, biometric: biometric, defaults: defaults, folder: folder)
@@ -51,7 +52,7 @@ struct BackupExportTests {
 
 	/// The payload a saved backup holds.
 	private func opened(_ file: URL) throws -> LPMConfigJSON {
-		let payload = try BackupEngine.open(try Data(contentsOf: file), passphrase: Self.passphrase).get()
+		let payload = try TestBackupCodec.open(try Data(contentsOf: file), passphrase: Self.passphrase).get()
 		return try payload.withUnsafeBytes { try LPMConfigJSON(parsing: Data($0), rejectDuplicateKeys: true) }
 	}
 
@@ -211,7 +212,7 @@ struct BackupExportTests {
 
 	@Test("a project the CLI couldn't store is named when the engine refuses it")
 	func tooLarge() async throws {
-		let fixture = try fixture()
+		let fixture = try fixture(codec: .live)
 		defer { fixture.tearDown() }
 		fixture.keychain.envStorage["vault-a"]?.environments = ["default": ["BIG": String(repeating: "x", count: 110 * 1024)]]
 		let authorization = try #require(await fixture.store.authorizeBackupExport())
