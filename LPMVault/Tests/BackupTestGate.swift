@@ -64,19 +64,26 @@ final class GatedBackupKeyBackend: KeychainStoreBackend, @unchecked Sendable {
 }
 
 /// Fast in-process backup codec for behavioral export/restore tests.
-/// Real Argon2id sealing, opening, and format validation remain tested in `BackupFormatTests`.
+/// Real Argon2id sealing, opening, and format validation remain tested in `BackupFormatTests`
+/// and in the live store integration tests in `BackupExportTests` and `BackupRestoreTests`.
 enum TestBackupCodec {
 	private static let magic = Data("LPMTESTBAK1\0".utf8)
+	private static let allowedKeyFields: Set<String> = [
+		"personalRoots", "sharingKeys", "wrappingKey", "keyFloors", "brokerCredentials",
+	]
 
 	static let fast = BackupEngine.Codec(seal: seal, openSplit: openSplit)
 
 	static func seal(payload: SecretBytes, passphrase: String) -> Result<Data, BackupEngine.Failure> {
 		guard !passphrase.isEmpty else { return .failure(.passphraseEmpty) }
+		guard passphrase.utf8.count <= BackupEngine.maximumPassphraseBytes else { return .failure(.passphraseTooLong) }
 		guard payload.count <= BackupEngine.maximumFileBytes else { return .failure(.tooLarge) }
 		let phraseData = Data(passphrase.utf8)
+		let totalBytes = magic.count + 4 + phraseData.count + payload.count
+		guard totalBytes <= BackupEngine.maximumFileBytes else { return .failure(.tooLarge) }
 		var length = UInt32(phraseData.count).bigEndian
 		var out = Data()
-		out.reserveCapacity(magic.count + 4 + phraseData.count + payload.count)
+		out.reserveCapacity(totalBytes)
 		out.append(magic)
 		withUnsafeBytes(of: &length) { out.append(contentsOf: $0) }
 		out.append(phraseData)
@@ -85,10 +92,13 @@ enum TestBackupCodec {
 	}
 
 	static func open(_ file: Data, passphrase: String) -> Result<SecretBytes, BackupEngine.Failure> {
+		guard !passphrase.isEmpty else { return .failure(.passphraseEmpty) }
+		guard passphrase.utf8.count <= BackupEngine.maximumPassphraseBytes else { return .failure(.passphraseTooLong) }
 		guard file.count <= BackupEngine.maximumFileBytes else { return .failure(.tooLarge) }
 		guard file.starts(with: magic) else { return .failure(.notABackup) }
-		let lengthStart = magic.count
-		guard file.count >= lengthStart + 4 else { return .failure(.damaged) }
+		let base = file.startIndex
+		let lengthStart = base + magic.count
+		guard file.count >= magic.count + 4 else { return .failure(.damaged) }
 		let phraseLength = Int(
 			UInt32(file[lengthStart]) << 24
 			| UInt32(file[lengthStart + 1]) << 16
@@ -97,27 +107,28 @@ enum TestBackupCodec {
 		)
 		let phraseStart = lengthStart + 4
 		let payloadStart = phraseStart + phraseLength
-		guard payloadStart <= file.count else { return .failure(.damaged) }
+		guard payloadStart <= file.endIndex else { return .failure(.damaged) }
 		guard Data(file[phraseStart..<payloadStart]) == Data(passphrase.utf8) else {
 			return .failure(.wrongPassphrase)
 		}
-		let payload = file[payloadStart...]
+		let payload = file[payloadStart..<file.endIndex]
 		return .success(payload.withUnsafeBytes { SecretBytes(copying: $0) })
 	}
 
 	static func openSplit(_ file: Data, passphrase: String) -> Result<(payload: SecretBytes, keys: BackupKeys), BackupEngine.Failure> {
 		open(file, passphrase: passphrase).flatMap { raw in
 			let rawData = raw.withUnsafeBytes { Data($0) }
-			guard var root = try? LPMConfigJSON(parsing: rawData, rejectDuplicateKeys: true),
-				case .object(var members) = root
-			else {
-				return .failure(.invalidContents(reason: "invalid_json", offset: nil))
+			guard var root = try? LPMConfigJSON(parsing: rawData, rejectDuplicateKeys: true) else {
+				return .failure(.invalidContents(reason: "syntax", offset: nil))
+			}
+			guard case .object(var members) = root else {
+				return .failure(.invalidContents(reason: "structure", offset: nil))
 			}
 			var keys = BackupKeys()
 			if let index = members.firstIndex(where: { $0.key == "keys" }) {
 				let keyValue = members.remove(at: index).value
 				guard let parsed = parseKeys(keyValue) else {
-					return .failure(.invalidContents(reason: "invalid_keys", offset: nil))
+					return .failure(.invalidContents(reason: "keys", offset: nil))
 				}
 				keys = parsed
 				root = .object(members)
@@ -130,43 +141,58 @@ enum TestBackupCodec {
 		}
 	}
 
-	private static func secretBytes(from string: String) -> SecretBytes {
-		let data = Data(string.utf8)
-		return data.withUnsafeBytes { SecretBytes(copying: $0) }
-	}
-
 	private static func parseKeys(_ value: LPMConfigJSON) -> BackupKeys? {
-		guard case .object = value else { return nil }
+		guard case .object(let members) = value else { return nil }
+		for member in members where !allowedKeyFields.contains(member.key) {
+			return nil
+		}
 		var keys = BackupKeys()
-		if case .array(let roots)? = value["personalRoots"] {
+		if let rawRoots = value["personalRoots"] {
+			guard case .array(let roots) = rawRoots else { return nil }
 			for item in roots {
 				guard case .string(let account)? = item["account"],
 					case .string(let key)? = item["key"]
 				else { return nil }
-				keys.personalRoots.append(.init(account: account, key: secretBytes(from: key)))
+				keys.personalRoots.append(.init(account: account, key: SecretBytes(utf8: key)))
 			}
 		}
-		if case .array(let sharing)? = value["sharingKeys"] {
+		if let rawSharing = value["sharingKeys"] {
+			guard case .array(let sharing) = rawSharing else { return nil }
 			for item in sharing {
 				guard case .string(let account)? = item["account"] else { return nil }
-				let live: SecretBytes? = if case .string(let s)? = item["live"] { secretBytes(from: s) } else { nil }
-				let pending: SecretBytes? = if case .string(let s)? = item["pending"] { secretBytes(from: s) } else { nil }
+				let live: SecretBytes?
+				if let rawLive = item["live"] {
+					guard case .string(let s) = rawLive else { return nil }
+					live = SecretBytes(utf8: s)
+				} else {
+					live = nil
+				}
+				let pending: SecretBytes?
+				if let rawPending = item["pending"] {
+					guard case .string(let s) = rawPending else { return nil }
+					pending = SecretBytes(utf8: s)
+				} else {
+					pending = nil
+				}
 				keys.sharingKeys.append(.init(account: account, live: live, pending: pending))
 			}
 		}
-		if case .string(let wrapping)? = value["wrappingKey"] {
-			keys.wrappingKey = secretBytes(from: wrapping)
+		if let rawWrapping = value["wrappingKey"] {
+			guard case .string(let wrapping) = rawWrapping else { return nil }
+			keys.wrappingKey = SecretBytes(utf8: wrapping)
 		}
-		if case .array(let floors)? = value["keyFloors"] {
+		if let rawFloors = value["keyFloors"] {
+			guard case .array(let floors) = rawFloors else { return nil }
 			for item in floors {
 				guard case .string(let digest)? = item["name"],
 					case .number(let raw)? = item["version"],
-					let version = Int(raw)
+					let version = Int(raw), version > 0
 				else { return nil }
 				keys.floors.append(.init(digest: digest, version: version))
 			}
 		}
-		if case .array(let creds)? = value["brokerCredentials"] {
+		if let rawCreds = value["brokerCredentials"] {
+			guard case .array(let creds) = rawCreds else { return nil }
 			for item in creds {
 				guard case .string(let vaultId)? = item["vaultId"],
 					case .string(let bindingId)? = item["bindingId"],
@@ -175,7 +201,7 @@ enum TestBackupCodec {
 				keys.brokerCredentials.append(.init(
 					vaultId: vaultId,
 					bindingId: bindingId,
-					credential: secretBytes(from: credential)
+					credential: SecretBytes(utf8: credential)
 				))
 			}
 		}

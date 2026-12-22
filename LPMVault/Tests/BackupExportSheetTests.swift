@@ -50,6 +50,40 @@ extension SheetInteractionTests {
 			return AccessibilityTree.visibleElements(in: window, of: content).first { $0.isInteractive && $0.says(label, as: .leading) }
 		}
 
+		@Test("the sheet lists what a backup holds, and Export waits for a strong passphrase typed twice")
+		func strengthAndConfirmation() async throws {
+			let fixture = try await fixture()
+			defer { fixture.tearDown() }
+			let host = host(fixture)
+			defer { host.window.close() }
+			try await host.settle()
+			for text in ["Export backup", "What’s included", "Projects & values", "Always included", "1 project · 2 keys",
+				"Publish destinations", "1 destination", "Settings & icons", "platform logins aren’t included",
+				"A lost passphrase can’t be recovered.", "Touch ID confirms, then you choose where to save"]
+			{
+				#expect(try await host.waitForText(text), "The sheet says \(text)")
+			}
+			#expect(element("Export…", in: host.window)?.isEnabled == false)
+			#expect(element("Publish destinations", in: host.window)?.isOn == true)
+			#expect(try await host.waitForText("None on this Mac"), "A Mac without sync keys says so")
+			#expect(element("lpm.dev sync keys", in: host.window)?.isEnabled == false)
+			#expect(element("lpm.dev sync keys", in: host.window)?.isOn == false)
+			try await host.click("Publish destinations")
+			#expect(try await host.waitUntil { element("Publish destinations", in: host.window)?.isOn == false }, "Each optional item can be left out")
+
+			try host.enterValue("password123", at: 0)
+			try host.enterValue("password123", at: 1)
+			_ = try await host.waitForElement(saying: "Passphrase strength: Weak")
+			#expect(element("Export…", in: host.window)?.isEnabled == false, "A weak passphrase can't seal a backup")
+
+			try host.enterValue(Self.strong, at: 0)
+			#expect(try await host.waitForText("The passphrases don’t match."))
+			try host.enterValue(Self.strong, at: 1)
+			_ = try await host.waitForElement(saying: "Passphrase strength: Strong")
+			#expect(try await host.waitUntil { element("Export…", in: host.window)?.isEnabled == true })
+			#expect(try await host.waitForTextToDisappear("The passphrases don’t match."))
+		}
+
 		@Test("Generate fills both fields with six words, shown with Copy, and the backup it seals is saved where chosen")
 		func generateAndExport() async throws {
 			let fixture = try await fixture()

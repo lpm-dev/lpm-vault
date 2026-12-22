@@ -138,6 +138,34 @@ extension SheetInteractionTests {
 			#expect(fixture.keychain.envStorage["shared"]?.environments["default"]?["B"] == "9")
 		}
 
+		@Test("the backup's settings say everything they replace, and name each one less strict than this Mac's")
+		func settingsDisclosure() async throws {
+			let fixture = try fixture()
+			defer { fixture.tearDown() }
+			fixture.store.automaticUpdates = { .standard }
+			var loose = VaultSettings.standard
+			loose.security.lockAfter = .thirtyMinutes
+			loose.security.hidesFromCapture = false
+			let app = BackupAppSection(settings: .init(appearance: .system, keySort: .ascending, quitShortcut: .doublePress,
+				updateChannel: .stable, projectOrder: [], environmentOrders: [:],
+				preferences: .init(app: loose, updates: .init(checks: false, downloads: false))))
+			let url = try backup([project("fresh", environments: ["default": ["TOKEN": "a"]])], app: app, in: fixture.folder)
+			let host = host(fixture, file: url)
+			defer { host.window.close() }
+			try await host.settle()
+			try await host.click("Choose…")
+			try host.enterValue(Self.passphrase, at: 0)
+			#expect(try await host.waitUntil { element("Continue", in: host.window)?.isEnabled == true })
+			try await host.click("Continue")
+			#expect(try await host.waitForText("Use the backup’s settings"))
+			for text in ["Security, new-project defaults, backup reminder, automatic updates, appearance, quit shortcut, key sort, project order and icons",
+				"Less strict than this Mac’s:", "Lock after: 30 min, instead of 2 min",
+				"Hide from screenshots and screen sharing: off, instead of on", "Check for updates automatically: off, instead of on"]
+			{
+				#expect(try await host.waitForText(text), "The settings choice says \(text)")
+			}
+		}
+
 		private func workspace(_ fixture: Fixture) -> SheetTestHost<some View> {
 			SheetTestHost(ContentView(store: fixture.store).environment(UpdateChecker())
 				.environment(VaultAppearanceSettings(defaults: fixture.defaults)).environment(VaultQuitSettings(defaults: fixture.defaults)),
@@ -183,5 +211,25 @@ extension SheetInteractionTests {
 			#expect(fixture.store.syncPauses.isEmpty)
 		}
 
+		@Test("a paused organization project says how to get a sharing key, and Check again says what's missing")
+		func pausedOrganizationBanner() async throws {
+			let pause = VaultSyncPause(
+				.init(registry: AppEnvironment.production.registryURL, principalId: "org_1", scope: .organization(slug: "acme")), restoredAt: Date())
+			let fixture = try fixture(["team": ["default": ["TOKEN": "a"]]], pauses: ["team": pause])
+			defer { fixture.tearDown() }
+			fixture.store.appEnvironment = .production
+			fixture.store.openProject(id: "team")
+			let host = workspace(fixture)
+			defer { host.window.close() }
+			try await host.settle()
+			for text in ["Sync paused · values work on this Mac", "Run `lpm env rotate-sharing-key` in Terminal"] {
+				#expect(try await host.waitForText(text), "The banner says \(text)")
+			}
+			#expect(element("Reconnect…", in: host.window) == nil, "An organization's copy isn't replaced from this Mac")
+			try await host.click("Check again")
+			let answer = try await question(host)
+			#expect(try await host.waitForText("Sign in to lpm.dev to check for your sharing key.", in: answer))
+			#expect(fixture.store.syncPauses["team"] != nil)
+		}
 	}
 }

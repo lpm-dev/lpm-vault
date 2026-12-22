@@ -12,6 +12,8 @@ enum BackupEngine {
 	/// The longest passphrase the engine takes, in UTF-8 bytes as typed.
 	static let maximumPassphraseBytes = 4 * 1024
 
+	/// Sealing and opening implementation used by `BackupExporter` and `VaultStore`.
+	/// Production code always uses `.live`; behavioral tests may inject a fast in-process codec.
 	struct Codec: Sendable {
 		let seal: @Sendable (SecretBytes, String) -> Result<Data, Failure>
 		let openSplit: @Sendable (Data, String) -> Result<(payload: SecretBytes, keys: BackupKeys), Failure>

@@ -87,7 +87,21 @@ struct BackupExporter: Sendable {
 	let publishing: PublishingStore
 	let imagesDirectory: URL
 	let keyStore: BackupKeyStore
-	var codec: BackupEngine.Codec = .live
+	let codec: BackupEngine.Codec
+
+	init(
+		persistence: VaultPersistenceCoordinator,
+		publishing: PublishingStore,
+		imagesDirectory: URL,
+		keyStore: BackupKeyStore,
+		codec: BackupEngine.Codec = .live
+	) {
+		self.persistence = persistence
+		self.publishing = publishing
+		self.imagesDirectory = imagesDirectory
+		self.keyStore = keyStore
+		self.codec = codec
+	}
 
 	/// The sealed file and what it holds.
 	func seal(

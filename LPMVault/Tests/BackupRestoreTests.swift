@@ -223,7 +223,7 @@ struct BackupRestoreTests {
 
 	@Test("a backup's sync keys are added where this Mac has none, so its synced projects sync, an organization's associated")
 	func syncKeysRestore() async throws {
-		let fixture = try fixture()
+		let fixture = try fixture(codec: .live)
 		defer { fixture.tearDown() }
 		let account = try personalRootAccount()
 		var keys = BackupKeys()
@@ -233,7 +233,7 @@ struct BackupRestoreTests {
 		let url = try backup([
 			project("personal", environments: ["default": ["A": "1"]], sync: Self.personalSync),
 			project("team", environments: ["default": ["B": "2"]], sync: Self.organizationSync),
-		], keys: keys, in: fixture.folder)
+		], keys: keys, in: fixture.folder, codec: .live)
 
 		let review = try await fixture.store.openBackup(at: url, passphrase: Self.passphrase)
 		#expect(
