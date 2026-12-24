@@ -2314,6 +2314,14 @@ struct AgentCoreAndSecurityTests {
 		let oversized = Data(("{\"type\":\"hello\",\"pad\":\"" + String(repeating: "x", count: 4200) + "\"}").utf8)
 		#expect(service.classifyCLIMessageForTesting(makeXPCMessage(data: oversized)) == nil)
 		#expect(service.classifyCLIMessageForTesting(makeXPCMessage(data: Data("not-json".utf8))) == nil)
+		#expect(service.classifyCLIMessageForTesting(makeXPCMessage(data: Data())) == nil)
+		#expect(service.classifyCLIMessageForTesting(makeXPCMessage(data: Data("{\"type\":123}".utf8))) == nil)
+
+		let duplicateType = Data("{\"type\":\"hello\",\"type\":\"keychain_batch\"}".utf8)
+		let expectedDuplicateType = try #require((JSONSerialization.jsonObject(with: duplicateType) as? [String: Any])?["type"] as? String)
+		let duplicateResult = service.classifyCLIMessageForTesting(makeXPCMessage(data: duplicateType))
+		#expect(duplicateResult?.type == expectedDuplicateType)
+		#expect(duplicateResult?.isFastControl == (expectedDuplicateType == "hello"))
 	}
 
 	@Test("failed keychain batch that populated locked cache still wakes maintenance ticks")

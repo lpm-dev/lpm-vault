@@ -359,9 +359,9 @@ final class AgentService: @unchecked Sendable {
 				// `cancel_session_queries`, `session_log`, `notice`) to `fastQueue` so
 				// they are never starved behind 115s Touch ID prompts.
 				let boxedEvent = SendableXPCObject(raw: event)
-				if let fastControlRoot = self.classifyFastControlCLIMessage(event) {
+				if self.isFastControlCLIMessage(event) {
 					self.fastQueue.async {
-						self.handlePeerMessage(boxedEvent.raw, on: boxedPeer.raw, state: peerState, predecodedRoot: fastControlRoot)
+						self.handlePeerMessage(boxedEvent.raw, on: boxedPeer.raw, state: peerState)
 					}
 				} else {
 					self.blockingWorkerOps.addOperation {
@@ -386,9 +386,7 @@ final class AgentService: @unchecked Sendable {
 	/// Fails closed toward `blockingWorkerOps`: only small, explicitly verified
 	/// non-blocking control RPCs run on `fastQueue`, so sorted-key or large
 	/// `keychain_batch` / `open_session` messages can never bypass the bounded worker queue.
-	/// Returns the decoded JSON dictionary ONLY for fast-control RPCs so blocking
-	/// secret-bearing payloads are not retained in `blockingWorkerOps` closures.
-	private func classifyFastControlCLIMessage(_ message: xpc_object_t) -> [String: Any]? {
+	private func classifyCLIMessage(_ message: xpc_object_t) -> (type: String, isFastControl: Bool)? {
 		var length = 0
 		guard let ptr = xpc_dictionary_get_data(message, Self.payloadKey, &length),
 			length > 0,
@@ -396,66 +394,53 @@ final class AgentService: @unchecked Sendable {
 		else {
 			return nil
 		}
-		let payload = Data(bytesNoCopy: UnsafeMutableRawPointer(mutating: ptr), count: length, deallocator: .none)
-		guard let obj = try? JSONSerialization.jsonObject(with: payload) as? [String: Any],
-			let reqType = obj["type"] as? String,
-			Self.fastControlMessageTypes.contains(reqType)
-		else {
-			return nil
+		return withExtendedLifetime(message) {
+			let payload = Data(bytesNoCopy: UnsafeMutableRawPointer(mutating: ptr), count: length, deallocator: .none)
+			guard let obj = try? JSONSerialization.jsonObject(with: payload) as? [String: Any],
+				let reqType = obj["type"] as? String
+			else {
+				return nil
+			}
+			return (reqType, Self.fastControlMessageTypes.contains(reqType))
 		}
-		return obj
+	}
+
+	private func isFastControlCLIMessage(_ message: xpc_object_t) -> Bool {
+		classifyCLIMessage(message)?.isFastControl == true
 	}
 
 	func classifyCLIMessageForTesting(_ message: xpc_object_t) -> (type: String, isFastControl: Bool)? {
-		if let fast = classifyFastControlCLIMessage(message),
-			let reqType = fast["type"] as? String
-		{
-			return (reqType, true)
-		}
-		var length = 0
-		guard let ptr = xpc_dictionary_get_data(message, Self.payloadKey, &length),
-			length > 0,
-			length <= 4096
-		else {
-			return nil
-		}
-		let payload = Data(bytesNoCopy: UnsafeMutableRawPointer(mutating: ptr), count: length, deallocator: .none)
-		guard let obj = try? JSONSerialization.jsonObject(with: payload) as? [String: Any],
-			let reqType = obj["type"] as? String
-		else {
-			return nil
-		}
-		return (reqType, false)
+		classifyCLIMessage(message)
 	}
 
 	private func handlePeerMessage(
 		_ message: xpc_object_t,
 		on peer: xpc_connection_t,
-		state: PeerConnectionState,
-		predecodedRoot: [String: Any]? = nil
+		state: PeerConnectionState
 	) {
-		let root: [String: Any]
-		if !state.isManageChannel, let predecodedRoot {
-			root = predecodedRoot
-		} else {
-			var length = 0
-			guard let ptr = xpc_dictionary_get_data(message, Self.payloadKey, &length),
-				length > 0,
-				length <= Self.maxWirePayloadBytes
-			else {
-				sendReply(to: message, on: peer, json: makeHelloErrorResponse(code: "helper_incompatible", message: "Empty or oversized broker payload."))
-				return
-			}
+		var length = 0
+		guard let ptr = xpc_dictionary_get_data(message, Self.payloadKey, &length),
+			length > 0,
+			length <= Self.maxWirePayloadBytes
+		else {
+			sendReply(to: message, on: peer, json: makeHelloErrorResponse(code: "helper_incompatible", message: "Empty or oversized broker payload."))
+			return
+		}
+		if state.isManageChannel {
 			let payload = Data(bytes: ptr, count: length)
 			guard let parsed = try? JSONSerialization.jsonObject(with: payload) as? [String: Any] else {
 				sendReply(to: message, on: peer, json: makeHelloErrorResponse(code: "helper_incompatible", message: "Malformed JSON payload."))
 				return
 			}
-			if state.isManageChannel {
-				handleManageChannelMessage(parsed, rawPayload: payload, message: message, on: peer, state: state)
-				return
-			}
-			root = parsed
+			handleManageChannelMessage(parsed, rawPayload: payload, message: message, on: peer, state: state)
+			return
+		}
+		guard let root = withExtendedLifetime(message, { () -> [String: Any]? in
+			let payload = Data(bytesNoCopy: UnsafeMutableRawPointer(mutating: ptr), count: length, deallocator: .none)
+			return try? JSONSerialization.jsonObject(with: payload) as? [String: Any]
+		}) else {
+			sendReply(to: message, on: peer, json: makeHelloErrorResponse(code: "helper_incompatible", message: "Malformed JSON payload."))
+			return
 		}
 
 		let identity = state.resolveIdentity(for: peer)
